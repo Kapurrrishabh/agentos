@@ -58,12 +58,19 @@ class WorkspaceService:
             shutil.rmtree(worktree_root)
 
         self._git(repository, "worktree", "add", "-b", branch, str(worktree_root), base_ref)
+        base_commit = self._git(worktree_root, "rev-parse", "HEAD")
         workspace = Workspace(
             project_id=project.id,
             task_id=task.id,
             branch_name=branch,
             worktree_path=str(worktree_root),
             status="active",
+            file_ownership_json={
+                "task_id": task.id,
+                "base_commit": base_commit,
+                "base_ref": base_ref,
+                "parent_task_id": task.parent_task_id,
+            },
         )
         self.db.add(workspace)
         self.db.flush()

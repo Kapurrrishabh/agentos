@@ -10,5 +10,10 @@ build/
 *.db
 *.db-shm
 *.db-wal
+*.db.bak*
+.agentos/graph/
+backend/.agentos/
+*.lbdb
+*.lbdb.wal
 .env
 frontend/node_modules/

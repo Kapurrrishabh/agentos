@@ -25,7 +25,8 @@ agentos command
 - Milestone 2A: complete. Copilot, Antigravity and Codex are real-validated; remaining subscription quota can remain UNKNOWN when no official remaining-quota source exists.
 - Milestone 3: complete. Structured planning, validated DAG persistence, deterministic bounded scheduling, checkpoints, retries and lifecycle CLI commands are mock-tested.
 - Milestone 4: complete for the single-provider real DAG acceptance gate. Copilot 1.0.129 executed a real two-task dependent DAG in disposable task worktrees; outputs, tests, task/session/turn/event/approval persistence and restart survival were verified. Cross-provider concurrent DAG execution is deferred due current macOS memory pressure.
-- Milestone 5: not started.
+- Milestone 5: complete for local workspace ownership, atomic SQLite locking with safe stale recovery, Git integration/conflict checks, real command verification gates, durable integration proposals with diff-bound approval invalidation, protected-branch enforcement, Alembic migration `d4e2f8a1b305`, and CLI commands (`workspaces`, `tasks ownership`, `integration`). Verified on disposable Git repositories and temporary SQLite databases (`50 passed, 1 skipped`). See `docs/implementation/MILESTONE_5_REPORT.md` and `docs/adr/0005-workspace-ownership-locking-integration.md`.
+- Milestone 6: complete for two-category provider architecture, independent inference providers (Ollama HTTP API, Groq `AsyncGroq`, Gemini `google-genai`), dynamic model/capability registry, rate-limit/cooldown handling, budget enforcement (`paid_api_usage.enabled=False`), targeted context caching, permission-controlled tool execution reusing M5 ownership/locks, deterministic 7-mode router, bounded worker pool & queue, Alembic migration `e5f3a9b2c406`, and CLI commands (`models`, `inference`, `routing`, `queue`, `usage`, `providers configure`). Verified offline (`56 passed, 2 skipped`) plus opt-in real local Ollama `gemma3:1b` smoke test (`1 passed in 4.92s`). Groq and Gemini live smoke tests await optional SDK install and local API keys. See `docs/implementation/MILESTONE_6_REPORT.md` and `docs/adr/0006-inference-pool-and-routing.md`.
 
 ## Persistent identity
 
@@ -143,6 +144,40 @@ Milestone 4 separates task planning, DAG scheduling, provider dispatch and Git w
 
 Unknown quota remains informational and is never treated as unlimited. The single-provider real DAG acceptance gate is complete; multi-provider concurrency remains a documented limitation rather than an unverified claim.
 
-## Deferred milestones
+## Milestone 5 implementation
 
-Milestone 5 begins only after Milestone 4 real-provider DAG evidence is complete. No agent-to-agent communication or advanced quota routing is included.
+Milestone 5 extends `WorkspaceService`, `TaskDispatchService`, and `ApprovalService` via `backend/app/workspaces/`:
+
+- `ownership.py`: normalized file/directory/glob ownership with symlink/traversal/cross-project security, conflict detection, release, expiry, and transfer.
+- `locks.py`: persistent SQLite read/write locks using `BEGIN IMMEDIATE` for atomic overlap-aware acquisition, heartbeat renewal, idempotent release, and evidence-backed stale recovery.
+- `integration.py`: repository baseline checks (no blind `main` assumption), branch/worktree/diff inspection, dependency ancestry validation, sibling overlap checks, non-destructive `git merge-tree` conflict detection, and protected-branch merge gating (never auto-pushes).
+- `verification.py`: executes real validation commands from `.agentos.json`, `pyproject.toml` `[tool.agentos.verification]`, or safe defaults, persisting exit codes, timing, and bounded output in `integration_checks`.
+- `proposals.py`: durable 10-state proposal lifecycle integrated with `ApprovalService`; approval binds to `proposal_version` and SHA-256 `diff_hash`, and branch/diff drift invalidates stale approvals automatically.
+- CLI: `workspaces` (`inspect`, `locks`, `ownership`), `tasks ownership`, and `integration` (`proposals`, `inspect`, `diff`, `approve`, `reject`, `apply`) via `python -m app`.
+
+## Milestone 6 implementation
+
+Milestone 6 adds an independent inference layer (`backend/app/inference/`) without forcing single-request models into coding-agent sessions:
+
+- Providers: Ollama (official HTTP API via `httpx`), Groq (`groq.AsyncGroq`, lazy-imported), Gemini (`google.genai.Client`, lazy-imported). Optional SDKs live under `[project.optional-dependencies] inference`.
+- Persistence: Alembic migration `e5f3a9b2c406` adds `model_profiles`, `worker_runs`, `rate_limit_events`, `routing_decisions`, and `model_usage_snapshots`.
+- Routing & execution: 7 modes (`economy`, `balanced`, `quality`, `local`, `hosted`, `premium_escalation`, `manual`; default `balanced`), capability/context/memory/rate-limit/budget eligibility, weighted ranking, persisted explanations, bounded priority queue, `max_total_workers=2`, `paid_api_usage.enabled=False`, cooldown-aware fallback without blind 429 retries.
+- Context & security: targeted context packets with file-hash & repo-summary caching, duplicate detection, and allowlisted tool execution reusing M5 `FileOwnershipManager` and `WorkspaceLockManager` (no arbitrary shell execution).
+- CLI: `models` (`discover`, `status`, `inspect`), `inference` (`test`, `run`), `routing` (`status`, `mode`, `simulate`, `explain`), `queue`, `usage` (`providers`), and `providers configure groq|gemini|ollama`.
+
+## Version 3.0 — Universal Free-Model Orchestration & Graph Memory
+
+- **7 Inference Providers:** Ollama (verified live on `gemma3:1b`), Groq, Gemini, SambaNova, OpenRouter, Cloudflare Workers AI, and NVIDIA NIM behind a unified `InferenceProvider` interface with `authenticate_status()`, `get_model_info()`, `get_free_eligibility()`, and `get_quota()`.
+- **Free Eligibility & Safety:** `EligibilityEngine` (9 states), `ModelHealthMonitor`, `TaskTier.L4` guard, and strict **`FREE_ONLY`** default (`paid_api_usage.free_only=True`, `enabled=False`).
+- **Dual-Database Memory (`backend/app/memory/`):** Embedded **LadybugDB `0.23.1`** (`5.47 ms` 2-hop query, `41.16 MB` RSS delta) + incremental Python AST indexer + atomic `MarkdownMemoryStore` + native rule templates + lock-serialized `MemoryCoordinator` (secret-leak & hash-conflict guards) + SQLite `memory_outbox` + `SessionBootstrapEngine`.
+- **MCP / CLI / TUI:** 21 typed MCP tools; `graph`, `memory`, `context`, `routing mode free-only`, `providers configure <sambanova|openrouter|cloudflare|nvidia_nim>`; TUI `/graph` and `/memory` (25 slash commands).
+- **Migration & Verification:** Alembic `f6a4b1c3d507` verified on temp SQLite DBs (`backend/agentos.db` preserved at `c9d2a730f114`); `ruff check` passed; `72 passed, 2 skipped`; real Ollama `gemma3:1b` smoke passed (`2.72s`); Part 19 V3 E2E passed. See `docs/implementation/V3_COMPLETION_REPORT.md` and `docs/adr/0007-graph-memory-and-markdown-sync.md`.
+
+## Milestones 7–10 & Final E2E Acceptance
+
+- **M7 (`backend/app/delegation/`, `backend/app/mcp/`):** Parent-child task delegation with depth/child/duplicate/loop/identity guards and parent completion blocking; standards-compliant MCP JSON-RPC 2.0 `stdio` server exposing 14 typed tools (`python -m app mcp serve`, `mcp config <provider>`).
+- **M8 (`backend/app/routing/`):** Dedicated `CodingAgentRouter` strictly separated from `InferenceRouter`, plus `ModelMetricsCollector` feeding historical reliability/latency into deterministic routing scores.
+- **M9 (`backend/app/verification/`):** Pydantic-validated independent AI review, bounded correction loops (2 primary + 1 alt worker -> senior escalation), reusing M5 ownership/verification/proposal services. Fixed Python cache artifact (`__pycache__/`, `*.pyc`) filtering in `integration.py`.
+- **M10 (`backend/app/tui/`):** Original Rich/Typer interactive terminal (`python -m app`) with status banner, 23 slash commands, multiline input, graceful `Ctrl+C`, and context compaction; all non-interactive commands preserved.
+- **Verification:** `ruff check app` passed; `pytest -q` passed (`65 passed, 2 skipped`); real local Ollama `gemma3:1b` smoke passed (`4.92s`); Part J E2E acceptance test passed (`1.51s`). Machine-readable checkpoint persisted in `.agentos/implementation_state.json`.
+- **Outstanding external/carry-forward items:** Groq/Gemini live API smoke tests (optional SDKs & API keys not configured), live senior-agent-to-worker MCP call, live cross-provider coding-agent message exchange, real cross-provider concurrency (8 GB RAM pressure), Antigravity internal `run_command` denial, Codex exit 137, and the installed `.venv/bin/agentos` entrypoint import issue.

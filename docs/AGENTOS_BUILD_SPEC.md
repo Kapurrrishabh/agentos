@@ -1977,6 +1977,8 @@ Acceptance criteria:
 
 ## Milestone 5 — Workspace and Git management
 
+> **Implementation reconciliation (2026-12-19):** Completed locally in `backend/app/workspaces/` (`ownership.py`, `locks.py`, `integration.py`, `verification.py`, `proposals.py`), Alembic migration `d4e2f8a1b305`, and CLI commands (`workspaces`, `tasks ownership`, `integration`). See [docs/agentos_build.md](agentos_build.md), [ADR-005](adr/0005-workspace-ownership-locking-integration.md), and [MILESTONE_5_REPORT.md](implementation/MILESTONE_5_REPORT.md). All architectural requirements below remain intact.
+
 Objective: Safely run parallel coding work.
 
 Tasks:
@@ -2000,6 +2002,8 @@ Acceptance criteria:
 - Merge proposals are auditable.
 
 ## Milestone 6 — Intelligent quota-aware routing
+
+> **Implementation reconciliation (2026-12-19):** Completed in `backend/app/inference/` with a strict two-category provider architecture (keeping coding-agent sessions separate from single-request inference workers), Ollama/Groq/Gemini adapters, Alembic migration `e5f3a9b2c406`, 7 routing modes, budget/paid-spend guards (`paid_api_usage.enabled=False`), permission-controlled tool execution reusing M5 ownership/locks, and CLI commands (`models`, `inference`, `routing`, `queue`, `usage`, `providers configure`). Verified offline (`56 passed, 2 skipped`) and with real local Ollama `gemma3:1b` (`1 passed in 4.92s`). See [docs/agentos_build.md](agentos_build.md), [ADR-006](adr/0006-inference-pool-and-routing.md), and [MILESTONE_6_REPORT.md](implementation/MILESTONE_6_REPORT.md). All architectural requirements below remain intact.
 
 Objective: Distribute tasks across providers intelligently.
 
@@ -2025,6 +2029,8 @@ Acceptance criteria:
 
 ## Milestone 7 — Dashboard
 
+> **Implementation reconciliation (2026-12-19):** AgentOS remains CLI-first (no mandatory web dashboard). Milestones 7–10 delivered hierarchical delegation & local MCP server (`backend/app/delegation/`, `backend/app/mcp/`), separate coding-agent routing & adaptive metrics (`backend/app/routing/`), verification & bounded self-correction (`backend/app/verification/`), and the original interactive coding terminal (`backend/app/tui/`, launched via `python -m app`). See [MILESTONES_7_10_REPORT.md](implementation/MILESTONES_7_10_REPORT.md) and `.agentos/implementation_state.json`. All original requirements below remain preserved for future optional UI work.
+
 Objective: Provide one central management interface.
 
 Tasks:
@@ -2049,6 +2055,8 @@ Acceptance criteria:
 - Manual intervention works.
 
 ## Milestone 8 — Recovery, security and production readiness
+
+> **V3 reconciliation (2026-12-19):** AgentOS V3 adds 7-provider universal free-model orchestration (`EligibilityEngine`, strict `FREE_ONLY` default, `ModelHealthMonitor`, `TaskTier.L4` guard), validated embedded LadybugDB `0.23.1` graph memory, incremental Python AST indexing, serialized Markdown memory with SQLite outbox sync, `SessionBootstrapEngine`, 21 typed MCP tools, Alembic `f6a4b1c3d507`, and `graph`/`memory`/`context` CLI + TUI commands. Verified `72 passed, 2 skipped` + real Ollama `gemma3:1b` smoke (`2.72s`). See [V3_COMPLETION_REPORT.md](implementation/V3_COMPLETION_REPORT.md) and [ADR-007](adr/0007-graph-memory-and-markdown-sync.md).
 
 Tasks:
 

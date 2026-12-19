@@ -1,0 +1,73 @@
+{
+  "current_milestone": "V3_OPERATIONAL_ACCEPTANCE",
+  "current_phase": "local_operational_acceptance_passed",
+  "milestone_states": {
+    "M0": "PARTIALLY_COMPLETE",
+    "M1": "COMPLETE",
+    "M2": "COMPLETE",
+    "M2A": "COMPLETE",
+    "M3": "COMPLETE",
+    "M4": "COMPLETE",
+    "M5": "COMPLETE",
+    "M6": "COMPLETE",
+    "M7": "COMPLETE",
+    "M8": "COMPLETE",
+    "M9": "COMPLETE",
+    "M10": "COMPLETE",
+    "M11": "COMPLETE"
+  },
+  "completed_acceptance_criteria": {
+    "V3_PROVIDERS": [
+      "ollama_healthy_gemma3_1b_verified_live",
+      "gemini_sdk_find_spec_bug_fixed",
+      "strict_free_only_default_verified",
+      "eligibility_engine_9_states",
+      "l4_task_tier_guard",
+      "model_health_monitor",
+      "llama3_excluded_by_8gb_ram_guard"
+    ],
+    "V3_GRAPH_MEMORY": [
+      "ladybugdb_0_23_1_real_project_indexed_161_files",
+      "incremental_reindex_skipped_159_unchanged",
+      "reopen_persistence_verified_1162_nodes_1665_edges",
+      "markdown_memory_14_files_verified",
+      "memory_coordinator_merge_and_conflict_rejection_verified",
+      "sqlite_memory_outbox_synced_to_graph_1163_nodes_1666_edges",
+      "session_bootstrap_bundle_verified"
+    ],
+    "V3_DB_MIGRATION": [
+      "wal_consistent_backup_backend_agentos_db_bak_20261219T172136Z",
+      "dry_run_migration_verified",
+      "live_db_upgraded_c9d2a730f114_to_f6a4b1c3d507_30_tables_integrity_ok"
+    ],
+    "V3_MCP_CLI_TUI": [
+      "mcp_serve_wired_to_real_worker_pool_keep_alive_0",
+      "antigravity_mcp_config_written",
+      "real_mcp_stdio_ollama_e2e_delegation_passed",
+      "m5_unapproved_and_protected_branch_gates_enforced_and_merged",
+      "agentos_launcher_fixed_immune_to_macos_uf_hidden",
+      "cli_matrix_verified",
+      "tui_25_slash_commands"
+    ]
+  },
+  "failed_criteria": {},
+  "blocked_user_actions": [
+    "hosted_inference_live_smoke_requires_local_api_keys_for_groq_gemini_sambanova_openrouter_cloudflare_nvidia_nim",
+    "real_cross_provider_concurrency_deferred_8gb_ram",
+    "antigravity_internal_run_command_denial",
+    "codex_exit_137_unexplained",
+    "live_cross_provider_coding_agent_messaging_not_smoke_tested"
+  ],
+  "latest_test_results": {
+    "default_suite": "72 passed, 2 skipped, 9 warnings in 18.82s",
+    "ruff": "All checks passed",
+    "phase4_ollama_live_smoke": "READY, 20 OBSERVED tokens, 2.0409s, unloaded via keep_alive=0",
+    "phase5_real_mcp_ollama_e2e": "passed (child COMPLETED, 372 OBSERVED tokens, pytest exit 0, merged 7740080926bd, /api/ps empty)",
+    "phase6_cli_matrix": "passed"
+  },
+  "alembic_latest_revision": "f6a4b1c3d507",
+  "local_db_revision": "f6a4b1c3d507",
+  "local_db_backup_path": "backend/agentos.db.bak.20261219T172136Z",
+  "final_report": "FINAL_OPERATIONAL_ACCEPTANCE.md",
+  "last_checkpoint_timestamp": "2026-12-19T17:28:00Z"
+}

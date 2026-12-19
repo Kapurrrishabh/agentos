@@ -23,6 +23,7 @@ from app.providers.manager import ProviderManager
 from app.providers.mock_provider import MockProvider
 from app.services.approval_service import ApprovalService
 from app.services.workspace_service import WorkspaceService
+from app.workspaces.ownership import FileOwnershipManager
 
 
 class NoEligibleProviderError(RuntimeError):
@@ -95,6 +96,16 @@ class TaskDispatchService:
         requested_path = requested_path.resolve()
         if not requested_path.is_relative_to(workspace_root):
             return cancelled
+
+        if provider_session.workspace_id:
+            ownership = FileOwnershipManager(self.db)
+            if not ownership.is_write_authorized(
+                workspace_id=provider_session.workspace_id,
+                target_path=str(requested_path),
+                project_root=workspace_root,
+                worktree_root=workspace_root,
+            ):
+                return cancelled
 
         options = params.get("options")
         if not isinstance(options, list):
@@ -254,11 +265,11 @@ class TaskDispatchService:
             raise RuntimeError("Task project not found")
 
         workspace = self.workspace_service.create_or_resume(project, task)
-        workspace.file_ownership_json = {
-            "task_id": task.id,
-            "role": task.role_required,
-            "files": [],
-        }
+        ownership_meta = dict(workspace.file_ownership_json or {})
+        ownership_meta["task_id"] = task.id
+        ownership_meta["role"] = task.role_required
+        ownership_meta.setdefault("files", [])
+        workspace.file_ownership_json = ownership_meta
         self.db.add(workspace)
         self.db.commit()
 
@@ -485,11 +496,13 @@ class TaskDispatchService:
         changes = self.workspace_service.inspect_changes(workspace)
         if changes["modified"]:
             changes = self.workspace_service.checkpoint_successful_changes(workspace)
-        workspace.file_ownership_json = {
-            "task_id": task.id,
-            "role": task.role_required,
-            "files": changes["files"],
-        }
+        ownership_meta = dict(workspace.file_ownership_json or {})
+        ownership_meta["task_id"] = task.id
+        ownership_meta["role"] = task.role_required
+        ownership_meta["files"] = changes["files"]
+        if changes.get("commit"):
+            ownership_meta["head_commit"] = changes["commit"]
+        workspace.file_ownership_json = ownership_meta
 
         checkpoint = TaskCheckpoint(
             task_id=task.id,
