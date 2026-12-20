@@ -19,10 +19,13 @@ from app.database.models import (
     WorkerRun,
 )
 from app.database.models import Session as SessionRow
+from app.delegation.quality import QualityCheckResult, WorkerOutputValidator
 from app.inference.context_manager import ContextManager
 from app.inference.schemas.capability import BudgetPolicy, PrivacyPolicy, RoutingMode
 from app.inference.schemas.request import ChatMessage, RoutingRequirement
 from app.inference.worker_pool import InferenceWorkerPool
+from app.memory.graph_store import ProjectGraphStore
+from app.memory.session_bootstrap import SessionBootstrapEngine
 from app.services.message_service import MessageService
 
 
@@ -55,6 +58,11 @@ class DelegationRequest(BaseModel):
     routing_mode: RoutingMode | None = None
     caller_session_id: str | None = None
     required_for_parent: bool = True
+    supplied_context: str | None = None
+    expected_output_schema: dict[str, object] | None = None
+    required_terms: list[str] = Field(default_factory=list)
+    max_input_tokens: int = Field(default=1500, ge=256, le=8192)
+    max_quality_retries: int = Field(default=1, ge=0, le=2)
 
 
 TERMINAL_CHILD_STATES = frozenset(
@@ -73,6 +81,8 @@ class DelegationService:
         worker_pool: InferenceWorkerPool | None = None,
         context_manager: ContextManager | None = None,
         message_service: MessageService | None = None,
+        bootstrap_engine: SessionBootstrapEngine | None = None,
+        validator: WorkerOutputValidator | None = None,
         max_depth: int = 3,
         max_children_per_task: int = 8,
     ) -> None:
@@ -80,6 +90,10 @@ class DelegationService:
         self.worker_pool = worker_pool
         self.context_manager = context_manager or ContextManager()
         self.message_service = message_service or MessageService(db)
+        self.bootstrap_engine = bootstrap_engine or SessionBootstrapEngine(
+            db, context_manager=self.context_manager
+        )
+        self.validator = validator or WorkerOutputValidator()
         self.max_depth = max(1, max_depth)
         self.max_children_per_task = max(1, max_children_per_task)
 
@@ -216,24 +230,169 @@ class DelegationService:
         self.db.refresh(child)
         return child
 
-    async def delegate_and_execute(
+    def _build_worker_context(
         self,
-        request: DelegationRequest,
         *,
-        worker_pool: InferenceWorkerPool | None = None,
-    ) -> dict[str, object]:
-        pool = worker_pool or self.worker_pool
-        child = self.create_delegated_task(request)
-        if pool is None:
-            return self.get_status(child.id)
+        project: Project | None,
+        parent: Task | None,
+        child: Task,
+        request: DelegationRequest,
+    ) -> tuple[dict[str, object], str, int]:
+        """Build a bounded ContextBundle-backed prompt payload without dumping the whole repo."""
+        import json
+        from pathlib import Path
 
-        project = self.db.get(Project, child.project_id)
+        bundle = None
+        if project is not None and Path(project.root_path).is_dir():
+            graph_store: ProjectGraphStore | None = None
+            graph_file = Path(project.root_path).resolve() / ".agentos" / "graph" / "project.lbdb"
+            if graph_file.exists():
+                try:
+                    graph_store = ProjectGraphStore(project.root_path)
+                except Exception:
+                    graph_store = None
+            try:
+                bundle = self.bootstrap_engine.build_bundle(
+                    project_id=project.id,
+                    task_id=child.id,
+                    session_id=request.caller_session_id,
+                    max_input_tokens=request.max_input_tokens,
+                    graph_store=graph_store,
+                    relevant_file_paths=request.relevant_files,
+                    persist_artifacts=False,
+                )
+            finally:
+                if graph_store is not None:
+                    graph_store.close()
+
+        char_budget = max(1024, request.max_input_tokens * 4)
+        supplied = (request.supplied_context or "").strip()
+
         packet = self.context_manager.build_packet(
             task_description=request.description,
             acceptance_criteria=request.acceptance_criteria,
             project_root=project.root_path if project else None,
             relevant_file_paths=request.relevant_files,
         )
+
+        # Keep critical rules, parent/child objectives, criteria, and privacy first.
+        payload: dict[str, object] = {
+            "privacy_policy": request.privacy.value,
+            "parent_task": {
+                "task_id": parent.id,
+                "name": parent.name,
+                "description": parent.description[:500],
+                "acceptance_criteria": list(parent.acceptance_criteria or []),
+            }
+            if parent is not None
+            else None,
+            "child_task": {
+                "task_id": child.id,
+                "title": request.title,
+                "objective": request.description,
+                "task_type": request.task_type,
+                "complexity": request.complexity,
+                "acceptance_criteria": list(request.acceptance_criteria),
+            },
+            "rules": {
+                "global": bundle.global_rules if bundle else "",
+                "security": bundle.security_constraints if bundle else "",
+            },
+            "project_summary": bundle.project_summary if bundle else "",
+            "decisions_excerpt": bundle.decisions_excerpt if bundle else "",
+            "graph_context": list(bundle.graph_context) if bundle else [],
+            "relevant_files": list(bundle.relevant_files)
+            if bundle and bundle.relevant_files
+            else list(packet.relevant_files),
+            "supplied_context": "",
+            "required_terms": list(request.required_terms),
+            "expected_output_schema": request.expected_output_schema,
+            "context_budget_tokens": request.max_input_tokens,
+        }
+
+        if supplied:
+            base_len = len(json.dumps(payload, default=str))
+            remaining = max(0, char_budget - base_len)
+            payload["supplied_context"] = supplied[:remaining]
+
+        serialized = json.dumps(payload, sort_keys=True, default=str)
+        checksum = bundle.bundle_checksum if bundle else packet.packet_hash
+        est_tokens = max(
+            bundle.estimated_tokens if bundle else 1,
+            self.context_manager.estimate_tokens(serialized),
+        )
+        return payload, checksum, est_tokens
+
+    def _escalate_child(
+        self,
+        *,
+        child: Task,
+        request: DelegationRequest,
+        reason: str,
+        bundle_checksum: str | None = None,
+        quality_report: QualityCheckResult | None = None,
+        attempts: int = 0,
+    ) -> dict[str, object]:
+        transition_task(child.status, TaskStatus.BLOCKED)
+        child.status = TaskStatus.BLOCKED.value
+        child.error_message = reason
+        self.db.add(child)
+        self.db.add(
+            TaskCheckpoint(
+                task_id=child.id,
+                checkpoint_type="delegation_escalated",
+                payload_json={
+                    "parent_task_id": request.parent_task_id,
+                    "escalation_reason": reason,
+                    "bundle_checksum": bundle_checksum,
+                    "attempts": attempts,
+                    "quality_report": quality_report.model_dump(mode="json")
+                    if quality_report
+                    else None,
+                },
+            )
+        )
+        self.db.add(
+            AuditLog(
+                actor_type="orchestrator",
+                actor_id="delegation_quality_gate",
+                action="delegation_escalated_to_senior",
+                resource_type="task",
+                resource_id=child.id,
+                result="blocked",
+                metadata_json={
+                    "parent_task_id": request.parent_task_id,
+                    "reason": reason,
+                    "attempts": attempts,
+                },
+            )
+        )
+        self.db.commit()
+        status = self.get_result(child.id)
+        status["needs_senior_escalation"] = True
+        status["escalation_reason"] = reason
+        status["quality_report"] = (
+            quality_report.model_dump(mode="json") if quality_report else None
+        )
+        status["attempts"] = attempts
+        status["bundle_checksum"] = bundle_checksum
+        return status
+
+    async def delegate_and_execute(
+        self,
+        request: DelegationRequest,
+        *,
+        worker_pool: InferenceWorkerPool | None = None,
+    ) -> dict[str, object]:
+        import json
+
+        pool = worker_pool or self.worker_pool
+        child = self.create_delegated_task(request)
+        if pool is None:
+            return self.get_status(child.id)
+
+        project = self.db.get(Project, child.project_id)
+        parent = self.db.get(Task, request.parent_task_id)
 
         # Transition child cleanly to RUNNING
         transition_task(child.status, TaskStatus.QUEUED)
@@ -247,66 +406,140 @@ class DelegationService:
         child.started_at = datetime.now(UTC)
         self.db.commit()
 
+        # Pre-execution guard: never ask small inference workers to do high-risk/autonomous coding
+        should_escalate, escalation_reason = self.validator.should_escalate_before_execution(
+            task_type=request.task_type,
+            complexity=request.complexity,
+            required_capabilities=request.required_capabilities,
+        )
+        if should_escalate and escalation_reason:
+            return self._escalate_child(
+                child=child,
+                request=request,
+                reason=escalation_reason,
+                attempts=0,
+            )
+
+        context_payload, bundle_checksum, est_input_tokens = self._build_worker_context(
+            project=project,
+            parent=parent,
+            child=child,
+            request=request,
+        )
+        context_provided = bool(
+            request.supplied_context
+            or context_payload.get("relevant_files")
+            or context_payload.get("graph_context")
+        )
+
         requirement = RoutingRequirement(
             task_id=child.id,
             parent_task_id=request.parent_task_id,
             task_type=request.task_type,
             complexity=request.complexity,  # type: ignore[arg-type]
             required_capabilities=request.required_capabilities,
-            input_tokens_estimate=self.context_manager.estimate_tokens(packet.model_dump_json()),
+            input_tokens_estimate=est_input_tokens,
             max_output_tokens=request.max_output_tokens,
             privacy=request.privacy,
             budget_policy=request.budget_policy,
             mode=request.routing_mode,
         )
-        messages = [
-            ChatMessage(
-                role="system",
-                content=(
-                    "You are a bounded AgentOS inference worker. "
-                    "Complete only the delegated subtask and satisfy all acceptance criteria."
-                ),
-            ),
-            ChatMessage(role="user", content=packet.model_dump_json()),
-        ]
-        try:
-            response, plan = await pool.execute_routed(
-                requirement=requirement,
-                messages=messages,
-                request_id=f"del-{child.id[:12]}",
-            )
-        except Exception as exc:
-            transition_task(child.status, TaskStatus.FAILED)
-            child.status = TaskStatus.FAILED.value
-            child.error_message = str(exc)
-            self.db.add(child)
-            self.db.add(
-                TaskCheckpoint(
-                    task_id=child.id,
-                    checkpoint_type="delegation_failed",
-                    payload_json={"error": str(exc)},
+
+        max_attempts = 1 + request.max_quality_retries
+        last_response = None
+        last_plan = None
+        last_quality: QualityCheckResult | None = None
+        feedback = ""
+
+        for attempt in range(1, max_attempts + 1):
+            user_content = json.dumps(context_payload, default=str)
+            if feedback:
+                user_content += (
+                    "\n\nPREVIOUS ATTEMPT QUALITY FEEDBACK (fix all issues):\n" + feedback
                 )
+            messages = [
+                ChatMessage(
+                    role="system",
+                    content=(
+                        "You are a bounded AgentOS inference worker. "
+                        "Use only the provided context packet, complete only the delegated "
+                        "subtask, and satisfy every acceptance criterion."
+                    ),
+                ),
+                ChatMessage(role="user", content=user_content),
+            ]
+            req_id = f"del-{child.id[:12]}" if attempt == 1 else f"del-{child.id[:12]}-q{attempt}"
+            try:
+                response, plan = await pool.execute_routed(
+                    requirement=requirement,
+                    messages=messages,
+                    request_id=req_id,
+                )
+            except Exception as exc:
+                transition_task(child.status, TaskStatus.FAILED)
+                child.status = TaskStatus.FAILED.value
+                child.error_message = str(exc)
+                self.db.add(child)
+                self.db.add(
+                    TaskCheckpoint(
+                        task_id=child.id,
+                        checkpoint_type="delegation_failed",
+                        payload_json={"error": str(exc), "bundle_checksum": bundle_checksum},
+                    )
+                )
+                self.db.commit()
+                return self.get_status(child.id)
+
+            last_response = response
+            last_plan = plan
+            last_quality = self.validator.validate(
+                response.content,
+                acceptance_criteria=request.acceptance_criteria,
+                expected_output_schema=request.expected_output_schema,
+                required_terms=request.required_terms,
+                structured_output=response.structured_output,
+                context_provided=context_provided,
             )
-            self.db.commit()
-            return self.get_status(child.id)
+            if last_quality.passed:
+                break
+            feedback = "\n".join(f"- {issue}" for issue in last_quality.issues)
+
+        assert last_response is not None and last_plan is not None and last_quality is not None
 
         artifact = Artifact(
             project_id=child.project_id,
             task_id=child.id,
             artifact_type="delegation_result",
-            checksum=packet.packet_hash,
+            checksum=bundle_checksum,
             metadata_json={
                 "parent_task_id": request.parent_task_id,
-                "request_id": response.request_id,
-                "provider_type": response.provider_type,
-                "model_id": response.model_id,
-                "content": response.content,
-                "structured_output": response.structured_output,
-                "routing_decision_id": plan.decision_id,
-                "usage": response.usage.model_dump(mode="json"),
+                "request_id": last_response.request_id,
+                "provider_type": last_response.provider_type,
+                "model_id": last_response.model_id,
+                "content": last_quality.normalized_content,
+                "structured_output": last_quality.structured_output,
+                "routing_decision_id": last_plan.decision_id,
+                "bundle_checksum": bundle_checksum,
+                "estimated_context_tokens": est_input_tokens,
+                "quality_report": last_quality.model_dump(mode="json"),
+                "attempts": attempt,
+                "usage": last_response.usage.model_dump(mode="json"),
             },
         )
         self.db.add(artifact)
+        self.db.commit()
+
+        if not last_quality.passed:
+            return self._escalate_child(
+                child=child,
+                request=request,
+                reason=last_quality.escalation_reason
+                or "Worker output failed quality validation after bounded retries.",
+                bundle_checksum=bundle_checksum,
+                quality_report=last_quality,
+                attempts=attempt,
+            )
+
         transition_task(child.status, TaskStatus.COMPLETED)
         child.status = TaskStatus.COMPLETED.value
         child.completed_at = datetime.now(UTC)
@@ -316,10 +549,14 @@ class DelegationService:
                 task_id=child.id,
                 checkpoint_type="delegation_completed",
                 payload_json={
-                    "request_id": response.request_id,
-                    "provider_type": response.provider_type,
-                    "model_id": response.model_id,
-                    "routing_decision_id": plan.decision_id,
+                    "request_id": last_response.request_id,
+                    "provider_type": last_response.provider_type,
+                    "model_id": last_response.model_id,
+                    "routing_decision_id": last_plan.decision_id,
+                    "bundle_checksum": bundle_checksum,
+                    "estimated_context_tokens": est_input_tokens,
+                    "attempts": attempt,
+                    "quality_passed": True,
                 },
             )
         )
@@ -338,9 +575,11 @@ class DelegationService:
                     payload={
                         "delegated_task_id": child.id,
                         "parent_task_id": request.parent_task_id,
-                        "provider_type": response.provider_type,
-                        "model_id": response.model_id,
-                        "request_id": response.request_id,
+                        "provider_type": last_response.provider_type,
+                        "model_id": last_response.model_id,
+                        "request_id": last_response.request_id,
+                        "bundle_checksum": bundle_checksum,
+                        "quality_passed": True,
                     },
                 )
         return self.get_result(child.id)

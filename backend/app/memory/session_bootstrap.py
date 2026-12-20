@@ -65,13 +65,15 @@ class SessionBootstrapEngine:
         max_input_tokens: int = 2000,
         graph_store: ProjectGraphStore | None = None,
         relevant_file_paths: list[str] | None = None,
+        persist_artifacts: bool = True,
     ) -> ContextBundle:
         project = self.db.get(Project, project_id)
         if project is None:
             raise ValueError(f"Project not found: {project_id}")
 
         store = MarkdownMemoryStore(project.root_path)
-        store.initialize()
+        if persist_artifacts:
+            store.initialize()
 
         global_rules, _ = store.read_with_hash(".agentos/rules/common.md")
         security_rules, _ = store.read_with_hash(".agentos/rules/security.md")
@@ -170,21 +172,22 @@ class SessionBootstrapEngine:
         bundle.bundle_checksum = checksum
         self._bundle_cache[checksum] = bundle
 
-        manifest_path = store.context_dir / "bootstrap_manifest.json"
-        store.atomic_write(
-            manifest_path,
-            json.dumps(
-                {
-                    "project_id": project.id,
-                    "task_id": task_id,
-                    "session_id": session_id,
-                    "bundle_checksum": checksum,
-                    "estimated_tokens": bundle.estimated_tokens,
-                    "updated_at": bundle.created_at,
-                },
-                indent=2,
-            ),
-        )
+        if persist_artifacts:
+            manifest_path = store.context_dir / "bootstrap_manifest.json"
+            store.atomic_write(
+                manifest_path,
+                json.dumps(
+                    {
+                        "project_id": project.id,
+                        "task_id": task_id,
+                        "session_id": session_id,
+                        "bundle_checksum": checksum,
+                        "estimated_tokens": bundle.estimated_tokens,
+                        "updated_at": bundle.created_at,
+                    },
+                    indent=2,
+                ),
+            )
         self.db.add(
             AuditLog(
                 actor_type="session" if session_id else "orchestrator",

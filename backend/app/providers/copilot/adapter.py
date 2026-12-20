@@ -3,6 +3,9 @@ from pathlib import Path
 from typing import Any
 
 from app.models.provider import (
+    AccountAuthInfo,
+    CapabilityState,
+    CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
     ProviderExecutionResult,
@@ -18,6 +21,7 @@ from app.providers.acp_client import (
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
+from app.providers.events import normalize_provider_event
 from app.providers.executable import find_provider_executable
 
 
@@ -25,6 +29,7 @@ class CopilotACPProvider(AgentProvider):
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or find_provider_executable("copilot")
         self._transports: dict[str, tuple[ACPTransport, str]] = {}
+        self._last_exit_codes: dict[str, int | None] = {}
 
     async def health_check(self) -> ProviderHealth:
         if self.executable is None:
@@ -62,13 +67,60 @@ class CopilotACPProvider(AgentProvider):
         finally:
             await transport.close()
 
+    async def get_account_auth(self) -> AccountAuthInfo:
+        ok = await self.authenticate_status()
+        return AccountAuthInfo(
+            authenticated=ok,
+            auth_type="github_copilot_cli" if ok else "unknown",
+            entitlement_notes="ACP public preview; remaining subscription quota UNKNOWN",
+            uses_api_key=False,
+        )
+
+    async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
+        avail = (
+            CapabilityState.VERIFIED if self.executable is not None else CapabilityState.UNSUPPORTED
+        )
+        return CodingAgentCapabilityMatrix(
+            authentication=avail,
+            session_creation=avail,
+            streaming=avail,
+            file_read=avail,
+            file_write=avail,
+            tool_calling=avail,
+            shell_execution=CapabilityState.BLOCKED_BY_POLICY,
+            permission_requests=avail,
+            structured_output=CapabilityState.SUPPORTED_UNTESTED,
+            usage_reporting=CapabilityState.UNKNOWN,
+            cancellation=CapabilityState.SUPPORTED_UNTESTED
+            if self.executable
+            else CapabilityState.UNSUPPORTED,
+            session_resume=CapabilityState.UNSUPPORTED,
+            context_capacity=CapabilityState.UNKNOWN,
+            model_availability=CapabilityState.SUPPORTED_UNTESTED
+            if self.executable
+            else CapabilityState.UNSUPPORTED,
+            workspace_support=avail,
+            sandbox_controls=avail,
+        )
+
     async def get_capabilities(self) -> ProviderCapabilities:
+        matrix = await self.get_capability_matrix()
         return ProviderCapabilities(
             supports_sessions=self.executable is not None,
             supports_resume=True,
             supports_streaming=True,
             supports_cancellation=True,
             supports_usage=True,
+            transport="acp_stdio",
+            supports_file_edits=self.executable is not None,
+            supports_command_execution=False,
+            supports_cold_resume=False,
+            known_limitations=(
+                "shell intentionally denied (--deny-tool=shell) under write-scoped sessions",
+                "remaining subscription quota is UNKNOWN",
+                "cold-restart resume unsupported (process must stay attached)",
+            ),
+            capability_matrix=matrix,
         )
 
     async def get_availability(self) -> ProviderAvailability:
@@ -136,13 +188,18 @@ class CopilotACPProvider(AgentProvider):
                 message_event = transport.events.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            events.append(normalize_acp_event(message_event))
+            normalized = normalize_acp_event(message_event)
+            normalized["payload"]["normalized_type"] = normalize_provider_event(
+                "copilot", normalized["event_type"], normalized["payload"]
+            ).value
+            events.append(normalized)
             text_chunks.append(acp_event_text(message_event))
         from app.models.provider import ProviderEvent
 
         return ProviderExecutionResult(
             output=str(result.get("response", result.get("output", ""))) or "".join(text_chunks),
             events=tuple(ProviderEvent.model_validate(event) for event in events),
+            exit_code=transport.process.returncode if transport.process is not None else None,
         )
 
     async def get_events(self, provider_session_id: str):
@@ -161,7 +218,14 @@ class CopilotACPProvider(AgentProvider):
     async def close_session(self, provider_session_id: str) -> None:
         transport_entry = self._transports.pop(provider_session_id, None)
         if transport_entry:
+            proc = transport_entry[0].process
             await transport_entry[0].close()
+            self._last_exit_codes[provider_session_id] = (
+                proc.returncode if proc is not None else None
+            )
+
+    def get_last_exit_status(self, provider_session_id: str) -> int | None:
+        return self._last_exit_codes.get(provider_session_id)
 
     async def get_usage(self) -> ProviderUsage:
         return ProviderUsage(

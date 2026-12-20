@@ -10,6 +10,15 @@ from sqlalchemy.orm import Session
 
 from app.core.dag_scheduler import DAGScheduler
 from app.core.provider_registry import ProviderRegistry
+from app.credentials import (
+    CredentialManager,
+    CredentialValidationError,
+    ProviderCategory,
+    ProviderConnectionRegistry,
+    ProviderOnboardingService,
+    ProviderStatusReport,
+    SecureBackendError,
+)
 from app.database.models import (
     Agent,
     Approval,
@@ -77,6 +86,7 @@ mcp_app = typer.Typer(help="Local AgentOS MCP server and provider config snippet
 graph_app = typer.Typer(help="Local LadybugDB project knowledge graph")
 memory_app = typer.Typer(help="Persistent local Markdown memory and proposals")
 context_app = typer.Typer(help="Token-bounded session bootstrap context inspection")
+credentials_app = typer.Typer(help="Secure OS Keychain credential status (no secrets printed)")
 app.add_typer(providers_app, name="providers")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(tasks_app, name="tasks")
@@ -90,6 +100,7 @@ app.add_typer(mcp_app, name="mcp")
 app.add_typer(graph_app, name="graph")
 app.add_typer(memory_app, name="memory")
 app.add_typer(context_app, name="context")
+app.add_typer(credentials_app, name="credentials")
 
 console = Console()
 
@@ -286,26 +297,30 @@ def providers_doctor() -> None:
 
 @providers_app.command("test")
 def providers_test(
-    provider: str,
+    provider: str | None = typer.Argument(
+        None, help="Optional provider ID to test (tests all if omitted)"
+    ),
     real: bool = typer.Option(False, "--real", help="Opt in to a real provider smoke turn"),
     cwd: str = typer.Option(None, "--cwd", help="Disposable repository or worktree path"),
 ) -> None:
-    from app.providers.antigravity.adapter import AntigravityACPProvider
-    from app.providers.codex.adapter import CodexSDKProvider
-    from app.providers.copilot.adapter import CopilotACPProvider
-
-    adapter = {
-        "antigravity": AntigravityACPProvider,
-        "copilot": CopilotACPProvider,
-        "codex": CodexSDKProvider,
-    }.get(provider)
-    if adapter is None:
-        console.print(f"[red]Unknown provider: {provider}[/red]")
-        raise typer.Exit(code=2)
-
-    provider_adapter = adapter()
-
     if real:
+        if not provider:
+            console.print("[red]Pass a coding-agent provider ID with --real.[/red]")
+            raise typer.Exit(code=2)
+        from app.providers.antigravity.adapter import AntigravityACPProvider
+        from app.providers.codex.adapter import CodexSDKProvider
+        from app.providers.copilot.adapter import CopilotACPProvider
+
+        adapter = {
+            "antigravity": AntigravityACPProvider,
+            "copilot": CopilotACPProvider,
+            "codex": CodexSDKProvider,
+        }.get(provider)
+        if adapter is None:
+            console.print(f"[red]Unknown coding-agent provider: {provider}[/red]")
+            raise typer.Exit(code=2)
+
+        provider_adapter = adapter()
 
         async def real_smoke() -> dict[str, str]:
             agentos_session_id = __import__("uuid").uuid4().hex
@@ -334,16 +349,17 @@ def providers_test(
         console.print(f"Output: {smoke_result['output']}")
         return
 
-    async def smoke() -> tuple[str, bool]:
-        health = await provider_adapter.health_check()
-        authenticated = await provider_adapter.authenticate_status()
-        return health.status, authenticated
-
-    health, authenticated = asyncio.run(smoke())
-    console.print(f"Health: {health}")
-    console.print(f"Authentication: {'yes' if authenticated else 'unknown/no'}")
-    if health == "OFFLINE" or not authenticated:
-        raise typer.Exit(code=1)
+    session = db()
+    service = _get_provider_onboarding(session)
+    try:
+        if provider:
+            reports = [asyncio.run(service.test_provider(provider))]
+        else:
+            reports = asyncio.run(service.test_all())
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from None
+    console.print(_render_provider_group_table("Provider Tests", reports))
 
 
 @app.command()
@@ -1148,7 +1164,12 @@ def models_list(ctx: typer.Context) -> None:
 def models_discover() -> None:
     session = db()
     registry = InferenceModelRegistry(session)
-    result = asyncio.run(discover_inference_ecosystem(registry=registry))
+    result = asyncio.run(
+        discover_inference_ecosystem(
+            registry=registry,
+            credential_manager=CredentialManager(session),
+        )
+    )
 
     health_table = Table(title="Inference Provider Health")
     health_table.add_column("Provider")
@@ -1746,8 +1767,310 @@ def approve(
     console.print(f"Approval {approval.id}: {approval.approval_status}")
 
 
+def _render_provider_group_table(title: str, reports: list[ProviderStatusReport]) -> Table:
+    table = Table(title=title)
+    table.add_column("Provider")
+    table.add_column("ID")
+    table.add_column("State")
+    table.add_column("Auth Source")
+    table.add_column("Eligibility")
+    table.add_column("Billing Bucket")
+    table.add_column("Detail")
+    for report in reports:
+        states = [report.connection_state.value]
+        for extra in report.additional_states:
+            if extra.value not in states:
+                states.append(extra.value)
+        table.add_row(
+            report.display_name,
+            report.provider_type,
+            ", ".join(states[:3]),
+            report.auth_source,
+            report.eligibility_status.value,
+            report.billing_bucket,
+            report.detail,
+        )
+    return table
+
+
+def _get_provider_onboarding(session: Session) -> ProviderOnboardingService:
+    return ProviderOnboardingService(session)
+
+
+@providers_app.command("list")
+def providers_list_cmd() -> None:
+    """List all known coding-agent, inference, and research providers grouped by category."""
+    session = db()
+    report = asyncio.run(_get_provider_onboarding(session).discover_all())
+    console.print(_render_provider_group_table("Senior Coding Agents", report.coding_agents))
+    console.print(_render_provider_group_table("Inference Providers", report.inference_providers))
+    console.print(
+        _render_provider_group_table(
+            "Research & Search Providers (Credential Onboarding Only — Execution Phase 3)",
+            report.research_providers,
+        )
+    )
+    if report.suggestions:
+        console.print("\n[bold]Suggestions[/bold]")
+        for suggestion in report.suggestions:
+            console.print(f"  - {suggestion}")
+
+
+@providers_app.command("inspect")
+def providers_inspect(provider: str) -> None:
+    """Inspect health, capabilities, non-secret credentials metadata, and models."""
+    session = db()
+    service = _get_provider_onboarding(session)
+    try:
+        data = asyncio.run(service.inspect_provider(provider))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    desc = data["descriptor"]
+    status_info = data["status"]
+    assert isinstance(desc, dict) and isinstance(status_info, dict)
+    table = Table(title=f"Provider Inspect: {desc['display_name']} ({desc['provider_type']})")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("Category", str(desc["category"]))
+    table.add_row("Connection State", str(status_info["connection_state"]))
+    table.add_row("Authenticated", "yes" if status_info["authenticated"] else "no")
+    table.add_row("Healthy", "yes" if status_info["healthy"] else "no")
+    table.add_row("Session Ready", "yes" if status_info["session_ready"] else "no")
+    table.add_row("Eligibility", str(status_info["eligibility_status"]))
+    table.add_row("Billing Bucket", str(status_info["billing_bucket"]))
+    table.add_row("Quota", str(status_info["quota_summary"]))
+    table.add_row("Auth Source", str(status_info["auth_source"]))
+    table.add_row(
+        "Execution Implemented",
+        "yes" if status_info["execution_implemented"] else "no (deferred Phase 3)",
+    )
+    table.add_row("Capabilities", str(status_info.get("capabilities_summary", {})))
+    table.add_row("Detail", str(status_info.get("detail", "")))
+    if desc.get("notes"):
+        table.add_row("Notes", str(desc["notes"]))
+    console.print(table)
+
+    creds = data["credentials"]
+    if isinstance(creds, list) and creds:
+        ctable = Table(title="Credential Metadata (Secrets Never Displayed)")
+        ctable.add_column("Name")
+        ctable.add_column("Ref")
+        ctable.add_column("Auth Method")
+        ctable.add_column("Status")
+        ctable.add_column("Rotations")
+        ctable.add_column("In Keychain")
+        for c in creds:
+            ctable.add_row(
+                str(c["credential_name"]),
+                str(c["credential_ref"]),
+                str(c["auth_method"]),
+                str(c["connection_status"]),
+                str(c["rotation_count"]),
+                "yes" if c["has_secret_in_store"] else "no",
+            )
+        console.print(ctable)
+
+    models = data["models"]
+    if isinstance(models, list) and models:
+        mtable = Table(title="Discovered Models")
+        mtable.add_column("Model ID")
+        mtable.add_column("Context")
+        mtable.add_column("Tools")
+        mtable.add_column("Structured")
+        mtable.add_column("Cost Class")
+        for m in models:
+            mtable.add_row(
+                str(m["model_id"]),
+                str(m["context_limit"] or "unknown"),
+                str(m["tool_calling"]),
+                str(m["structured_output"]),
+                str(m["cost_classification"]),
+            )
+        console.print(mtable)
+
+
+@credentials_app.command("status")
+def credentials_status() -> None:
+    """Display OS Keychain verification status and non-secret credential metadata."""
+    session = db()
+    manager = CredentialManager(session)
+    registry = ProviderConnectionRegistry()
+    backend = manager.check_backend()
+
+    btable = Table(title="Secure Credential Backend")
+    btable.add_column("Field")
+    btable.add_column("Value")
+    btable.add_row("Platform", backend.platform)
+    btable.add_row("Backend", f"{backend.backend_module}.{backend.backend_name}")
+    btable.add_row("Secure", "[green]yes[/green]" if backend.is_secure else "[red]no[/red]")
+    btable.add_row("Available", "yes" if backend.available else "no")
+    btable.add_row("Detail", backend.reason)
+    console.print(btable)
+
+    rows = manager.get_status(env_var_map=registry.env_var_map())
+    table = Table(title="Stored Credential Metadata (No Secrets Stored in SQLite)")
+    table.add_column("Provider")
+    table.add_column("Category")
+    table.add_column("Field")
+    table.add_column("Method")
+    table.add_column("Status")
+    table.add_column("In Keychain")
+    table.add_column("Env Set")
+    table.add_column("Rotations")
+    for row in rows:
+        table.add_row(
+            row.provider_type,
+            row.category,
+            row.credential_name,
+            row.auth_method,
+            row.connection_status,
+            "yes" if row.has_secret_in_store else "no",
+            "yes" if row.has_env_fallback else "no",
+            str(row.rotation_count),
+        )
+    console.print(table)
+
+
+@app.command("connect")
+def connect_provider(
+    provider: str = typer.Argument(..., help="Provider ID (e.g. groq, gemini, tavily, codex)"),
+) -> None:
+    """Interactively connect a provider using hidden input stored in macOS Keychain."""
+    session = db()
+    registry = ProviderConnectionRegistry()
+    service = _get_provider_onboarding(session)
+    try:
+        desc = registry.require(provider)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    console.print(f"[bold]Connecting {desc.display_name}.[/bold]")
+    if desc.category == ProviderCategory.CODING_AGENT:
+        console.print(
+            f"{desc.display_name} uses native CLI authentication (tokens are never copied)."
+        )
+        if desc.native_login_command:
+            console.print(f"Native login command: [cyan]{desc.native_login_command}[/cyan]")
+        report = asyncio.run(service.connect_provider(desc.provider_type))
+        console.print(_render_provider_group_table("Connection Status", [report]))
+        return
+
+    if desc.provider_type == "ollama":
+        report = asyncio.run(service.connect_provider("ollama"))
+        console.print(_render_provider_group_table("Connection Status", [report]))
+        return
+
+    backend = service.credentials.check_backend()
+    if not backend.is_secure or not backend.available:
+        console.print(f"[red]Cannot store credentials: {backend.reason}[/red]")
+        raise typer.Exit(code=1)
+
+    secrets: dict[str, str] = {}
+    for spec in desc.credential_fields:
+        if spec.is_secret:
+            console.print(
+                f"Enter your {spec.prompt_label}. Input is hidden and will be stored in "
+                "macOS Keychain."
+            )
+            value = typer.prompt(spec.prompt_label, hide_input=True)
+        else:
+            value = typer.prompt(spec.prompt_label, hide_input=False)
+        secrets[spec.credential_name] = value
+
+    try:
+        report = asyncio.run(service.connect_provider(desc.provider_type, secrets=secrets))
+    except (CredentialValidationError, SecureBackendError, ValueError) as exc:
+        console.print(f"[red]{service.credentials.redactor.redact(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+    console.print(_render_provider_group_table("Connection Status", [report]))
+
+
+@app.command("disconnect")
+def disconnect_provider_cmd(
+    provider: str = typer.Argument(..., help="Provider ID to disconnect and revoke credentials"),
+) -> None:
+    """Revoke stored OS Keychain credentials for a provider."""
+    session = db()
+    service = _get_provider_onboarding(session)
+    try:
+        report = service.disconnect_provider(provider)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from None
+    console.print(_render_provider_group_table("Disconnected", [report]))
+
+
+@app.command("setup")
+def setup_cmd(
+    non_interactive: bool = typer.Option(
+        False,
+        "--non-interactive",
+        help="Run full discovery and report without interactive prompts",
+    ),
+) -> None:
+    """First-run discovery and optional secure provider onboarding wizard."""
+    session = db()
+    service = _get_provider_onboarding(session)
+    report = asyncio.run(service.discover_all())
+
+    summary = Table(title="AgentOS Setup Environment")
+    summary.add_column("Check")
+    summary.add_column("Status")
+    summary.add_column("Detail")
+    summary.add_row("Platform", "ok", report.platform)
+    summary.add_row(
+        "Secure Keychain",
+        "[green]verified[/green]" if report.keychain_status.is_secure else "[red]unavailable[/red]",
+        f"{report.keychain_status.backend_module}.{report.keychain_status.backend_name}",
+    )
+    summary.add_row(
+        "Routing Policy",
+        report.routing_mode.value,
+        f"FREE_ONLY={'enforced' if report.free_only_enforced else 'off'}, "
+        f"paid_api={'enabled' if report.paid_api_enabled else 'disabled'}",
+    )
+    summary.add_row(
+        "Ollama Models",
+        str(len(report.ollama_models)),
+        ", ".join(report.ollama_models) if report.ollama_models else "none discovered",
+    )
+    console.print(summary)
+
+    console.print(_render_provider_group_table("Senior Coding Agents", report.coding_agents))
+    console.print(_render_provider_group_table("Inference Providers", report.inference_providers))
+    console.print(
+        _render_provider_group_table(
+            "Research & Search Providers (Credential Onboarding Only — Execution Phase 3)",
+            report.research_providers,
+        )
+    )
+
+    if report.suggestions:
+        console.print("\n[bold]Optional Connection Suggestions[/bold]")
+        for suggestion in report.suggestions:
+            console.print(f"  - {suggestion}")
+
+    if not non_interactive and console.is_terminal:
+        console.print("\n[dim]All providers are optional; AgentOS works with Ollama alone.[/dim]")
+        if typer.confirm("Connect a provider now?", default=False):
+            choice = typer.prompt("Provider ID to connect (or 'skip')", default="skip").strip()
+            if choice and choice.lower() != "skip":
+                connect_provider(choice)
+
+
 @app.command()
 def doctor() -> None:
+    session = db()
+    manager = CredentialManager(session)
+    backend = manager.check_backend()
+    cfg = InferenceConfig()
+    mode = _get_persisted_routing_mode(session)
+    service = _get_provider_onboarding(session)
+    report = asyncio.run(service.discover_all())
+
     table = Table(title="AgentOS Doctor")
     table.add_column("Check")
     table.add_column("Status")
@@ -1755,24 +2078,36 @@ def doctor() -> None:
     table.add_row("Python", "ok", __import__("sys").version.split()[0])
     table.add_row("SQLite", "ok", str(engine.url))
     table.add_row(
+        "Secure Keychain",
+        "ok" if backend.is_secure else "unavailable",
+        f"{backend.backend_module}.{backend.backend_name}",
+    )
+    table.add_row(
+        "FREE_ONLY Policy",
+        "enforced" if mode == RoutingMode.FREE_ONLY else mode.value,
+        f"paid_api_usage.enabled={cfg.paid_api_usage.enabled}",
+    )
+    table.add_row(
         "Git", "available" if shutil.which("git") else "missing", shutil.which("git") or ""
     )
-    table.add_row(
-        "Codex CLI",
-        "missing" if not shutil.which("codex") else "detected",
-        shutil.which("codex") or "",
-    )
-    table.add_row(
-        "Copilot CLI",
-        "missing" if not shutil.which("copilot") else "detected",
-        shutil.which("copilot") or "",
-    )
-    table.add_row(
-        "Antigravity CLI",
-        "missing" if not shutil.which("agy") else "detected",
-        shutil.which("agy") or "",
-    )
-    table.add_row("Codex SDK", "not checked", "No real provider smoke test executed")
+    for item in report.coding_agents:
+        table.add_row(
+            f"Coding: {item.display_name}",
+            item.connection_state.value,
+            item.detail,
+        )
+    for item in report.inference_providers:
+        table.add_row(
+            f"Inference: {item.display_name}",
+            item.connection_state.value,
+            f"auth={item.auth_source}, eligibility={item.eligibility_status.value}",
+        )
+    for item in report.research_providers:
+        table.add_row(
+            f"Research: {item.display_name}",
+            item.connection_state.value,
+            "deferred_phase_3",
+        )
     console.print(table)
 
 

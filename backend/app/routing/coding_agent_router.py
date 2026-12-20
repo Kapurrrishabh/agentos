@@ -1,12 +1,28 @@
-"""Dedicated coding-agent router kept strictly separate from stateless inference routing."""
+"""Dedicated capability-aware coding-agent router separate from stateless inference routing."""
 
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.database.models import Provider, RoutingDecision, Task
+from app.database.models import Provider, ProviderTurn, RoutingDecision, Task
 from app.database.models import Session as SessionRow
+from app.models.provider import CapabilityState
+
+
+class CodingTaskRequirement(BaseModel):
+    """Explicit requirements inspected by `CodingAgentRouter` before selecting an agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requires_file_write: bool = True
+    requires_shell: bool = False
+    agentos_can_verify_externally: bool = True
+    min_context_tokens: int | None = None
+    permission_mode: str = "scoped"
+    preferred_provider_types: list[str] = Field(default_factory=list)
+    min_free_memory_mb: int | None = None
+    available_memory_mb: int | None = None
 
 
 class CodingAgentCandidate(BaseModel):
@@ -32,20 +48,42 @@ class CodingAgentRoutePlan(BaseModel):
 
 
 class CodingAgentRouter:
-    """Deterministically selects a senior coding-agent provider (Codex/Antigravity/Copilot)."""
+    """Deterministically selects an authenticated, sufficiently capable coding-agent backend."""
 
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    def _historical_reliability_bonus(self, provider_id: str) -> float:
+        sessions = self.db.query(SessionRow.id).filter(SessionRow.provider_id == provider_id).all()
+        session_ids = [s[0] for s in sessions]
+        if not session_ids:
+            return 0.0
+        turns = (
+            self.db.query(ProviderTurn.status)
+            .filter(ProviderTurn.session_id.in_(session_ids))
+            .all()
+        )
+        if not turns:
+            return 0.0
+        ok = sum(1 for (st,) in turns if st == "completed")
+        rate = ok / len(turns)
+        return round((rate - 0.5) * 10.0, 2)
 
     def route(
         self,
         task: Task,
         *,
+        requirement: CodingTaskRequirement | None = None,
         allowed_provider_types: set[str] | None = None,
         preferred_provider_type: str | None = None,
         require_authenticated: bool = True,
         persist: bool = True,
     ) -> CodingAgentRoutePlan:
+        req = requirement or CodingTaskRequirement()
+        preferred_order = list(req.preferred_provider_types)
+        if preferred_provider_type and preferred_provider_type not in preferred_order:
+            preferred_order.insert(0, preferred_provider_type)
+
         query = self.db.query(Provider).filter(Provider.enabled.is_(True))
         if allowed_provider_types is not None:
             query = query.filter(Provider.provider_type.in_(allowed_provider_types))
@@ -56,6 +94,9 @@ class CodingAgentRouter:
 
         for provider in candidates:
             caps = dict(provider.capabilities_json or {})
+            matrix = caps.get("capability_matrix")
+            matrix_dict = matrix if isinstance(matrix, dict) else {}
+
             # Strictly exclude inference-only providers from coding-agent routing
             if caps.get("category") == "inference":
                 excluded.append(
@@ -82,6 +123,64 @@ class CodingAgentRouter:
                 )
                 continue
 
+            # Explicit capability matrix checks
+            if req.requires_file_write and matrix_dict:
+                fw = str(matrix_dict.get("file_write", CapabilityState.UNKNOWN.value))
+                if fw in {
+                    CapabilityState.UNSUPPORTED.value,
+                    CapabilityState.BLOCKED_BY_POLICY.value,
+                }:
+                    excluded.append(
+                        {
+                            "provider": provider.provider_type,
+                            "reason": f"capability_file_write:{fw}",
+                        }
+                    )
+                    continue
+
+            if req.requires_shell and matrix_dict:
+                sh = str(matrix_dict.get("shell_execution", CapabilityState.UNKNOWN.value))
+                if (
+                    sh
+                    in {CapabilityState.UNSUPPORTED.value, CapabilityState.BLOCKED_BY_POLICY.value}
+                    and not req.agentos_can_verify_externally
+                ):
+                    excluded.append(
+                        {
+                            "provider": provider.provider_type,
+                            "reason": "shell_unavailable_and_no_external_verifier",
+                        }
+                    )
+                    continue
+
+            if req.min_context_tokens is not None and matrix_dict:
+                ctx = matrix_dict.get("context_window_tokens")
+                if isinstance(ctx, int) and ctx < req.min_context_tokens:
+                    excluded.append(
+                        {
+                            "provider": provider.provider_type,
+                            "reason": f"context_window_too_small:{ctx}<{req.min_context_tokens}",
+                        }
+                    )
+                    continue
+
+            if (
+                req.min_free_memory_mb is not None
+                and req.available_memory_mb is not None
+                and req.available_memory_mb < req.min_free_memory_mb
+                and not caps.get("mock")
+            ):
+                excluded.append(
+                    {
+                        "provider": provider.provider_type,
+                        "reason": (
+                            f"memory_headroom_low:{req.available_memory_mb}MB"
+                            f"<{req.min_free_memory_mb}MB"
+                        ),
+                    }
+                )
+                continue
+
             active = (
                 self.db.query(SessionRow)
                 .filter(
@@ -98,12 +197,45 @@ class CodingAgentRouter:
                 continue
 
             score = 50.0
+            reasons = [
+                f"health={provider.health_status}",
+                f"auth={provider.authentication_status}",
+                f"slots={slots}",
+            ]
             if provider.health_status == "HEALTHY":
                 score += 20.0
             if provider.authentication_status == "AUTHENTICATED":
                 score += 15.0
-            if preferred_provider_type and provider.provider_type == preferred_provider_type:
-                score += 15.0
+
+            if matrix_dict:
+                if matrix_dict.get("file_write") == CapabilityState.VERIFIED.value:
+                    score += 5.0
+                    reasons.append("file_write=VERIFIED")
+                if req.requires_shell:
+                    sh = str(matrix_dict.get("shell_execution", CapabilityState.UNKNOWN.value))
+                    if sh == CapabilityState.VERIFIED.value:
+                        score += 8.0
+                        reasons.append("shell=VERIFIED")
+                    elif sh in {
+                        CapabilityState.BLOCKED_BY_POLICY.value,
+                        CapabilityState.UNSUPPORTED.value,
+                    }:
+                        score -= 4.0
+                        reasons.append(f"shell={sh}(external_verify)")
+                if matrix_dict.get("usage_reporting") == CapabilityState.VERIFIED.value:
+                    score += 2.0
+
+            if provider.provider_type in preferred_order:
+                idx = preferred_order.index(provider.provider_type)
+                pref_bonus = max(2.0, 15.0 - idx * 4.0)
+                score += pref_bonus
+                reasons.append(f"preferred_rank={idx + 1}")
+
+            rel_bonus = self._historical_reliability_bonus(provider.id)
+            if rel_bonus:
+                score += rel_bonus
+                reasons.append(f"reliability_adj={rel_bonus}")
+
             score += min(10.0, slots * 5.0)
             if caps.get("mock"):
                 score -= 5.0
@@ -116,10 +248,7 @@ class CodingAgentRouter:
                     score=round(score, 2),
                     active_sessions=active,
                     available_slots=slots,
-                    reason=(
-                        f"health={provider.health_status}, "
-                        f"auth={provider.authentication_status}, slots={slots}"
-                    ),
+                    reason=", ".join(reasons),
                 )
             )
 

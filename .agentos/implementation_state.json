@@ -1,6 +1,6 @@
 {
-  "current_milestone": "V3_OPERATIONAL_ACCEPTANCE",
-  "current_phase": "local_operational_acceptance_passed",
+  "current_milestone": "PHASE_3_UNIVERSAL_TOOLING_RESEARCH_DELEGATION",
+  "current_phase": "complete_acceptance_passed",
   "milestone_states": {
     "M0": "PARTIALLY_COMPLETE",
     "M1": "COMPLETE",
@@ -14,60 +14,77 @@
     "M8": "COMPLETE",
     "M9": "COMPLETE",
     "M10": "COMPLETE",
-    "M11": "COMPLETE"
+    "M11": "COMPLETE",
+    "V3_HARDENING": "COMPLETE",
+    "ANTIGRAVITY_LIVE_MCP_CLIENT": "COMPLETE",
+    "PHASE_1_SENIOR_AGENTS_QUALITY": "COMPLETE",
+    "PHASE_1_FINAL_FOUNDATION": "COMPLETE",
+    "PHASE_2_PROVIDER_ONBOARDING_CREDENTIALS": "COMPLETE",
+    "PHASE_3_UNIVERSAL_TOOLING_RESEARCH_DELEGATION": "COMPLETE"
   },
   "completed_acceptance_criteria": {
-    "V3_PROVIDERS": [
-      "ollama_healthy_gemma3_1b_verified_live",
-      "gemini_sdk_find_spec_bug_fixed",
-      "strict_free_only_default_verified",
-      "eligibility_engine_9_states",
-      "l4_task_tier_guard",
-      "model_health_monitor",
-      "llama3_excluded_by_8gb_ram_guard"
+    "PHASE_1A_UNIFIED_CONTRACT": [
+      "senior_agent_interface_and_coding_agent_backend_aliases",
+      "14_normalized_agent_event_types_mapped",
+      "account_auth_info_and_workspace_diff_helpers"
     ],
-    "V3_GRAPH_MEMORY": [
-      "ladybugdb_0_23_1_real_project_indexed_161_files",
-      "incremental_reindex_skipped_159_unchanged",
-      "reopen_persistence_verified_1162_nodes_1665_edges",
-      "markdown_memory_14_files_verified",
-      "memory_coordinator_merge_and_conflict_rejection_verified",
-      "sqlite_memory_outbox_synced_to_graph_1163_nodes_1666_edges",
-      "session_bootstrap_bundle_verified"
+    "PHASE_1B_CAPABILITY_MATRIX": [
+      "16_independent_capabilities_with_5_states",
+      "health_kept_separate_from_capability_states"
     ],
-    "V3_DB_MIGRATION": [
-      "wal_consistent_backup_backend_agentos_db_bak_20261219T172136Z",
-      "dry_run_migration_verified",
-      "live_db_upgraded_c9d2a730f114_to_f6a4b1c3d507_30_tables_integrity_ok"
+    "PHASE_1C_CODEX": [
+      "chatgpt_go_no_openai_api_key",
+      "3_files_modified_pytest_exit_0_3_passed",
+      "delta_text_and_usage_captured_38078_total_tokens",
+      "no_exit_137_rss_140mb"
     ],
-    "V3_MCP_CLI_TUI": [
-      "mcp_serve_wired_to_real_worker_pool_keep_alive_0",
-      "antigravity_mcp_config_written",
-      "real_mcp_stdio_ollama_e2e_delegation_passed",
-      "m5_unapproved_and_protected_branch_gates_enforced_and_merged",
-      "agentos_launcher_fixed_immune_to_macos_uf_hidden",
-      "cli_matrix_verified",
-      "tui_25_slash_commands"
+    "PHASE_1D_COPILOT": [
+      "copilot_1_0_129_acp_public_preview",
+      "3_files_modified_pytest_exit_0_3_passed",
+      "shell_blocked_by_policy_verified",
+      "exit_0_rss_219mb"
+    ],
+    "PHASE_1E_ANTIGRAVITY": [
+      "live_mcp_regression_passed",
+      "acp_coding_and_allow_once_permissions_preserved",
+      "cold_resume_honestly_marked_unsupported"
+    ],
+    "PHASE_1F_1G_ROUTING_AND_SESSIONS": [
+      "capability_aware_coding_agent_router",
+      "provider_neutral_session_continuation_native_vs_context_reconstructed"
+    ],
+    "PHASE_1H_SEQUENTIAL_CROSS_AGENT": [
+      "codex_honest_empty_diff_antigravity_caught_and_implemented_copilot_approved_diff",
+      "verification_runner_pytest_exit_0_0_8464s",
+      "m5_proposal_60a6fe6e_ready_for_review_unapproved_apply_blocked"
     ]
   },
   "failed_criteria": {},
   "blocked_user_actions": [
-    "hosted_inference_live_smoke_requires_local_api_keys_for_groq_gemini_sambanova_openrouter_cloudflare_nvidia_nim",
-    "real_cross_provider_concurrency_deferred_8gb_ram",
-    "antigravity_internal_run_command_denial",
-    "codex_exit_137_unexplained",
-    "live_cross_provider_coding_agent_messaging_not_smoke_tested"
+    "hosted_inference_live_smoke_requires_local_api_keys",
+    "codex_sandbox_pytest_timed_out_at_60s",
+    "acp_cold_restart_resume_unsupported_uses_context_reconstruction",
+    "real_cross_provider_concurrency_deferred_8gb_ram"
   ],
   "latest_test_results": {
-    "default_suite": "72 passed, 2 skipped, 9 warnings in 18.82s",
+    "default_suite": "112 passed, 2 skipped in 18.25s",
     "ruff": "All checks passed",
-    "phase4_ollama_live_smoke": "READY, 20 OBSERVED tokens, 2.0409s, unloaded via keep_alive=0",
-    "phase5_real_mcp_ollama_e2e": "passed (child COMPLETED, 372 OBSERVED tokens, pytest exit 0, merged 7740080926bd, /api/ps empty)",
-    "phase6_cli_matrix": "passed"
+    "alembic_env_override": "PASS (test_alembic_database_url.py: 3/3 passed; live DB read-only verified)",
+    "wheel_build": "agentos-0.1.0-py3-none-any.whl (257037 bytes, sha256 2cdc81839ee98ba54cb8ddcf21033bc9abbf0301dd9aa47e51c51be536d12dd1)",
+    "installed_phase3_imports_and_mcp": "PASS (MCP_COUNT=21, ALL_ANTIGRAVITY_VALID=True)",
+    "fresh_venv_cli_checks": "PASS (backend/, repo root, /tmp)",
+    "keychain_backend": "keyring.backends.macOS.Keyring (priority 5, secure=True, available=True)",
+    "phase_1c_codex": "PASS (3 passed, 11.45s, 140.56 MB RSS)",
+    "phase_1d_copilot": "PASS (3 passed, 21.58s, 219.70 MB RSS, shell BLOCKED_BY_POLICY)",
+    "phase_1h_cross_agent": "PASS (proposal 60a6fe6e-4cfe-443a-b109-2cc4833eaa22 READY_FOR_REVIEW, 219.22 MB RSS)"
   },
-  "alembic_latest_revision": "f6a4b1c3d507",
-  "local_db_revision": "f6a4b1c3d507",
-  "local_db_backup_path": "backend/agentos.db.bak.20261219T172136Z",
-  "final_report": "FINAL_OPERATIONAL_ACCEPTANCE.md",
-  "last_checkpoint_timestamp": "2026-12-19T17:28:00Z"
+  "baseline_commit": "391973a",
+  "alembic_latest_revision": "a7b5c2d4e608",
+  "local_db_revision": "a7b5c2d4e608",
+  "local_db_backup_path": "backend/agentos.db.bak.20261220T130751Z",
+  "local_db_previous_backup_path": "backend/agentos.db.bak.20261219T172136Z",
+  "foundation_report": "SENIOR_AGENT_FOUNDATION_ACCEPTANCE.md",
+  "onboarding_report": "PROVIDER_ONBOARDING_ACCEPTANCE.md",
+  "tooling_report": "UNIVERSAL_TOOLING_ACCEPTANCE.md",
+  "last_checkpoint_timestamp": "2026-12-20T15:32:00Z"
 }

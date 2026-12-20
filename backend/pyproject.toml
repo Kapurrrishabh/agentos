@@ -5,6 +5,9 @@ description = "Local-first multi-provider AI engineering orchestrator"
 requires-python = ">=3.12"
 dependencies = [
   "alembic>=1.14,<2",
+  "httpx>=0.28,<1",
+  "keyring>=25,<26",
+  "ladybug>=0.23,<1",
   "pydantic>=2.10,<3",
   "pydantic-settings>=2.7,<3",
   "rich>=13.9,<14",
@@ -21,7 +24,7 @@ py-modules = ["agentos_console"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]
-exclude = ["alembic*"]
+exclude = ["alembic*", "app.tests*"]
 
 [project.scripts]
 agentos = "agentos_console:main"

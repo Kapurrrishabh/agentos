@@ -629,3 +629,45 @@ class GraphSyncState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+
+
+class ProviderCredential(Base):
+    """Non-secret metadata for provider credentials stored in the OS Keychain or native CLIs.
+
+    Secret values (API keys, OAuth tokens, passwords) MUST NEVER be stored in this table.
+    """
+
+    __tablename__ = "provider_credentials"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider_type",
+            "credential_name",
+            name="uq_provider_credentials_provider_name",
+        ),
+        Index(
+            "ix_provider_credentials_category_status",
+            "category",
+            "connection_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    provider_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    credential_name: Mapped[str] = mapped_column(String(100), nullable=False, default="api_key")
+    credential_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    auth_method: Mapped[str] = mapped_column(String(60), nullable=False)
+    connection_status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="not_configured"
+    )
+    account_ref: Mapped[str | None] = mapped_column(String(200))
+    rotation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)

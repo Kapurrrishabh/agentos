@@ -4,6 +4,9 @@ from pathlib import Path
 from typing import Any
 
 from app.models.provider import (
+    AccountAuthInfo,
+    CapabilityState,
+    CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
     ProviderExecutionResult,
@@ -19,6 +22,7 @@ from app.providers.acp_client import (
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
+from app.providers.events import normalize_provider_event
 from app.providers.executable import find_provider_executable
 
 
@@ -26,6 +30,7 @@ class AntigravityACPProvider(AgentProvider):
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or find_provider_executable("agy")
         self._transports: dict[str, tuple[ACPTransport, str]] = {}
+        self._last_exit_codes: dict[str, int | None] = {}
 
     async def health_check(self) -> ProviderHealth:
         if self.executable is None:
@@ -63,13 +68,73 @@ class AntigravityACPProvider(AgentProvider):
         finally:
             await transport.close()
 
+    async def get_account_auth(self) -> AccountAuthInfo:
+        if self.executable is None:
+            return AccountAuthInfo(authenticated=False, auth_type="missing_executable")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.executable,
+                "login",
+                "--status",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+            text = out.decode("utf-8", errors="replace").strip()
+            signed_in = "Signed in as" in text
+            return AccountAuthInfo(
+                authenticated=signed_in,
+                auth_type="google_oauth" if "Google OAuth" in text else "cli_login",
+                entitlement_notes="Weekly usage reported via `agy usage`" if signed_in else None,
+                uses_api_key=False,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return AccountAuthInfo(authenticated=False, auth_type="unknown")
+
+    async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
+        avail = (
+            CapabilityState.VERIFIED if self.executable is not None else CapabilityState.UNSUPPORTED
+        )
+        return CodingAgentCapabilityMatrix(
+            authentication=avail,
+            session_creation=avail,
+            streaming=avail,
+            file_read=avail,
+            file_write=avail,
+            tool_calling=avail,
+            shell_execution=avail,
+            permission_requests=avail,
+            structured_output=CapabilityState.SUPPORTED_UNTESTED,
+            usage_reporting=CapabilityState.SUPPORTED_UNTESTED,
+            cancellation=CapabilityState.SUPPORTED_UNTESTED
+            if self.executable
+            else CapabilityState.UNSUPPORTED,
+            session_resume=CapabilityState.UNSUPPORTED,
+            context_capacity=CapabilityState.UNKNOWN,
+            model_availability=CapabilityState.SUPPORTED_UNTESTED
+            if self.executable
+            else CapabilityState.UNSUPPORTED,
+            workspace_support=avail,
+            sandbox_controls=avail,
+        )
+
     async def get_capabilities(self) -> ProviderCapabilities:
+        matrix = await self.get_capability_matrix()
         return ProviderCapabilities(
             supports_sessions=self.executable is not None,
             supports_resume=True,
             supports_streaming=True,
             supports_cancellation=True,
             supports_usage=False,
+            transport="acp_stdio",
+            supports_file_edits=self.executable is not None,
+            supports_command_execution=True if self.executable is not None else None,
+            supports_cold_resume=False,
+            known_limitations=(
+                "run_command requires explicit ACP allow_once permission approval",
+                "cold-restart resume unsupported (process must stay attached)",
+            ),
+            capability_matrix=matrix,
         )
 
     async def get_availability(self) -> ProviderAvailability:
@@ -126,13 +191,18 @@ class AntigravityACPProvider(AgentProvider):
                 message_event = transport.events.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            events.append(normalize_acp_event(message_event))
+            normalized = normalize_acp_event(message_event)
+            normalized["payload"]["normalized_type"] = normalize_provider_event(
+                "antigravity", normalized["event_type"], normalized["payload"]
+            ).value
+            events.append(normalized)
             text_chunks.append(acp_event_text(message_event))
         from app.models.provider import ProviderEvent
 
         return ProviderExecutionResult(
             output=str(result.get("response", result.get("output", ""))) or "".join(text_chunks),
             events=tuple(ProviderEvent.model_validate(event) for event in events),
+            exit_code=transport.process.returncode if transport.process is not None else None,
         )
 
     async def get_events(self, provider_session_id: str):
@@ -151,7 +221,14 @@ class AntigravityACPProvider(AgentProvider):
     async def close_session(self, provider_session_id: str) -> None:
         transport_entry = self._transports.pop(provider_session_id, None)
         if transport_entry:
+            proc = transport_entry[0].process
             await transport_entry[0].close()
+            self._last_exit_codes[provider_session_id] = (
+                proc.returncode if proc is not None else None
+            )
+
+    def get_last_exit_status(self, provider_session_id: str) -> int | None:
+        return self._last_exit_codes.get(provider_session_id)
 
     async def get_usage(self) -> ProviderUsage:
         if self.executable is None:

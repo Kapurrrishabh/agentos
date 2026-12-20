@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 
 def generate_mcp_config(provider: str, *, backend_cwd: str | None = None) -> dict[str, object]:
@@ -12,19 +13,26 @@ def generate_mcp_config(provider: str, *, backend_cwd: str | None = None) -> dic
         "command": sys.executable,
         "args": ["-m", "app", "mcp", "serve"],
     }
-    if backend_cwd:
-        entry["cwd"] = backend_cwd
 
     if key == "antigravity":
+        if backend_cwd:
+            db_path = Path(backend_cwd).resolve() / "agentos.db"
+            entry["env"] = {"AGENTOS_DATABASE_URL": f"sqlite:///{db_path}"}
         return {
             "provider": "antigravity",
             "transport": "stdio",
+            "config_path": "~/.gemini/config/mcp_config.json",
             "config": {"mcpServers": {"agentos": entry}},
             "note": (
-                "Apply in Antigravity MCP config if enabled. AgentOS retains central "
-                "orchestration fallback if provider command policy blocks MCP calls."
+                "Write to ~/.gemini/config/mcp_config.json and restart Antigravity (or reload "
+                "via Additional Options (...) > MCP Servers). Antigravity stdio MCP schema "
+                "supports command, args, and env (not cwd); AGENTOS_DATABASE_URL pins the DB."
             ),
         }
+
+    if backend_cwd:
+        entry["cwd"] = backend_cwd
+
     if key == "codex":
         return {
             "provider": "codex",

@@ -3,6 +3,9 @@ import shutil
 from typing import Any
 
 from app.models.provider import (
+    AccountAuthInfo,
+    CapabilityState,
+    CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
     ProviderExecutionResult,
@@ -12,6 +15,7 @@ from app.models.provider import (
     QuotaConfidence,
 )
 from app.providers.base import AgentProvider
+from app.providers.events import normalize_provider_event
 
 MAX_CAPTURED_TURN_EVENTS = 128
 
@@ -54,14 +58,79 @@ class CodexSDKProvider(AgentProvider):
         except Exception:
             return False
 
+    async def get_account_auth(self) -> AccountAuthInfo:
+        sdk = self._load_sdk()
+        if sdk is None:
+            return AccountAuthInfo(authenticated=False, auth_type="sdk_missing")
+        try:
+            async with sdk.AsyncCodex() as codex:
+                account = await codex.account()
+                acct_obj = getattr(account, "account", None)
+                root = getattr(acct_obj, "root", None)
+                auth_type = str(getattr(root, "type", "unknown")) if root is not None else "unknown"
+                plan_type = getattr(root, "plan_type", None) or getattr(root, "planType", None)
+                return AccountAuthInfo(
+                    authenticated=acct_obj is not None,
+                    auth_type=auth_type,
+                    plan_type=str(plan_type) if plan_type is not None else None,
+                    entitlement_notes="Per-turn token usage observed; remaining quota UNKNOWN",
+                    uses_api_key=auth_type.lower() == "apikey",
+                )
+        except Exception:
+            return AccountAuthInfo(authenticated=False, auth_type="unknown")
+
+    async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
+        sdk_ok = self._load_sdk() is not None
+        v = CapabilityState.VERIFIED if sdk_ok else CapabilityState.UNSUPPORTED
+        return CodingAgentCapabilityMatrix(
+            authentication=v,
+            session_creation=v,
+            streaming=v,
+            file_read=v,
+            file_write=v,
+            tool_calling=v,
+            shell_execution=CapabilityState.SUPPORTED_UNTESTED
+            if sdk_ok
+            else CapabilityState.UNSUPPORTED,
+            permission_requests=CapabilityState.SUPPORTED_UNTESTED
+            if sdk_ok
+            else CapabilityState.UNSUPPORTED,
+            structured_output=CapabilityState.SUPPORTED_UNTESTED
+            if sdk_ok
+            else CapabilityState.UNSUPPORTED,
+            usage_reporting=v,
+            cancellation=CapabilityState.SUPPORTED_UNTESTED
+            if sdk_ok
+            else CapabilityState.UNSUPPORTED,
+            session_resume=v,
+            context_capacity=v,
+            model_availability=CapabilityState.SUPPORTED_UNTESTED
+            if sdk_ok
+            else CapabilityState.UNSUPPORTED,
+            workspace_support=v,
+            sandbox_controls=v,
+            context_window_tokens=258400 if sdk_ok else None,
+        )
+
     async def get_capabilities(self) -> ProviderCapabilities:
         sdk = self._load_sdk()
+        matrix = await self.get_capability_matrix()
         return ProviderCapabilities(
             supports_sessions=sdk is not None,
             supports_resume=sdk is not None,
             supports_streaming=sdk is not None,
             supports_cancellation=sdk is not None,
             supports_usage=sdk is not None,
+            transport="codex_sdk",
+            supports_file_edits=sdk is not None,
+            supports_command_execution=None,
+            supports_cold_resume=sdk is not None,
+            known_limitations=(
+                "command execution timed out at 60s under workspace_write sandbox probe",
+                "historical exit 137 did not reproduce (cause remains unexplained)",
+                "external verification mandatory (missed import in no-shell coding probe)",
+            ),
+            capability_matrix=matrix,
         )
 
     async def get_availability(self) -> ProviderAvailability:
@@ -117,25 +186,50 @@ class CodexSDKProvider(AgentProvider):
         self._turns[handle.id] = handle
         events = []
         final_output = ""
+        delta_chunks: list[str] = []
+        item_message_text = ""
         usage_payload: Any | None = None
         async for notification in handle.stream():
+            method = str(getattr(notification, "method", "codex.event"))
             payload = getattr(notification, "payload", None)
             if len(events) < MAX_CAPTURED_TURN_EVENTS:
                 payload_summary = str(payload)[:512]
+                norm_type = normalize_provider_event(
+                    "codex", method, {"summary": payload_summary}
+                ).value
                 events.append(
                     {
                         "event_id": str(handle.id),
-                        "event_type": getattr(notification, "method", "codex.event"),
-                        "payload": {"summary": payload_summary},
+                        "event_type": method,
+                        "payload": {"summary": payload_summary, "normalized_type": norm_type},
                     }
                 )
+            if method == "item/agentMessage/delta":
+                delta = getattr(payload, "delta", None)
+                if isinstance(delta, str):
+                    delta_chunks.append(delta)
+            elif method == "item/completed":
+                item = getattr(payload, "item", None)
+                item_text = getattr(item, "text", None)
+                if isinstance(item_text, str) and item_text.strip():
+                    item_message_text = item_text
+            elif method == "thread/tokenUsage/updated":
+                token_usage = getattr(payload, "token_usage", None) or getattr(
+                    payload, "usage", None
+                )
+                if token_usage is not None:
+                    usage_payload = token_usage
             turn_result = getattr(payload, "turn", None)
             if turn_result is not None:
                 final_output = str(getattr(turn_result, "final_response", "") or final_output)
-                usage_payload = getattr(turn_result, "usage", usage_payload)
+                usage_payload = getattr(turn_result, "usage", None) or usage_payload
+        if not final_output:
+            final_output = "".join(delta_chunks) or item_message_text
         usage_value = (
             usage_payload.model_dump(by_alias=True)
             if hasattr(usage_payload, "model_dump")
+            else usage_payload
+            if isinstance(usage_payload, dict)
             else vars(usage_payload)
             if hasattr(usage_payload, "__dict__")
             else None
