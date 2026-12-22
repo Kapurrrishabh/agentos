@@ -472,6 +472,59 @@ def _quote(reference: object) -> str:
     return _normalize(text.strip().strip("\"'`\u201c\u201d\u2018\u2019"))
 
 
+# The agent says that it did not do the work, whatever else it says politely.
+_REFUSES = re.compile(
+    r"\b(?:i(?:['\u2019]m| am) (?:sorry|afraid|unable|not able)\b|"
+    r"i (?:can(?:not|['\u2019]t)|won['\u2019]t|could(?: not|n['\u2019]t)|am not able to) "
+    r"(?:help|assist|do (?:that|this)|access|read|open|complete|continue|"
+    r"(?:see|find) (?:the|your) (?:files?|code|repo\w*|project))\b|"
+    r"i (?:do not|don['\u2019]t) have (?:any )?(?:access|permission|enough)\b|"
+    r"as an ai\b|(?:please|could you) (?:provide|share|paste|upload|clarify)\b|"
+    r"(?:nicht|leider nicht) (?:helfen|zugreifen)\b|kein(?:en)? zugriff\b|"
+    r"no (?:puedo ayudar|tengo acceso)|ne peux pas (?:vous )?aider|n['\u2019]ai pas acc\u00e8s)",
+    re.I,
+)
+# The lines that every agent is asked for at the end say nothing about the work itself.
+_SECURITY_LINE = re.compile(r"^\W*SECURITY\W*:.*$", re.M)
+_FINDING_LINE = re.compile(r"^\W*FINDING\W*:.*\S", re.M)
+_YES_OR_NO = re.compile(
+    r"\A\W*(?:yes|no|ja|nein|oui|non|s\u00ed|si|sim|n\u00e3o|\u662f|\u5426|\u4e0d|"
+    r"\u306f\u3044|\u3044\u3044\u3048)(?!\w)",
+    re.I,
+)
+_SMALL_WORDS = frozenset(
+    "all and any are because but can could does for from has have how into its not one only that "
+    "the them then there they this two was what when which while who why will with you your".split()
+)
+
+
+def senior_answer_issues(answer: str, about: str | None = None) -> list[str]:
+    """What makes a senior agent's text useless as the result of a step.
+
+    Seniors are trusted to be right, and asking another one costs quota, so this is much milder
+    than the check for small models. It finds refusals, empty phrases, and longer answers that
+    share no word with ``about``: the task and the files it is about, if they are given.
+    """
+    text = _SECURITY_LINE.sub("", answer).strip()
+    words = re.findall(r"\w+", text)
+    # Chinese and Japanese have no spaces between words, so there the letters are counted.
+    size = max(len(words), sum(ord(letter) > 0x2E7F for letter in text) // 2)
+    if _REFUSES.search(text[:400]) and size < 80 and not _SOURCE_PATH.search(text):
+        return ["The agent says that it did not do this."]
+    if _FINDING_LINE.search(text):
+        return []
+    if size < 3 and not (_YES_OR_NO.search(text) and "?" in (about or "")):
+        return ["The answer says nothing."]
+    if about is None or size < 8 or not text.isascii():
+        return []
+    known = {word.lower() for word in re.findall(r"\w{3,}", about)}
+    if {word.lower() for word in words} & known - _STOP_WORDS - _SMALL_WORDS:
+        return []
+    if _topic_words(text) & _topic_words(about):
+        return []
+    return ["The answer is about something else."]
+
+
 class WorkerOutputValidator:
     """Validates bounded inference-worker results before allowing child task completion."""
 

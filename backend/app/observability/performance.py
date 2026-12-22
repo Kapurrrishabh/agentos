@@ -19,6 +19,7 @@ from app.database.models import (
     ContextRecord,
     IntegrationProposal,
     Project,
+    Provider,
     ProviderTurn,
     RoutingDecision,
     Task,
@@ -26,6 +27,7 @@ from app.database.models import (
     WorkerRun,
 )
 from app.database.models import Session as SessionRow
+from app.inference.free_models import is_api_senior
 from app.routing.metrics import DRAFT_OUTCOME
 
 Source = Literal["OBSERVED", "ESTIMATED", "UNKNOWN"]
@@ -67,6 +69,7 @@ class Performance(BaseModel):
 
     senior: Tokens
     inference: Tokens
+    api_seniors: Tokens = Field(default_factory=Tokens)
     rates: list[WorkerRate] = Field(default_factory=list)
     escalations: dict[str, int] = Field(default_factory=dict)
     delegated: int = 0
@@ -84,14 +87,21 @@ def _tasks(db: Session, project: Project) -> set[str]:
     return {key for (key,) in db.query(Task.id).filter(Task.project_id == project.id)}
 
 
-def senior_tokens(db: Session, task_ids: set[str]) -> Tokens:
+def senior_tokens(db: Session, task_ids: set[str], *, api: bool = False) -> Tokens:
+    """What the coding agents used, or with ``api`` the API models at senior level.
+
+    They are kept apart: only the first ones cost the quota of a subscription.
+    """
     result = Tokens()
     rows = (
-        db.query(ProviderTurn.usage_json)
+        db.query(ProviderTurn.usage_json, Provider.provider_type)
         .join(SessionRow, ProviderTurn.session_id == SessionRow.id)
+        .outerjoin(Provider, SessionRow.provider_id == Provider.id)
         .filter(SessionRow.task_id.in_(task_ids))
     )
-    for (usage,) in rows:
+    for usage, agent in rows:
+        if is_api_senior(agent or "") is not api:
+            continue
         result.turns += 1
         total = ((usage or {}).get("tokens") or {}).get("total_tokens")
         if isinstance(total, int):
@@ -116,7 +126,11 @@ def inference_tokens(db: Session, task_ids: set[str]) -> Tokens:
 
 def measure(db: Session, project: Project) -> Performance:
     tasks = _tasks(db, project)
-    result = Performance(senior=senior_tokens(db, tasks), inference=inference_tokens(db, tasks))
+    result = Performance(
+        senior=senior_tokens(db, tasks),
+        inference=inference_tokens(db, tasks),
+        api_seniors=senior_tokens(db, tasks, api=True),
+    )
     rates: dict[tuple[str, str], WorkerRate] = {}
     judged = db.query(Artifact).filter(
         Artifact.project_id == project.id,

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.database.models import Provider, ProviderTurn, RoutingDecision, Task, TaskStatus
 from app.database.models import Session as SessionRow
+from app.inference.free_models import is_api_senior
 from app.models.provider import CapabilityState
 from app.orchestration.contract import contract_of
 from app.routing.senior_pool import SeniorPool
@@ -296,8 +297,16 @@ class CodingAgentRouter:
                 )
             )
 
+        # An API model at senior level steps in when the coding agents cannot, or when the only
+        # one left would review its own change.
         ranked.sort(
-            key=lambda c: (c.wrote_what_is_reviewed, c.recent_turns, -c.score, c.provider_type)
+            key=lambda c: (
+                c.wrote_what_is_reviewed,
+                is_api_senior(c.provider_type),
+                c.recent_turns,
+                -c.score,
+                c.provider_type,
+            )
         )
         selected = ranked[0] if ranked else None
         reason = (

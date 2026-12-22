@@ -1,6 +1,6 @@
 # AgentOS — Production Release Gates
 
-**Status (2026-12-22, night):** Gates 1 to 5 accepted internally, except the live-agent part of `G1-02`. Gate 6: the part without live agents is complete for the state described in `docs/agent-coordination/stages/stage-5/gate-6-evidence.md`; it waits for the owner. Gate 7: not started. The owner then asked for API models at senior level, which will need its own check. The text of the gates below is unchanged.  
+**Status (2026-12-22, night):** Gates 1 to 5 accepted internally, except the live-agent part of `G1-02`. Gate 6: the part without live agents is complete for the state described in `docs/agent-coordination/stages/stage-5/gate-6-evidence.md`; it waits for the owner. Gate 7: not started. It includes the API models at senior level that the owner asked for. The text of the gates below is unchanged.  
 **Aligned Documents:** [PRODUCTION_ARCHITECTURE.md](file:///Users/rishabhkapur/Desktop/agentos/PRODUCTION_ARCHITECTURE.md) | [PRODUCTION_IMPLEMENTATION_ROADMAP.md](file:///Users/rishabhkapur/Desktop/agentos/PRODUCTION_IMPLEMENTATION_ROADMAP.md) | [PRODUCTION_GAP_REGISTER.md](file:///Users/rishabhkapur/Desktop/agentos/PRODUCTION_GAP_REGISTER.md)
 
 > **Evaluation Rule:** Every criterion uses an objective binary **PASS / FAIL** condition backed by repeatable automated or recorded live evidence. Partial passes, source-string assertions, and mocked-out failure paths do **not** satisfy a gate.

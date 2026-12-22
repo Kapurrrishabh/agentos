@@ -245,6 +245,8 @@ class ProviderExecutionResult(BaseModel):
     turn_status: TurnStatus = "unknown"
     exit_code: int | None = None
     error: str | None = None
+    # The agent cannot work now, for example because of its quota. Another one can take over.
+    unavailable: bool = False
     artifacts: tuple[dict[str, object], ...] = ()
 
 

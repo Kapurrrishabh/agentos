@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from app.inference.schemas.usage import ModelUsage
 from app.models.provider import QuotaConfidence
 
@@ -31,3 +33,25 @@ def map_gemini_usage(
         ),
         usage_source="google_genai_sdk",
     )
+
+
+_RETRY = re.compile(r"(?:retryDelay\W{1,6}|retry in )((?:\d+(?:\.\d+)?(?:ms|h|m|s)\s*)+)", re.I)
+_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)", re.I)
+_UNIT = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+
+
+def read_gemini_limit(text: str) -> tuple[float | None, bool]:
+    """How long to wait, if the error says so, and whether a limit per day is used up."""
+    waits = [
+        sum(float(count) * _UNIT[unit.lower()] for count, unit in _PART.findall(found))
+        for found in _RETRY.findall(text)
+    ]
+    return (max(waits) if waits else None), "PerDay" in text
+
+
+def map_gemini_finish(response: object) -> str:
+    """Why the answer ended. ``length`` means that it was cut off, also by long thinking."""
+    candidates = getattr(response, "candidates", None) or []
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    name = str(getattr(reason, "name", None) or reason or "STOP").upper()
+    return "length" if name == "MAX_TOKENS" else name.lower()

@@ -23,7 +23,7 @@ AgentOS Doctor
 │ Policy             │ ok      │ permission ASK, routing FREE_ONLY, paid APIs  │
 │                    │         │ off                                           │
 │ Git                │ ok      │ /usr/bin/git                                  │
-│ Memory             │ warning │ 1738 MB available; loading a local model      │
+│ Memory             │ warning │ 1725 MB available; loading a local model      │
 │                    │         │ needs 3072 MB                                 │
 │ Google Antigravity │ warning │ not installed (optional)                      │
 │ GitHub Copilot     │ ok      │ fake 1.0, sign-in not checked                 │
@@ -42,24 +42,24 @@ No problems; the notes are optional.
 [MOCK] Step 7: Independent Code Review (senior coding agent, reads only)
 [MOCK] Simulated only: no agent ran, no file changed, nothing was saved.
 [exit 0] agentos run Add a subtraction function --mock
-Policy updated: permission AUTO_EDIT, routing FREE_ONLY
+Policy updated: permission AUTO_EDIT, routing FREE_ONLY, 200,000 tokens a day for each API model at senior level
 [exit 0] agentos policy set --permission-mode AUTO_EDIT --confirm
   [0s] edit: Edit app/calc.py
 Done in 1s, 1,000 tokens.
-Done.
+Done. That is about calc.py.
 Changed: app/calc.py
 The agent did not say whether this affects security. Check that yourself.
-Proposal b228842b: READY_FOR_REVIEW
-Review it with agentos integration diff b228842b, then agentos integration approve b228842b
-Or have a senior agent review it first: agentos tasks execute dbb99c77  (Independent Code Review)
+Proposal 6f7dfe70: READY_FOR_REVIEW
+Review it with agentos integration diff 6f7dfe70, then agentos integration approve 6f7dfe70
+Or have a senior agent review it first: agentos tasks execute bfbad23f  (Independent Code Review)
 [exit 0] agentos run Add a subtraction function --agent copilot --scope app/calc.py
-proposal=b228842b
-Proposal b228842b-976f-4ab7-ab12-9c0b46d45984: APPROVED (bound 
+proposal=6f7dfe70
+Proposal 6f7dfe70-28b3-4974-98cb-7cfdccb958c2: APPROVED (bound 
 diff=d2ca62715797)
-[exit 0] agentos integration approve b228842b --yes --accept-unverified
-Proposal b228842b-976f-4ab7-ab12-9c0b46d45984: MERGED 
-(merge_commit=506e0858b1bc40016bf7fced6a0955bbe79068bd)
-[exit 0] agentos integration apply b228842b --yes --allow-protected
+[exit 0] agentos integration approve 6f7dfe70 --yes --accept-unverified
+Proposal 6f7dfe70-28b3-4974-98cb-7cfdccb958c2: MERGED 
+(merge_commit=dbe8f2f9040c60299c24595df93f9ba091a5c8e2)
+[exit 0] agentos integration apply 6f7dfe70 --yes --allow-protected
 
 def sub(a, b):
     return a - b

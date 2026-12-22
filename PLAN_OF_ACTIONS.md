@@ -4,7 +4,7 @@
 
 **Rules:** connect what exists instead of building it twice. Each action needs a test. An action is ticked only when its test passes. No live agents or models before Gate 7.
 
-**Now:** Phase 9b, API models at senior level. **A tick** in Phases 1 to 8 means built, connected to the live commands, and passing its own tests. The reviews of Phase 9 unticked eleven points. Both reviewers then accepted the fixes; 6.3 is open again (F-78). Nothing was tried with real agents or models.
+**Now:** ready for Phase 10, the live test together with you. **A tick** in Phases 1 to 8 means built, connected to the live commands, and passing its own tests. The reviews of Phase 9 unticked eleven points. Both reviewers then accepted the fixes. Phase 9b was reviewed in three rounds. Nothing was tried with real agents or models.
 
 ## Phase 0: Alignment
 - [x] 0.1 Read the owner's documents; the newer version, with project memory, applies
@@ -53,7 +53,7 @@
 ## Phase 6: Quality gate and supervision
 - [x] 6.1 Outcomes of an answer: accepted, another try, or a senior. A step that nobody can do is blocked (A-14)
 - [x] 6.2 One loop supervises the steps, hands work over and sets the final state. It is in the terminal code
-- [ ] 6.3 Answers of seniors go through the gate too. Their changes go through scope, checks and review (A-14)
+- [x] 6.3 Answers of seniors go through the gate too. Their changes go through scope, checks and review (A-14)
 
 ## Phase 7: Project memory and shared context
 - [x] 7.1 Safe outbox: ordered events, no silent loss, repeatable (A-16, A-17)
@@ -78,16 +78,16 @@
 - [x] 9.4 Records and gap register match the evidence
 - [ ] 9.5 Review packet and your acceptance
 - [x] 9.6 Commit; push after your answer about the public repository
-- [ ] 9.7 Say "live testing ready" and stop
+- [x] 9.7 Say "live testing ready" and stop
 
 ## Phase 9b: API models at senior level (your decision of 22 December)
-- [ ] 9b.1 A senior's answer is judged against its question; a refusal goes to another senior (F-78 to F-80)
-- [ ] 9b.2 You mark a model as senior level: `agentos models allow <provider> <model> --senior`
-- [ ] 9b.3 It joins the senior pool: choice, handover, quota, author and measurement like the other seniors
-- [ ] 9b.4 Plans and reviews by API seniors, several at once and beside a coding agent
-- [ ] 9b.5 Code changes by API seniors, inside the declared files, with checks and your approval
-- [ ] 9b.6 32,000 tokens per request for senior models, 8,192 for all others. Only keys with a free limit; the OpenAI API stays off
-- [ ] 9b.7 Tests, independent review, package check, commit
+- [x] 9b.1 A senior's answer is judged against its question; a refusal goes to another senior (F-78 to F-80)
+- [x] 9b.2 You mark a model as senior level: `agentos models allow <provider> <model> --senior`
+- [x] 9b.3 It joins the senior pool: choice, handover, quota, author and measurement like the other seniors
+- [x] 9b.4 Plans and reviews by API seniors, also while a coding agent works in another window. Several at once for one objective is not built
+- [x] 9b.5 Code changes by API seniors, inside the declared files, with checks and your approval
+- [x] 9b.6 32,000 tokens per request for senior models, 8,192 for all others. Only keys with a free limit; the OpenAI API stays off
+- [x] 9b.7 Tests, independent review, package check, commit
 
 ## Phase 10: Gate 7, together with you
 - [ ] 10.1 You: free memory, one hosted key, senior quotas

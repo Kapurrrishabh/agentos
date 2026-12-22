@@ -223,7 +223,8 @@ async def _coding_agents() -> list[Check]:
                 name="Coding agents",
                 status="problem",
                 detail="none installed that can change files",
-                fix="Install Google Antigravity (agy) or GitHub Copilot CLI and sign in.",
+                fix="Install Google Antigravity (agy) or GitHub Copilot CLI and sign in. Or let a "
+                "free API model do it: agentos models allow gemini --senior",
             )
         )
     return checks

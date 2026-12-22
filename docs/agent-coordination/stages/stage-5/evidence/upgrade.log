@@ -1,11 +1,18 @@
-      10
-INFO  [alembic.runtime.migration] Running upgrade f6a4b1c3d507 -> a7b5c2d4e608, add provider_credentials metadata table (no secrets stored in sqlite)
-old revision|a7b5c2d4e608
+      13
+INFO  [alembic.runtime.migration] Running upgrade c9d7e4f6a810 -> e2b7a9c4d815, task contracts, routing outcomes, ordered memory events, project issues, context records
+old revision|e2b7a9c4d815
 1
-DATABASE_UPGRADE_REQUIRED: this database has schema a7b5c2d4e608, and this version of AgentOS needs e2b7a9c4d815. Run `agentos db upgrade`; it makes a backup first.
-[exit 2] status before upgrade
-Pre-upgrade backup: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/backups/agentos.20261222T150803.374681Z.db
-To go back: agentos db restore '/private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/backups/agentos.20261222T150803.374681Z.db' --confirm
+   AgentOS Status    
+┏━━━━━━━━━━━┳━━━━━━━┓
+┃ Metric    ┃ Count ┃
+┡━━━━━━━━━━━╇━━━━━━━┩
+│ Projects  │ 1     │
+│ Tasks     │ 0     │
+│ Sessions  │ 0     │
+│ Providers │ 0     │
+└───────────┴───────┘
+[exit 0] status before upgrade
+Pre-upgrade backup: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/backups/agentos.20261222T162015.435215Z.db
 Database upgraded to head: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/agentos.db (schema e2b7a9c4d815)
 ┃ Metric    ┃ Count ┃
 ┡━━━━━━━━━━━╇━━━━━━━┩
@@ -17,8 +24,8 @@ Database upgraded to head: /private/tmp/claude-501/s/176661091874/scratchpad/cle
 Restored 
 /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/agentos.db; 
 integrity_check=ok; 
-sha256=a40bdad1ca4eb67620de05b00df5329dd695055ac472aa8cd685399e0c6b5512
-after rollback|a7b5c2d4e608
+sha256=bc31cea6527357461a9c7caf4c6b6a98c869111c240c89271ca8cc20b2394578
+after rollback|e2b7a9c4d815
 Old
 ┡━━━━━━━━━━━╇━━━━━━━┩
 │ Projects  │ 1     │

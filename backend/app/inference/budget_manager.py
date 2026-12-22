@@ -8,7 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database.models import WorkerRun
-from app.inference.config import PaidApiUsageConfig
+from app.inference.config import SENIOR_REQUESTS, PaidApiUsageConfig
 from app.inference.schemas.capability import BudgetPolicy, CostClassification
 from app.inference.schemas.model import ModelProfileInfo
 
@@ -32,6 +32,37 @@ class BudgetManager:
             query = query.filter(WorkerRun.provider_type == provider_type)
         reqs, tokens = query.one()
         return {"requests": int(reqs or 0), "tokens": int(tokens or 0)}
+
+    def _last_day(self, provider_type: str, model_id: str) -> list[tuple[datetime, int]]:
+        """What counts against the daily limit: work at senior level, or small jobs, never both.
+
+        Otherwise one kind could use up what the other one needs.
+        """
+        at_senior_level = WorkerRun.request_id.startswith(SENIOR_REQUESTS)
+        query = self.db.query(WorkerRun.created_at, WorkerRun.total_tokens).filter(
+            WorkerRun.provider_type == provider_type,
+            WorkerRun.created_at >= datetime.now(UTC) - timedelta(days=1),
+        )
+        if self.config.senior:
+            query = query.filter(at_senior_level, WorkerRun.model_id == model_id)
+        else:
+            query = query.filter(~at_senior_level)
+        return [(at, tokens or 0) for at, tokens in query.order_by(WorkerRun.created_at)]
+
+    def free_again(self, provider_type: str, model_id: str, tokens: int) -> timedelta:
+        """How long until the last 24 hours leave room for a request of ``tokens`` again."""
+        now = datetime.now(UTC)
+        rows = self._last_day(provider_type, model_id)
+        used, requests = sum(count for _at, count in rows), len(rows)
+        for at, count in rows:
+            used -= count
+            requests -= 1
+            few = self.config.daily_request_limit is None or (
+                requests < self.config.daily_request_limit
+            )
+            if few and used + tokens <= (self.config.daily_token_limit or used + tokens):
+                return max(timedelta(0), at.replace(tzinfo=UTC) + timedelta(days=1) - now)
+        return timedelta(days=1)
 
     def monthly_spend_usd(self) -> float:
         since = datetime.now(UTC) - timedelta(days=30)
@@ -99,7 +130,8 @@ class BudgetManager:
         if max_estimated_cost_usd == 0.0 and is_paid_or_unverified:
             return False, "zero_cost_cap_blocks_unverified_or_paid_model"
 
-        usage = self.daily_usage(provider_type=model.provider_type)
+        counted = self._last_day(model.provider_type, model.model_id)
+        usage = {"requests": len(counted), "tokens": sum(tokens for _at, tokens in counted)}
         if (
             self.config.daily_request_limit is not None
             and usage["requests"] >= self.config.daily_request_limit

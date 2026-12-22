@@ -220,3 +220,99 @@ def test_a_failure_after_real_work_is_not_a_used_up_quota(
     from app.services.coding_run_service import _failure_code
 
     assert _failure_code(detail, "AGENT_FAILED", used_tools=worked, used_tokens=worked) == code
+
+
+# -- answers that are none (F-78 to F-80) ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "useless",
+    [
+        "ok",
+        "I cannot help with that.",
+        "I'm sorry, but I do not have access to the repository.",
+        "Could you please provide the file you want me to look at?",
+        "Bananas are yellow because of carotenoids which appear while chlorophyll breaks down.",
+        "I cannot help with that.\n\nSECURITY: none",
+        "ok\nSECURITY: none",
+        "I'm unable to access the repository from here.\nSECURITY: none",
+        "Leider kann ich dabei nicht helfen.",
+    ],
+)
+def test_a_useless_answer_goes_to_another_senior(
+    useless: str, repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "agy", [{"say": useless, "raw": True}])
+    install_fake_agent(agents, "copilot", [ANSWER])
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    out = said(term, "/run")
+    assert "The answer cannot be used" in out and "copilot takes over" in out, out
+    assert "It adds both numbers." in out and used(production_db) == ["antigravity", "copilot"]
+    step = production_db.query(Task).filter(Task.name.contains(":answer]")).one()
+    assert step.status == "COMPLETED"
+    # Nothing is wrong with the agent itself, so it is not left out.
+    assert SeniorPool(production_db).unavailable_until("antigravity") is None
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        "It returns a + b.",
+        "`add` gives back the sum of its two arguments. There is no check of the types.",
+        "I can't see any problem in src/calc.py: add returns the sum.",
+        "No problem found.",
+        "Ich habe calc.py gelesen: die Funktion liefert die Summe.",
+        "I cannot find a caller of add in src/. It only returns the sum of both numbers.",
+        "Nothing to change.\nSECURITY: none",
+        "I can't find any code that checks the types.",
+        "I could not find any files that use add.",
+        "No.",
+        "Yes.",
+        "\u8be5\u51fd\u6570\u8fd4\u56de\u4e24\u4e2a\u6570\u7684\u548c\u3002",
+    ],
+)
+def test_short_and_careful_answers_are_kept(
+    good: str, repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "agy", [{"say": good, "raw": True}])
+    install_fake_agent(agents, "copilot", [ANSWER])
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    term.type("/run")
+    assert used(production_db) == ["antigravity"]
+
+
+def test_a_useless_answer_of_the_only_senior_is_reported(
+    repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "copilot", [{"say": "I cannot help with that.", "raw": True}])
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    out = said(term, "/run")
+    assert "It said: I cannot help with that." in out, out
+    step = production_db.query(Task).filter(Task.name.contains(":answer]")).one()
+    assert step.status != "COMPLETED"
+
+
+@pytest.mark.parametrize("goal", ["Fix the crash in calc.py", "Add a subtraction to calc.py"])
+def test_the_command_line_succeeds_if_a_change_waits_for_review(
+    goal: str, repo: Path, agents: Path, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")
+    turns = [EDIT] if "Fix" in goal else [{"say": "Plan: add sub to calc.py."}, EDIT]
+    install_fake_agent(agents, "copilot", turns)
+    term = Terminal(production_db, repo)
+    term.type("/permission AUTO_EDIT")
+    assert term.shell.run_objective(goal, agent="copilot", scope="src/") == 0
+    # Asked again, it made nothing new, and the old change still needs the person.
+    assert term.shell.run_objective(goal, agent="copilot", scope="src/") == 1
+
+
+def test_a_sentence_about_limits_is_an_answer() -> None:
+    from app.services.agent_notices import account_notice
+
+    text = "If you hit the rate limit, the client waits 30 seconds and tries again."
+    assert account_notice(text, used_tools=False, used_tokens=True) is None
+    for notice in ("You hit your usage limit.", "You've reached your weekly quota."):
+        assert account_notice(notice, used_tools=False, used_tokens=True)

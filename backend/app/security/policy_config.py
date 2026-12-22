@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.security.redaction import SecretRedactor
 
@@ -48,6 +48,8 @@ class PolicyConfig(BaseModel):
     routing_mode: RoutingModeLiteral = "FREE_ONLY"
     allow_paid_api: bool = False
     permission_mode: PermissionModeLiteral = "ASK"
+    # What one API model at senior level may use in 24 hours. Small jobs are counted apart.
+    senior_daily_tokens: int = Field(default=200_000, ge=10_000, le=10_000_000)
     verification_default_deny: bool = True
     require_shell_approval: bool = True
     require_protected_action_approval: bool = True
@@ -125,4 +127,5 @@ def is_authority_widening(current: PolicyConfig, proposed: PolicyConfig) -> bool
         return True
     if current.routing_mode == "LOCAL_ONLY" and proposed.routing_mode == "FREE_ONLY":
         return True
-    return False
+    # More work on a free plan, and more of the project's text sent to its provider.
+    return proposed.senior_daily_tokens > current.senior_daily_tokens

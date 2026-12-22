@@ -17,7 +17,7 @@ _TO_THE_PERSON = re.compile(
     r"\b(?:upgrade your (?:plan|subscription|account)|"
     r"(?:individual|your)(?: \w+){0,2} (?:quota|allowance|credits?|limit)s?\b.{0,20}"
     r"\b(?:reached|exceeded|exhausted|used up|is empty|ran out)|"
-    r"you(?: have|'ve|\u2019ve)? "
+    r"(?<!if )(?<!when )(?<!once )(?<!until )you(?: have|'ve|\u2019ve)? "
     r"(?:reached|hit|exceeded|used up|used all of|exhausted|run out of|ran out of)"
     r"\b.{0,40}\b(?:limit|quota|allowance|credits?|requests)|"
     r"you(?: have|'ve|\u2019ve)? (?:have )?no (?:more |remaining )?(?:quota|credits?|requests)|"

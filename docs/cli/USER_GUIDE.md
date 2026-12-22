@@ -69,7 +69,7 @@ AgentOS splits what you ask for into steps and decides for each one what it need
 |---|---|---|
 | Mapping code, root causes, edge cases, questions | Inference workers, several at once | If no worker gives a usable answer |
 | Research | Inference workers with web pages and search | Checks conflicts and important findings |
-| Code, tests, docs | Senior, sometimes with a worker's draft | Does it |
+| Code, tests, docs | Sometimes a first draft | Does it |
 | Planning and code review | | Does it |
 | Anything about security | May read ahead for a senior, for example in a security review | Decides and changes everything |
 
@@ -79,9 +79,11 @@ AgentOS splits what you ask for into steps and decides for each one what it need
 
 **Senior agents can hand out work too.** If you allowed a free model, Copilot and Antigravity are told how to give it small jobs while they work, always for free and only for their own task. Antigravity may have to ask you for each job, so it is only offered this when it changes files and you are at the terminal. Codex cannot do it yet.
 
-**Answers are judged.** AgentOS checks that names, files and sources exist and that the answer fits the step. A weak answer goes to another model, then to a senior. It cannot check that an explanation is right, so `/run --senior <task>` asks a senior for the same step. AgentOS shows that command under each answer. A model that keeps failing at one kind of task is not asked for it for up to a week.
+**Answers are judged.** If a senior agent refuses or answers something else, another one takes over. For free models AgentOS also checks that names, files and sources exist and that the answer fits the step. A weak answer goes to another model, then to a senior. It cannot check that an explanation is right, so `/run --senior <task>` asks a senior for the same step. AgentOS shows that command under each answer. A model that keeps failing at one kind of task is not asked for it for up to a week.
 
-**No single quota stops the work.** If a senior agent has no quota left, is not signed in or crashes, the task goes to the next one with the files as far as they are. `/status` shows when each one can work again. The agent with the fewest turns in the last 24 hours goes first, and a review prefers an agent that did not write the change. Only if none is left does the step wait. To try one anyway: `/run <agent>`.
+**No single quota stops the work.** If a senior agent has no quota left, is not signed in or crashes, the task goes to the next one with the files as far as they are. `/status` shows when each one can work again. The agent with the fewest turns in the last 24 hours goes first, and a review prefers an agent that did not write the change. To try one anyway: `/run <agent>`.
+
+**API models can be seniors too.** Mark a strong model of a free plan with `agentos models allow gemini --senior`. It then takes over plans, reviews and code changes when your coding agents cannot work, under the same rules and with your approval before a merge. Only if none of all these is left does a step wait. See [Providers](PROVIDER_SETUP.md#api-models-at-senior-level).
 
 **Security work** is recognised from your words, but not always. The senior agent also says when a change affects security, and AgentOS then turns the code review into a security review. If you already know: `/plan --workflow security_remediation <objective>`.
 

@@ -10,7 +10,11 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
 from app.inference.base import InferenceError, InferenceProvider
-from app.inference.providers.gemini.mapper import map_gemini_usage
+from app.inference.providers.gemini.mapper import (
+    map_gemini_finish,
+    map_gemini_usage,
+    read_gemini_limit,
+)
 from app.inference.schemas.capability import (
     BillingStatus,
     CostClassification,
@@ -231,6 +235,8 @@ class GeminiInferenceProvider(InferenceProvider):
         message = str(exc)
         code_attr = getattr(exc, "code", None)
         is_rate_limit = code_attr == 429 or "429" in message or "RESOURCE_EXHAUSTED" in message
+        wait, daily = read_gemini_limit(f"{message} {getattr(exc, 'details', '')}")
+        named = "QUOTA" in message.upper() or "RESOURCE_EXHAUSTED" in message.upper()
         return InferenceError(
             InferenceErrorInfo(
                 provider_type=self.provider_type,
@@ -241,8 +247,9 @@ class GeminiInferenceProvider(InferenceProvider):
                 else (429 if is_rate_limit else None),
                 retryable=is_rate_limit or (isinstance(code_attr, int) and code_attr >= 500),
                 rate_limited=is_rate_limit,
-                quota_exhausted="QUOTA" in message.upper()
-                or "RESOURCE_EXHAUSTED" in message.upper(),
+                # A limit per minute passes soon, and says when. A daily one does not.
+                quota_exhausted=daily or (named and wait is None),
+                retry_after_seconds=max(wait or 0.0, 3600.0) if daily else wait,
             )
         )
 
@@ -295,7 +302,7 @@ class GeminiInferenceProvider(InferenceProvider):
             provider_type=self.provider_type,
             model_id=request.model_id,
             content=content,
-            finish_reason="stop",
+            finish_reason=map_gemini_finish(response),
             structured_output=structured,
             tool_calls=tool_calls,
             usage=usage,

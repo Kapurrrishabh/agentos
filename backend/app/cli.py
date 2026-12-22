@@ -69,6 +69,7 @@ from app.inference.free_models import (
     HOSTED_PROVIDERS,
     approve_models,
     approve_search,
+    senior_models,
     withdraw_approvals,
 )
 from app.inference.registry import InferenceModelRegistry
@@ -552,6 +553,13 @@ def policy_set(
     routing_mode: Annotated[
         str | None, typer.Option("--routing-mode", help="FREE_ONLY or LOCAL_ONLY.")
     ] = None,
+    senior_daily_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--senior-daily-tokens",
+            help="What each API model at senior level may use in 24 hours (10000 to 10000000).",
+        ),
+    ] = None,
     confirm: Annotated[
         bool,
         typer.Option("--confirm", help="Confirm authority-widening policy changes."),
@@ -575,6 +583,8 @@ def policy_set(
         updates["permission_mode"] = permission_mode.upper()
     if routing_mode is not None:
         updates["routing_mode"] = routing_mode.upper()
+    if senior_daily_tokens is not None:
+        updates["senior_daily_tokens"] = senior_daily_tokens
 
     try:
         proposed = PolicyConfig.model_validate({**current.model_dump(), **updates})
@@ -588,7 +598,8 @@ def policy_set(
         confirmed = TerminalPromptDriver().confirm_ask(
             f"Widen security policy (permission={proposed.permission_mode}, "
             f"routing={proposed.routing_mode}, shell_approval={proposed.require_shell_approval}, "
-            f"protected_approval={proposed.require_protected_action_approval})?"
+            f"protected_approval={proposed.require_protected_action_approval}, "
+            f"senior_daily_tokens={proposed.senior_daily_tokens})?"
         )
         if not confirmed:
             console.print(
@@ -605,7 +616,8 @@ def policy_set(
 
     _say(
         f"Policy updated: permission {result.policy.permission_mode}, "
-        f"routing {result.policy.routing_mode}",
+        f"routing {result.policy.routing_mode}, "
+        f"{result.policy.senior_daily_tokens:,} tokens a day for each API model at senior level",
         style="green",
     )
 
@@ -1649,6 +1661,9 @@ def models_allow(
         list[str] | None, typer.Argument(help="Models to allow; asked for if left out")
     ] = None,
     withdraw: bool = typer.Option(False, "--withdraw", help="Block them again (all, if no name)"),
+    senior: bool = typer.Option(
+        False, "--senior", help="Also let them plan, review and change files like a senior agent"
+    ),
 ) -> None:
     """Allow hosted models that your free plan covers, one by one, for 30 days.
 
@@ -1722,9 +1737,22 @@ def models_allow(
         f"This holds for {APPROVAL_DAYS} days, until you change the key with AgentOS, or until a "
         "model reports a cost."
     )
+    marked = {key[1] for key in senior_models(session) if key[0] == name}
+    if kept := [model.model_id for model in chosen if model.model_id in marked and not senior]:
+        _say(
+            f"Already at senior level, and it stays so: {', '.join(kept)}. To end it: "
+            f"agentos models allow {name} {kept[0]} --withdraw"
+        )
+    if senior:
+        _say(
+            "At senior level they also write plans, review changes, and change the files you name "
+            "for a step. AgentOS uses them when your coding agents have no quota left, or for a "
+            "review of a change that the only other agent wrote. You still approve every merge. "
+            "They get up to 32,000 tokens per request, so a free plan is used up faster."
+        )
     if not TerminalPromptDriver().confirm_ask("Allow these models?"):
         _fail("Nothing was allowed.")
-    ends = approve_models(session, chosen, terms_url=terms)
+    ends = approve_models(session, chosen, terms_url=terms, senior=senior)
     _say(f"Allowed until {ends:%Y-%m-%d}: {', '.join(model.model_id for model in chosen)}")
 
 
@@ -2064,6 +2092,8 @@ def usage_summary(ctx: typer.Context) -> None:
 def _print_performance(found: Performance, name: str) -> None:
     table = _table(f"Work in {name}", "What", "Measured")
     table.add_row("Senior agents", found.senior.text())
+    if found.api_seniors.turns:
+        table.add_row("API models at senior level", found.api_seniors.text())
     table.add_row("Inference workers", found.inference.text())
     table.add_row("Handed to another senior", str(found.handovers))
     escalated = sum(found.escalations.values())

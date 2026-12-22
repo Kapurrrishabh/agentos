@@ -2,7 +2,9 @@
 
 **22 December 2026, night.** This describes the state that is committed together with this file.
 
-**In short:** the corrected architecture (Phases 0 to 8 of `PLAN_OF_ACTIONS.md`) is built, connected to the commands you use, tested as an installed package (1,927 tests passed, 2 skipped, 0 failed) and accepted by both internal reviewers. Next is Phase 9b: API models such as Gemini at senior level, as you decided. AgentOS is **not yet "live testing ready"**, and **no free model has done real work in it yet**. Almost every test used stand-ins for agents and models.
+**AgentOS is live testing ready.** The live test (Gate 7) has not started.
+
+**In short:** the corrected architecture (Phases 0 to 9b of `PLAN_OF_ACTIONS.md`) is built, connected to the commands you use, and tested as an installed package: 2,047 tests passed, 2 skipped, 0 failed. Both internal reviewers accept it. API models such as Gemini can now work at senior level, so that no single source stops the work. **No real free or API model has worked in AgentOS yet.** Almost every test used stand-ins for agents and models. That is what the live test is for.
 
 ## 1. Architecture
 
@@ -40,7 +42,7 @@
 | Changes and safety | Worktrees, approval, secrets, permissions | `workspaces/`, `security/` |
 | Measurement | Results per model and kind of task; comparison | `observability/performance.py` |
 
-**When a source is used up:** a senior without quota hands its task and files to the next one. A busy model is replaced by another. Codex only reads, so a step that changes files needs Antigravity or Copilot. If all seniors are used up, plans, reviews and code changes wait. Phase 9b closes that gap.
+**When a source is used up:** a senior without quota hands its task and files to the next one. A busy model is replaced by another. Codex only reads, so a step that changes files needs Antigravity or Copilot. If all three are used up, API models that you marked as senior take over plans, reviews and code changes. Only if none of all these is left does the work wait.
 
 **Reading less:** AgentOS keeps short context files for each project (overview, state, plan, fixes, decisions, handoff). Each worker gets the parts it needs. `agentos memory show` prints them.
 
@@ -69,6 +71,12 @@ An approval covers one model for 30 days. It ends earlier if the key changes or 
 | NVIDIA | Probably not usable yet: its model list lacks the text limit |
 | Ollama on this Mac | Needs no approval, but at least 3 GB of free memory |
 
+**At senior level:** `agentos models allow gemini --senior`. Choose a strong model. It then plans, reviews and changes the files you name, with your checks and your approval before a merge. Gemini is the better first choice; Groq's free plan allows so few tokens per minute that a step takes about 11 minutes. AgentOS stops each such model at 200,000 tokens in 24 hours, about two normal steps. For about ten:
+
+```bash
+agentos policy set --senior-daily-tokens 1000000
+```
+
 Free plans may use what you send for training. Do not use them for confidential projects.
 
 ## 3. Stage reached
@@ -78,7 +86,7 @@ Free plans may use what you send for training. Do not use them for confidential 
 | 0 to 2: security base, database, reliability | Accepted earlier by the Codex Reviewer; some points were reopened later and fixed |
 | 3: orchestration, models, routing | Rebuilt to your corrected design. Accepted by the internal reviewers |
 | 4: terminal and command line | Updated for the new design. Accepted by the internal reviewers |
-| 5, Gate 6: complete check without live agents | Done for this state. Waits for you, and is repeated after Phase 9b |
+| 5, Gate 6: complete check without live agents | Done. Waits for your acceptance |
 | 5, Gate 7: live test on two sample projects | Not started. Waits for you |
 
 ## 4. Gaps
@@ -104,7 +112,9 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 ## 5. What is needed from you
 
-1. **Before live testing:** free memory, connect one free provider, check the senior quotas. Antigravity said on 22 December that its quota resets in about 100 hours.
-2. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
-3. **Antigravity and Codex:** may they stay switched on before their live safety tests?
-4. **Gate 6:** your acceptance.
+1. **For the live test:** a free Gemini key on an account without a payment method. You type it in yourself with `agentos connect gemini`.
+2. **Senior quotas:** Copilot now, Antigravity from about 26 December.
+3. **Only for a local model:** about 3 GB of free memory.
+4. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
+5. **Antigravity and Codex:** may they stay switched on before their live safety tests?
+6. **Gate 6:** your acceptance.

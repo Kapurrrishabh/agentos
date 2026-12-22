@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from app.database.models import ModelProfile, Provider, RateLimitEvent
 from app.inference.schemas.usage import RateLimitSnapshot
 
+_QUIET = timedelta(seconds=5)
+
 
 def _ensure_utc(value: datetime | None) -> datetime | None:
     if value is None:
@@ -20,9 +22,16 @@ def _ensure_utc(value: datetime | None) -> datetime | None:
 
 class RateLimiter:
     def __init__(
-        self, db: Session | None = None, *, default_cooldown_seconds: float = 30.0
+        self,
+        db: Session | None = None,
+        *,
+        default_cooldown_seconds: float = 30.0,
+        double_repeats: bool = True,
     ) -> None:
         self.db = db
+        # Small jobs can go to another model. A senior in the middle of a step waits as long as
+        # the provider says, and spreads its requests after that.
+        self.double_repeats = double_repeats
         self.default_cooldown_seconds = max(1.0, default_cooldown_seconds)
         self._cooldowns: dict[tuple[str, str | None], datetime] = {}
         self._snapshots: dict[tuple[str, str | None], RateLimitSnapshot] = {}
@@ -97,8 +106,8 @@ class RateLimiter:
         """The pause that earlier steps and other windows wrote down.
 
         Two models of one provider at their limit mean that the account is, so all of its models
-        pause. Repeated limits within an hour double the pause, because free plans count failed
-        requests too.
+        pause. A limit that is there again right after its pause doubles it, because free plans
+        count failed requests too.
         """
         if self.db is None:
             return None
@@ -115,8 +124,12 @@ class RateLimiter:
         ends: dict[str | None, datetime] = {}
         seen: dict[str | None, int] = {}
         for row in rows:
-            seen[row.model_id] = seen.get(row.model_id, 0) + 1
-            wait = (row.retry_after_seconds or 0.0) * 2 ** min(seen[row.model_id] - 1, 6)
+            # A limit that comes back after a time without one is a new one, not a repeated one.
+            last = ends.get(row.model_id)
+            fresh = last is None or (_ensure_utc(row.observed_at) or now) > last + _QUIET
+            seen[row.model_id] = 1 if fresh else seen[row.model_id] + 1
+            again = min(seen[row.model_id] - 1, 6) if self.double_repeats else 0
+            wait = (row.retry_after_seconds or 0.0) * 2**again
             observed = _ensure_utc(row.observed_at) or now
             ends[row.model_id] = observed + timedelta(seconds=min(wait, 3600.0))
         active = {model: end for model, end in ends.items() if end > now}

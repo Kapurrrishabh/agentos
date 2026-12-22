@@ -97,8 +97,11 @@ class InferenceWorkerPool:
         registry: InferenceModelRegistry | None = None,
         resources: AdaptiveResourceManager | None = None,
         project_id: str = "default",
+        tokens_per_byte: float | None = None,
     ) -> None:
         self.db = db
+        # ``None`` counts with the cautious estimate that all smaller work uses.
+        self.tokens_per_byte = tokens_per_byte
         # Shared with everything else that runs in the same terminal.
         self.resources = resources or AdaptiveResourceManager()
         self.project_id = project_id
@@ -183,7 +186,7 @@ class InferenceWorkerPool:
         last_plan: RoutePlan | None = None
         known_models = models or self.registry.list_models()
         # Budget the real request. A caller's estimate may raise this number, never lower it.
-        measured = ContextManager().estimate_request_tokens(
+        measured = ContextManager(tokens_per_byte=self.tokens_per_byte).estimate_request_tokens(
             messages, tools=tools or [], response_format=response_format
         )
         requirement = requirement.model_copy(

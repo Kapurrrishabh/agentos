@@ -53,7 +53,12 @@ for line in sys.stdin:
             open(target, "w").write(body)
             update({"sessionUpdate": "tool_call", "kind": "edit", "title": "Edit " + path})
         for command in turn.get("shell", []): os.system(command)
-        said = {"type": "text", "text": turn.get("say", "Done.")}
+        text = turn.get("say", "Done.")
+        # Tests say "Plan." where the words do not matter. AgentOS refuses an answer that is so
+        # empty, so it gets a few more. ``raw`` sends exactly what the test wrote.
+        if 0 < len(text.split()) < 3 and text.replace(".", "").replace(" ", "").isalpha():
+            text += "" if turn.get("raw") else " That is about calc.py."
+        said = {"type": "text", "text": text}
         update({"sessionUpdate": "agent_message_chunk", "content": said})
         json.dump(plan, open(PLAN, "w"))
         usage = {"inputTokens": 900, "outputTokens": 100, "totalTokens": 1000}

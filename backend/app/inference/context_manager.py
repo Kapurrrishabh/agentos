@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -40,7 +41,10 @@ class ContextManager:
         max_file_chars: int = 4000,
         max_diff_chars: int = 4000,
         redactor: SecretRedactor | None = None,
+        tokens_per_byte: float | None = None,
     ) -> None:
+        # Only for models at senior level, where the provider's own count is known.
+        self.tokens_per_byte = tokens_per_byte
         self.max_file_chars = max_file_chars
         self.max_diff_chars = max_diff_chars
         self.redactor = redactor or SecretRedactor()
@@ -183,6 +187,8 @@ class ContextManager:
         This deliberately over-rejects some prompts rather than undercounting them.
         """
         byte_count = len(text.encode("utf-8"))
+        if self.tokens_per_byte is not None:
+            return max(1, math.ceil(byte_count * self.tokens_per_byte))
         return max(1, (byte_count * 11 + 9) // 10)
 
     def estimate_request_tokens(

@@ -36,6 +36,7 @@ Router         InferenceWorker-   ResearchEngine   ToolRegistry
 | Tools for workers | `tools/workers.py`, `tools/broker.py` |
 | Web sources | `research/access.py`, `research/engine.py` |
 | Senior agent runs | `services/coding_run_service.py`, `providers/` |
+| API models at senior level | `providers/api_senior/`, `inference/free_models.py` |
 | Choosing a senior agent | `routing/coding_agent_router.py`, `routing/senior_pool.py` |
 | Measuring | `routing/metrics.py`, `observability/performance.py` |
 | Permission rules | `workforce/permissions.py`, `security/` |
@@ -51,7 +52,8 @@ Router         InferenceWorker-   ResearchEngine   ToolRegistry
 - `config/policy.json` is the only source of permission and routing policy.
 - Every Git call goes through `security/git.py`, without repository hooks and with a clean environment.
 - A senior agent may hand small jobs to free models through an MCP server that AgentOS starts for that run. Its token is limited to the project and revoked when the run ends.
-- A task whose agent cannot work goes to another agent. A task that changes files never goes to Codex.
+- A task whose agent cannot work goes to another agent, last of all to an API model that the person marked as senior level. A task that changes files never goes to Codex.
+- An API model at senior level has no program of its own. AgentOS reads and writes for it, one checked action at a time.
 - On an 8 GB Mac: one coding agent, one local model and two page downloads at a time.
 - Every change of a step, a change or an issue writes a numbered event in the same transaction. The graph and the context files are made from SQLite and can always be made again.
 - Every routing decision keeps the candidates, the reasons against the others, the policy, and how it went.

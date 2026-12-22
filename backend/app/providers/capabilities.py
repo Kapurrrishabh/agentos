@@ -7,6 +7,7 @@ forbids is ``BLOCKED_BY_POLICY``, whatever the agent could do.
 
 from __future__ import annotations
 
+from app.inference.free_models import is_api_senior
 from app.models.provider import CapabilityState, CodingAgentCapabilityMatrix
 
 CODEX_CONTEXT_TOKENS = 258_400
@@ -35,17 +36,19 @@ def declared_capabilities(
     untested, blocked = CapabilityState.SUPPORTED_UNTESTED, CapabilityState.BLOCKED_BY_POLICY
     unsupported, unknown = CapabilityState.UNSUPPORTED, CapabilityState.UNKNOWN
     codex = provider_type == "codex"
+    # AgentOS reads and writes for an API model, so it can do exactly what AgentOS lets it.
+    api = is_api_senior(provider_type)
     return CodingAgentCapabilityMatrix(
         authentication=CapabilityState.VERIFIED if signed_in else unknown,
         session_creation=untested,
         streaming=untested,
         file_read=untested,
-        file_write=untested if provider_type in _EDITS_FILES else blocked,
+        file_write=untested if api or provider_type in _EDITS_FILES else blocked,
         tool_calling=untested,
         shell_execution=untested if provider_type in _RUNS_SHELL else blocked,
         permission_requests=unsupported if provider_type in _NO_PERMISSION_REQUESTS else untested,
         structured_output=untested,
-        usage_reporting=untested if provider_type in _REPORTS_USAGE else unknown,
+        usage_reporting=untested if api or provider_type in _REPORTS_USAGE else unknown,
         cancellation=untested,
         session_resume=untested if provider_type in _RESUMES else unsupported,
         context_capacity=untested if codex else unknown,

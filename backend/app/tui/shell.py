@@ -40,6 +40,7 @@ from app.database.models import (
 from app.database.models import Session as SessionRow
 from app.database.session import create_session_factory
 from app.inference.config import InferenceConfig
+from app.inference.free_models import is_api_senior, senior_names
 from app.inference.registry import InferenceModelRegistry
 from app.inference.router import InferenceRouter, could_be_used, explained
 from app.inference.schemas.capability import RoutingMode
@@ -59,10 +60,10 @@ from app.security.redaction import SecretRedactor
 from app.services.approval_service import ApprovalService
 from app.services.coding_run_service import (
     CODING_AGENTS,
-    WRITE_CAPABLE_AGENTS,
     CodingRunError,
     CodingRunResult,
     CodingRunService,
+    can_change_files,
     is_read_only_task,
     plain_step_name,
 )
@@ -180,6 +181,8 @@ def _memory_summary() -> str:
 
 _ANOTHER_AGENT_CAN_HELP = frozenset({"AGENT_UNAVAILABLE", "AGENT_ERROR", "WEAK_ANSWER"})
 
+
+_STAYS_ON_THIS_MAC = frozenset({RoutingMode.LOCAL, RoutingMode.LOCAL_ONLY})
 
 class AgentOSTerminal:
     """Interactive coding terminal backed by the AgentOS database and services."""
@@ -366,7 +369,7 @@ class AgentOSTerminal:
         pool = SeniorPool(self.db)
         coding = [
             name + (f" (again {until.astimezone():%d %b %H:%M})" if until else "")
-            for name in CODING_AGENTS
+            for name in self._agents()
             if self._installed(name)
             for until in (pool.unavailable_until(name),)
         ]
@@ -466,7 +469,7 @@ class AgentOSTerminal:
             tasks = self.db.query(Task).filter(Task.project_id == project.id).all()
             ids = [short_id(t.id) for t in tasks if t.role_required != OBJECTIVE_ROLE]
             if command == "/run":
-                return [*CODING_AGENTS, "--scope", "--senior", "--mock", *ids]
+                return [*self._agents(), "--scope", "--senior", "--mock", *ids]
             return ids
         if command in {"/worker", "/logs"}:
             return [w.worker_id for w in self.orchestrator.workforce.list_workers()]
@@ -641,11 +644,8 @@ class AgentOSTerminal:
             chosen = agent.lower() if agent else None
             if chosen is None:
                 self._require_agent(read_only=False)
-            elif chosen not in CODING_AGENTS:
-                raise CodingRunError(
-                    "UNKNOWN_PROVIDER",
-                    f"Unknown coding agent '{agent}'. Choose: {', '.join(CODING_AGENTS)}.",
-                )
+            elif chosen not in self._agents():
+                raise self._unknown_agent(chosen)
             if workflow_id is not None:
                 self._workflow_id(workflow_id)
         except CodingRunError as exc:
@@ -665,11 +665,14 @@ class AgentOSTerminal:
         if senior_only and root is not None:
             self.db.add(TaskCheckpoint(task_id=root.id, checkpoint_type=SENIOR_ONLY))
             self.db.commit()
+        before = self._changes_that_wait(planned)
         while True:
             project = self._require_project()
             runnable = DAGScheduler(self.db).get_ready_tasks(project.id)
             ready = [task for task in runnable if task.id in planned]
             if not ready:
+                if self._changes_that_wait(planned) - before:
+                    return 0  # This run made it, as part of a step that was to read only.
                 return self._explain_waiting(planned)
             task = ready[0]
             # An agent that is left out for now is not asked again for the next step.
@@ -679,6 +682,14 @@ class AgentOSTerminal:
             if code or not is_read_only_task(task):
                 # A change is waiting for review, or something needs attention.
                 return code
+
+    def _changes_that_wait(self, planned: set[str]) -> set[str]:
+        self.db.expire_all()
+        rows = self.db.query(IntegrationProposal.id).filter(
+            IntegrationProposal.task_id.in_(planned),
+            IntegrationProposal.status == "READY_FOR_REVIEW",
+        )
+        return {key for (key,) in rows}
 
     def _explain_waiting(self, planned: set[str]) -> int:
         """Say why nothing can run now. Only finished work is a success."""
@@ -778,15 +789,12 @@ class AgentOSTerminal:
         if positions and positions[0].lower() == "real":
             positions = positions[1:]
         provider = None
-        if positions and positions[0].lower() in CODING_AGENTS:
+        if positions and positions[0].lower() in self._agents():
             provider = positions.pop(0).lower()
         if len(positions) > 1:
             raise UsageError()
-        if positions and re.fullmatch(r"[a-z]+", positions[0]):
-            raise CodingRunError(
-                "UNKNOWN_PROVIDER",
-                f"Unknown coding agent '{positions[0]}'. Choose: {', '.join(CODING_AGENTS)}.",
-            )
+        if positions and re.fullmatch(r"[a-z]+|[a-z_]+:.+", positions[0]):
+            raise self._unknown_agent(positions[0])
         task_text = positions[0] if positions else None
         scope = [options["--scope"]] if "--scope" in options else None
         senior_only = "--senior" in flags
@@ -1059,20 +1067,42 @@ class AgentOSTerminal:
             self._hint(f"Ready{about}: /run {short_id(task.id)}  ({plain_step_name(task)})")
             return
 
+    def _agents(self) -> list[str]:
+        """The coding agents, and the API models that the person marked as senior level."""
+        if self.active_mode in _STAYS_ON_THIS_MAC:
+            return list(CODING_AGENTS)
+        return [*CODING_AGENTS, *senior_names(self.db)]
+
+    def _unknown_agent(self, name: str) -> CodingRunError:
+        if name.lower() in senior_names(self.db):
+            return CodingRunError(
+                "NOT_IN_THIS_MODE",
+                f"{name} is an API model, and the routing mode {self.active_mode.value} uses none.",
+            )
+        choices = ", ".join(self._agents())
+        return CodingRunError(
+            "UNKNOWN_PROVIDER", f"Unknown coding agent '{name}'. Choose: {choices}."
+        )
+
     @staticmethod
     def _installed(agent: str) -> bool:
         from app.providers.executable import find_provider_executable
 
+        if is_api_senior(agent):
+            return True
         if agent == "codex" and find_spec("openai_codex") is None:
             return False  # AgentOS talks to Codex through this optional package.
         program = {"antigravity": "agy"}.get(agent, agent)
         return find_provider_executable(program) is not None
 
-    def _capable_agents(self, read_only: bool) -> list[str]:
+    def _capable_agents(self, read_only: bool, task: Task | None = None) -> list[str]:
+        root = self.db.get(Task, task.parent_task_id) if task and task.parent_task_id else None
+        # A baseline measures the coding agents alone.
+        alone = root is not None and is_senior_only(self.db, root)
         return [
             agent
-            for agent in CODING_AGENTS
-            if (read_only or agent in WRITE_CAPABLE_AGENTS) and self._installed(agent)
+            for agent in (CODING_AGENTS if alone else self._agents())
+            if (read_only or can_change_files(agent)) and self._installed(agent)
         ]
 
     def _require_agent(self, read_only: bool) -> list[str]:
@@ -1082,19 +1112,20 @@ class AgentOSTerminal:
                 "NO_CODING_AGENT",
                 "No coding agent that can do this is installed. Install GitHub Copilot CLI "
                 "(npm install -g @github/copilot, then `copilot login`) or Google Antigravity "
-                "(then `agy login`).",
+                "(then `agy login`). Or let a free API model do it: agentos models allow gemini "
+                "--senior",
             )
         return capable
 
     def _choose_agent(self, task: Task, named: str | None) -> tuple[str, str | None]:
         if named is None:
             self._require_agent(is_read_only_task(task))
-        capable = self._capable_agents(is_read_only_task(task))
+        capable = self._capable_agents(is_read_only_task(task), task)
         plan = self.orchestrator.choose_senior(task, capable, named=named)
         if named is not None:
             return named, plan.decision_id
         if plan.selected is None:
-            capable = self._capable_agents(is_read_only_task(task))
+            capable = self._capable_agents(is_read_only_task(task), task)
             raise CodingRunError("ALL_AGENTS_UNAVAILABLE", self._when_available(capable, plan))
         return plan.selected.provider_type, plan.decision_id
 
@@ -1127,14 +1158,14 @@ class AgentOSTerminal:
         if until is not None:
             self._say(f"{agent} is left out until {until.astimezone():%d %b %H:%M}.", style="dim")
         # Each agent gets one turn, however short the wait was that it named.
-        capable = self._capable_agents(is_read_only_task(task))
+        capable = self._capable_agents(is_read_only_task(task), task)
         plan = self.orchestrator.choose_senior(task, capable, tried=tried)
         if plan.selected is None and result.reason_code != "AGENT_UNAVAILABLE":
             return None  # Nobody can make up for it, so it is reported as a failure.
         # Nothing is wrong with the step itself, so it stays ready whatever comes next.
         self._reopen(task)
         if plan.selected is None:
-            capable = self._capable_agents(is_read_only_task(task))
+            capable = self._capable_agents(is_read_only_task(task), task)
             self._error(self._commands_for_shell(self._when_available(capable, plan)))
             return None
         self._say(f"{plan.selected.provider_type} takes over.")
@@ -1867,6 +1898,8 @@ class AgentOSTerminal:
         found = measure(self.db, self._require_project())
         self._say(f"Inference workers: {found.inference.text()}")
         self._say(f"Senior agents: {found.senior.text()}")
+        if found.api_seniors.turns:
+            self._say(f"API models at senior level: {found.api_seniors.text()}")
         accepted = sum(rate.accepted for rate in found.rates)
         judged = sum(rate.judged for rate in found.rates)
         self._say(f"Answers of inference workers accepted: {accepted} of {judged}")
@@ -1914,9 +1947,10 @@ class AgentOSTerminal:
         table = self._table("Providers", "Provider", "Kind", "Health", "Sign-in")
         for row in self.db.query(Provider).order_by(Provider.provider_type.asc()).all():
             kind = (row.capabilities_json or {}).get("category")
+            senior = "API model at senior level" if is_api_senior(row.provider_type) else None
             table.add_row(
                 row.provider_type,
-                "models" if kind == "inference" else "coding agent",
+                senior or ("models" if kind == "inference" else "coding agent"),
                 row.health_status,
                 row.authentication_status,
             )
@@ -1941,9 +1975,12 @@ class AgentOSTerminal:
         table = self._table("Agents", "Agent", "Kind", "State")
         table.add_row("orchestrator", "AgentOS", "active")
         rows = {row.provider_type: row for row in self.db.query(Provider).all()}
-        for name in CODING_AGENTS:
-            state = rows[name].health_status if name in rows else "not set up"
-            table.add_row(name, "coding agent", state if self._installed(name) else "not installed")
+        for name in self._agents():
+            state = rows[name].health_status if name in rows else "not used yet"
+            if until := SeniorPool(self.db).unavailable_until(name):
+                state = f"left out until {until.astimezone():%d %b %H:%M}"
+            kind = "API model at senior level" if is_api_senior(name) else "coding agent"
+            table.add_row(name, kind, state if self._installed(name) else "not installed")
         for agent in self.db.query(Agent).all():
             table.add_row(agent.logical_role, "role", "enabled" if agent.enabled else "disabled")
         self.console.print(table)

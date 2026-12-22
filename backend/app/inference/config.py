@@ -54,6 +54,10 @@ class HostedProviderConfig(BaseModel):
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
 
 
+# How the requests of models at senior level begin. Their use is counted apart from small jobs.
+SENIOR_REQUESTS = "senior-"
+
+
 class PaidApiUsageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -65,6 +69,8 @@ class PaidApiUsageConfig(BaseModel):
     monthly_spend_ceiling_usd: float = Field(default=0.0, ge=0.0)
     per_task_budget_usd: float | None = Field(default=None, ge=0.0)
     per_request_max_tokens: int = Field(default=8192, ge=64)
+    # Counts and limits the work at senior level, for each model by itself.
+    senior: bool = False
 
 
 class RetryConfig(BaseModel):

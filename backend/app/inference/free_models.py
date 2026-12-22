@@ -61,6 +61,25 @@ def approved_models(db: Session) -> dict[tuple[str, str], datetime]:
     return {key: ends for key, ends in found.items() if ends is not None}
 
 
+def senior_models(db: Session) -> dict[tuple[str, str], datetime]:
+    """The allowed models that a person also trusts with the work of a senior agent."""
+    marked = {
+        (row.provider_type, row.model_id)
+        for row in db.query(ModelEligibility)
+        if ((row.conditions_json or {}).get(APPROVAL) or {}).get("senior")
+    }
+    return {key: ends for key, ends in approved_models(db).items() if key in marked}
+
+
+def senior_names(db: Session) -> list[str]:
+    """How they are called where a senior agent is named, such as ``gemini:gemini-2.5-pro``."""
+    return sorted(":".join(key).lower() for key in senior_models(db))
+
+
+def is_api_senior(agent: str) -> bool:
+    return ":" in agent
+
+
 def can_be_approved(info: ModelProfileInfo) -> bool:
     """Whether a person may allow ``info``. Never for a model with a price."""
     if info.execution_location != "hosted":
@@ -77,8 +96,13 @@ def effective_cost(info: ModelProfileInfo, approved: bool) -> CostClassification
     return info.cost_classification
 
 
-def approve_models(db: Session, models: Iterable[ModelProfileInfo], *, terms_url: str) -> datetime:
-    """Record what a person just confirmed at a terminal. Callers must have asked them."""
+def approve_models(
+    db: Session, models: Iterable[ModelProfileInfo], *, terms_url: str, senior: bool = False
+) -> datetime:
+    """Record what a person just confirmed at a terminal. Callers must have asked them.
+
+    ``senior`` also lets them plan, review and change files. Allowing a model again keeps it.
+    """
     now = datetime.now(UTC)
     ends = now + timedelta(days=APPROVAL_DAYS)
     for info in models:
@@ -99,6 +123,7 @@ def approve_models(db: Session, models: Iterable[ModelProfileInfo], *, terms_url
         earlier = (row.conditions_json or {}).get(APPROVAL)
         if again and isinstance(earlier, dict):
             price = str(earlier.get("price", price))
+        was_senior = again and isinstance(earlier, dict) and bool(earlier.get("senior"))
         approval = {
             "classified_at": now.isoformat(),
             "expires_at": ends.isoformat(),
@@ -107,10 +132,12 @@ def approve_models(db: Session, models: Iterable[ModelProfileInfo], *, terms_url
             "quota": "not published",
             "terms_url": terms_url,
             "environment_key": _environment_key(info.provider_type),
+            "senior": senior or was_senior,
         }
         row.conditions_json = {**(row.conditions_json or {}), APPROVAL: approval}
         row.evidence_url = terms_url
-        _audit(db, info.provider_type, info.model_id, "free_model_allowed")
+        action = "senior_model_allowed" if senior else "free_model_allowed"
+        _audit(db, info.provider_type, info.model_id, action)
     db.commit()
     return ends
 
@@ -142,7 +169,7 @@ def withdraw_approvals(
 def _audit(db: Session, provider: str, model: str, action: str, reason: str = "") -> None:
     db.add(
         AuditLog(
-            actor_type="human_cli" if action == "free_model_allowed" else "system",
+            actor_type="human_cli" if action.endswith("_allowed") else "system",
             action=action,
             resource_type="inference_model",
             resource_id=provider,

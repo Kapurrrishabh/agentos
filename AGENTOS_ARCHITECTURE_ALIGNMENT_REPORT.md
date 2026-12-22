@@ -2,7 +2,7 @@
 
 **22 December 2026.** Compares `AGENTOS_CORRECTED_TARGET_ARCHITECTURE.md` (the owner's design, newest version with project memory) with the code. Source: branch `main`, HEAD `39acf93`, 229 uncommitted paths, one worktree. Paths are below `backend/app`. Three read-only surveys of the code produced the mapping; nothing was run for it. "Tests only" means that no live command uses the part.
 
-> **Update, same day:** sections 1, 3 and 6 describe the code before the work. Section 11 shows what was built since and how it is tested. Two independent reviews on 22 December, at night, found 7 serious and 15 medium problems in it (F-30 to F-54). They are fixed and tested, and wait for a second review. No real agent or model has used it.
+> **Update, same day:** sections 1, 3 and 6 describe the code before the work. Section 11 shows what was built since and how it is tested. Two independent reviews on 22 December, at night, found 7 serious and 15 medium problems in it (F-30 to F-54). They were fixed, and both reviewers accepted the result after four rounds. No real agent or model has used it.
 
 ## 1. How the earlier plan went wrong
 
@@ -156,6 +156,7 @@ The numbers are those of section 9 of your design.
 
 **Known differences from your design**
 
+- API models at senior level are your addition of 22 December. They work one step at a time in a terminal, like the other seniors. They do not take a place for a coding agent, so they can work while a coding agent runs in another window. Several of them side by side for one objective is not built.
 - Codex only reads. Letting it write needs a live test that its changes stay inside a task.
 - Only Python code is read into the graph with its functions and imports. Other files appear as files.
 - Shared memory says "unchanged" in one line only where a session really continues. Copilot and Antigravity start a new session for each step, so they get the packet again.

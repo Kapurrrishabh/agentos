@@ -85,9 +85,33 @@ Newest first within each group. Nothing is removed from this file.
 | F-75 | Low | A defect during a first draft was only in the log, the log did not say where a defect was, and a defect while looking for local models stopped the objective | VERIFIED | `test_orchestration.py` (`trouble_with`); found by the fourth architecture review |
 | F-76 | Medium | Messages between sessions that did not fit into a prompt were marked as delivered and lost (rest of F-20) | FIXED_PENDING_VERIFICATION | `test_security_review_findings.py` (`do_not_fit`); found when older fixes were confirmed |
 | F-77 | Low | Rest of F-15, F-16, F-22 and A-19: wrong words for a refused OpenRouter key, raw provider errors, a change that was taken back counted as done, one graph query without project limit | FIXED_PENDING_VERIFICATION | `test_security_review_findings.py`, `test_phase1_findings.py`; found when older fixes were confirmed |
-| F-78 | Medium | A senior's useless answer, such as "I cannot help with that", completes the step; no other senior takes over (rest of A-14) | OPEN | Found when older fixes were confirmed |
-| F-79 | Medium | `agentos run` ends with an error code although it produced a change that waits for review, if the reading steps were done by the senior | OPEN | Found when older fixes were confirmed |
-| F-80 | Low | "If you hit the rate limit ..." in an answer can count as an account notice (rest of F-14) | OPEN | Found when older fixes were confirmed |
+| F-78 | Medium | A senior's useless answer, such as "I cannot help with that", completes the step; no other senior takes over (rest of A-14) | VERIFIED | `test_senior_handover.py` (`useless`, `careful`); found when older fixes were confirmed |
+| F-79 | Medium | `agentos run` ends with an error code although it produced a change that waits for review, if the reading steps were done by the senior | VERIFIED | `test_senior_handover.py` (`command_line`); found when older fixes were confirmed |
+| F-80 | Low | "If you hit the rate limit ..." in an answer can count as an account notice (rest of F-14) | VERIFIED | `test_senior_handover.py` (`about_limits`); found when older fixes were confirmed |
+| F-81 | High | If the free limit of an API senior is reached in the middle of a step, the step fails and no other senior takes over | VERIFIED | `test_api_seniors.py` (`middle`, `passes_the`); found by the review of Phase 9b |
+| F-82 | High | Badly formed replies of an API senior count as a finished review, and a partial change as a finished one | VERIFIED | `test_api_seniors.py` (`odd`, `format`, `cut_short`, `changes_nothing`); found by the review of Phase 9b |
+| F-83 | High | An API senior sees only the first part of a long file, and could replace the whole file with that part | VERIFIED | `test_api_seniors.py` (`every_part`, `replaced_by`); found by the review of Phase 9b |
+| F-84 | High | Limits per minute end the step of an API senior instead of a short wait; Gemini's waiting time is not read | VERIFIED | `test_api_seniors.py` (`waited_for`, `gemini`); found by the review of Phase 9b |
+| F-85 | Medium | The 32,000 tokens per request are counted so carefully that only about 6,000 real ones fit | VERIFIED | `test_api_seniors.py` (`stay_within`, `refuses`); found by the review of Phase 9b |
+| F-86 | Medium | A senior's refusal is accepted if it also answers the security question; some short good answers are rejected | VERIFIED | `test_senior_handover.py` (`useless`, `careful`); found by the review of Phase 9b |
+| F-87 | Low | AgentOS's own daily limit names the wrong time; `/providers` and `/agents` describe API seniors and left-out agents wrongly | VERIFIED | `test_api_seniors.py` (`daily_limit`); found by the review of Phase 9b |
+| F-88 | High | An API senior that reports a cost, or whose approval was withdrawn, is still asked until the end of the step | VERIFIED | `test_api_seniors.py` (`approval_that_ends`); found by the review of Phase 9b |
+| F-89 | Medium | A reply that only quotes an action, for example from a hostile file, is carried out | VERIFIED | `test_api_seniors.py` (`quoted`, `odd`); found by the review of Phase 9b |
+| F-90 | Low | API seniors: files with CRLF line ends cannot be edited; the approval is logged as made by the system; allowing again does not say that the senior level stays; its review reaches the next agent uncleaned; an edit made while a person decides is overwritten | VERIFIED | `test_api_seniors.py` (`windows`, `hidden_secret`, `someone_else`); found by the review of Phase 9b |
+| F-91 | High | An API senior that finishes without a result is asked again without end, until the daily limit | VERIFIED | `test_api_seniors.py` (`without_a_result`, `fixed_number`); found by the second review of Phase 9b |
+| F-92 | Medium | Text between thinking tags vanishes from answers and changes of an API senior | VERIFIED | `test_api_seniors.py` (`thinking_tags`); found by the second review of Phase 9b |
+| F-93 | Low | API seniors: a cut-off review can count; a file changed by someone else after reading can be replaced; the slower pace never ends | VERIFIED | `test_api_seniors.py` (`cut_off`, `changed_after_reading`, `waited_for`); found by the second review of Phase 9b |
+| F-94 | High | The second limit per minute within an hour ends the step of an API senior, because repeated pauses are doubled | VERIFIED | `test_api_seniors.py` (`all_day_long`, `counts_tokens`); found by the second review of Phase 9b |
+| F-95 | Medium | An API senior that finds the work of an earlier agent finished is told that nothing was done, and the step fails | VERIFIED | `test_api_seniors.py` (`earlier_agent`); found by the second review of Phase 9b |
+| F-96 | Medium | API seniors send all old results again with every request, which uses up a free plan | VERIFIED | `test_api_seniors.py` (`again_and_again`); found by the second review of Phase 9b |
+| F-97 | Medium | After a refusal for its size, a request that would fit is still refused | VERIFIED | `test_api_seniors.py` (`after_a_refusal`); found by the second review of Phase 9b |
+| F-98 | Medium | AgentOS's own daily limit allows an API senior only one or two steps, and small jobs share it. It is now a setting, and both are counted apart | VERIFIED | `test_api_seniors.py` (`is_a_setting`); found by the second review of Phase 9b |
+| F-99 | Low | A thinking model on a plan that counts tokens per minute may not finish a step, because short answers are cut off again and again | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`thinks_long`); found by the third review of Phase 9b |
+| F-100 | Low | Short waits of an API senior make small jobs avoid the same model for longer than needed | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`small_jobs`); found by the third review of Phase 9b |
+| F-101 | Medium | An API senior can still replace a file that is no longer in its request, after searches | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`dropped_from`); found by the third review of Phase 9b |
+| F-102 | Medium | Thoughts of a model count as its review if they contain a finding line | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`thoughts`); found by the third review of Phase 9b |
+| F-103 | Low | Waits of an API senior can exceed the time of a step | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`handed_over`); found by the third review of Phase 9b |
+| F-104 | Low | The daily limit of API seniors can be raised without a person | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`is_a_setting`); found by the third review of Phase 9b |
 
 ## Found while comparing the code with your design
 
@@ -106,7 +130,7 @@ Newest first within each group. Nothing is removed from this file.
 | A-11 | Medium | Tool handlers have no time limit; the project of a call is not checked | VERIFIED | 5 |
 | A-12 | High | A file check used the wrong root, so `.git/config` could pass (through MCP) | VERIFIED | 1 |
 | A-13 | High | The research step does no research | VERIFIED | 5 |
-| A-14 | Medium | The quality gate knows only good or bad; for seniors its result is ignored | OPEN | 6 |
+| A-14 | Medium | The quality gate knows only good or bad; for seniors its result is ignored | VERIFIED | 6 |
 | A-15 | High | Accepted work never reaches memory or graph; seniors get no project memory | VERIFIED | 7 |
 | A-16 | High | An outbox event of an unknown kind is marked done and lost; failed ones are not shown | VERIFIED | 7 |
 | A-17 | Medium | The outbox overwrites the name of a task in the graph | VERIFIED | 7 |

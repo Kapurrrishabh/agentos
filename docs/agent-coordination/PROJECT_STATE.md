@@ -6,13 +6,13 @@ A summary for the owner is in `CURRENT_STATE.md`, the plan in `PLAN_OF_ACTIONS.m
 
 - **Direction:** the owner replaced the earlier plan with `AGENTOS_CORRECTED_TARGET_ARCHITECTURE.md`. Phases 0 to 8 are built and connected.
 - **Stages 3 and 4:** reopened by that and by later reviews. Their earlier internal acceptance no longer describes the code.
-- **Gate 6:** the part without live agents is complete for run `g6n` (1,927 passed, 2 skipped, 0 failed; both internal reviewers accept). It waits for the owner. See `stages/stage-5/gate-6-evidence.md`.
+- **Gate 6:** the part without live agents is complete for run `g6p` (2,047 passed, 2 skipped, 0 failed), including API models at senior level. It waits for the owner. See `stages/stage-5/gate-6-evidence.md`.
 - **Gate 7:** not started, and on hold by owner instruction until memory, free model keys and senior quota have been sorted out together. No real agent or model turns before that.
 - **Live turns so far:** two with GitHub Copilot, both read-only on the sample project and one of them a negative test, and one with Antigravity, which only reported a used-up quota. No local or hosted free model has answered yet.
-- **Git:** branch `main`. The owner approved one commit and push; the repository is private since 2026-12-22 (checked). No reset, stash, clean or rebase was made.
+- **Git:** branch `main`. Commit `9d274fa` was pushed to the private repository on 2026-12-22 with the owner's approval. It is the state of run `g6n`. No reset, stash, clean or rebase was made.
 - **Live DB CHANGED:** `backend/agentos.db` was sha256 `459a1cf7...c4458` until about 17:03 and is `2e056b8a...fb18` since 17:35:30, mode 0600 (before: 0644). That is the minute of the live Antigravity turn. The owner's Antigravity settings start the AgentOS MCP server with this database, so that turn very likely opened it. This is an inference: starting the server on a copy was refused with `DATABASE_UPGRADE_REQUIRED` and left the copy unchanged. Integrity is ok, the schema is still `a7b5c2d4e608` with 31 tables, and no timestamp is newer than 2026-12-20. **Before Gate 7:** back up this database, and expect `agy` to start the owner's own MCP server.
 - **Owner decisions open:** see `DECISION_LOG.md`; also the test leftovers in `~/Library/Application Support/AgentOS` (incident note in `reviews/stage-3-review-02.md`).
-- **Next exact task:** Phase 9b of `PLAN_OF_ACTIONS.md`: fix `F-78` to `F-80`, then API models at senior level.
+- **Next exact task:** Gate 7 together with the owner. Not before the owner has connected a key and says so.
 
 ## Recovery Snapshot (2026-12-22, Claude Code takes over as AgentOS - Coder)
 

@@ -17,6 +17,7 @@ Change it with `/permission <mode>`. AgentOS asks before keeping a setting that 
 - Files with secrets, such as `.env` and private keys, are not readable through permission requests.
 - Your branch changes only when you approve a proposal and then apply it. The approval covers that exact change, lasts 24 hours, and is checked again just before merging.
 - A hosted model is used only if you allowed exactly that model as free. One that reports a cost is blocked at once.
+- An API model at senior level changes files only through AgentOS: only the files you named, never one with secrets or behind a link, and it cannot run commands.
 - Inference workers only read, through the same file rules. They cannot choose a web address, and what comes from the web is marked as data.
 - A coding agent gets its own variables, never your keys for other providers.
 - AgentOS does not run Git hooks from your repository.
