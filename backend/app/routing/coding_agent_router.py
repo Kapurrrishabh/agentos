@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.database.models import Provider, ProviderTurn, RoutingDecision, Task
+from app.database.models import Provider, ProviderTurn, RoutingDecision, Task, TaskStatus
 from app.database.models import Session as SessionRow
 from app.models.provider import CapabilityState
+from app.orchestration.contract import contract_of
+from app.routing.senior_pool import SeniorPool
+
+_NOT_AT_WORK = tuple(
+    status.value
+    for status in (
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.VERIFYING,
+    )
+)
 
 
 class CodingTaskRequirement(BaseModel):
@@ -35,6 +51,8 @@ class CodingAgentCandidate(BaseModel):
     active_sessions: int
     available_slots: int
     reason: str
+    wrote_what_is_reviewed: bool = False
+    recent_turns: int = 0
 
 
 class CodingAgentRoutePlan(BaseModel):
@@ -52,6 +70,7 @@ class CodingAgentRouter:
 
     def __init__(self, db: Session) -> None:
         self.db = db
+        self.pool = SeniorPool(db)
 
     def _historical_reliability_bonus(self, provider_id: str) -> float:
         sessions = self.db.query(SessionRow.id).filter(SessionRow.provider_id == provider_id).all()
@@ -78,7 +97,13 @@ class CodingAgentRouter:
         preferred_provider_type: str | None = None,
         require_authenticated: bool = True,
         persist: bool = True,
+        exclude: Collection[str] = (),
     ) -> CodingAgentRoutePlan:
+        """Rule out who cannot do ``task`` now, rank the others, and write the choice down.
+
+        Order: not the author of what is reviewed, then the fewest turns in the last day, so that
+        no single quota is used up first, then the score.
+        """
         req = requirement or CodingTaskRequirement()
         preferred_order = list(req.preferred_provider_types)
         if preferred_provider_type and preferred_provider_type not in preferred_order:
@@ -91,6 +116,7 @@ class CodingAgentRouter:
 
         ranked: list[CodingAgentCandidate] = []
         excluded: list[dict[str, str]] = []
+        authors = self.pool.authors(task) if "review" in (task.role_required or "") else set()
 
         for provider in candidates:
             caps = dict(provider.capabilities_json or {})
@@ -119,6 +145,19 @@ class CodingAgentRouter:
                     {
                         "provider": provider.provider_type,
                         "reason": f"auth:{provider.authentication_status}",
+                    }
+                )
+                continue
+
+            if provider.provider_type in exclude:
+                excluded.append({"provider": provider.provider_type, "reason": "already_tried"})
+                continue
+            until = self.pool.unavailable_until(provider.provider_type)
+            if until is not None:
+                excluded.append(
+                    {
+                        "provider": provider.provider_type,
+                        "reason": f"quota_or_sign_in_until:{until.isoformat(timespec='minutes')}",
                     }
                 )
                 continue
@@ -183,9 +222,12 @@ class CodingAgentRouter:
 
             active = (
                 self.db.query(SessionRow)
+                .outerjoin(Task, SessionRow.task_id == Task.id)
                 .filter(
                     SessionRow.provider_id == provider.id,
                     SessionRow.status.in_(("created", "running", "blocked")),
+                    # A session that a crash left open does not take a slot.
+                    or_(Task.id.is_(None), Task.status.not_in(_NOT_AT_WORK)),
                 )
                 .count()
             )
@@ -249,10 +291,14 @@ class CodingAgentRouter:
                     active_sessions=active,
                     available_slots=slots,
                     reason=", ".join(reasons),
+                    wrote_what_is_reviewed=provider.provider_type in authors,
+                    recent_turns=self.pool.recent_turns(provider.provider_type),
                 )
             )
 
-        ranked.sort(key=lambda c: (-c.score, c.provider_type))
+        ranked.sort(
+            key=lambda c: (c.wrote_what_is_reviewed, c.recent_turns, -c.score, c.provider_type)
+        )
         selected = ranked[0] if ranked else None
         reason = (
             f"coding_agent_router: selected {selected.provider_type} (score={selected.score})"
@@ -270,6 +316,13 @@ class CodingAgentRouter:
                 ranking_json=[c.model_dump(mode="json") for c in ranked],
                 excluded_json=excluded,
                 selection_reason=reason,
+                outcome_json={
+                    "policy": {"permission_mode": req.permission_mode, "budget": "senior_quota"},
+                    "task_type": contract_of(task).task_type,
+                    # A step planned for a free model that a senior does after all.
+                    "planned_for": contract_of(task).plane.value,
+                    "status": "chosen" if selected else "nobody",
+                },
             )
             self.db.add(row)
             self.db.commit()
@@ -283,3 +336,11 @@ class CodingAgentRouter:
             reason=reason,
             decision_id=decision_id,
         )
+
+    def note_outcome(self, decision_id: str | None, **facts: object) -> None:
+        """Add to a decision how it went."""
+        row = self.db.get(RoutingDecision, decision_id) if decision_id else None
+        if row is not None:
+            known = {key: value for key, value in facts.items() if value is not None}
+            row.outcome_json = {**(row.outcome_json or {}), **known}
+            self.db.commit()

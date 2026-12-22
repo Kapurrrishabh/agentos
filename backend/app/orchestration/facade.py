@@ -1,4 +1,4 @@
-"""Programmatic service facade exposing Phase 3 capabilities to the future Phase 4 TUI."""
+"""One entry point for tools, search, research and task allocation."""
 
 from __future__ import annotations
 
@@ -114,7 +114,9 @@ class Phase3ServiceFacade:
         task: TaskClassification,
         *,
         profile: ReasoningProfile = ReasoningProfile.BALANCED,
+        explicit_maximum_opt_in: bool = False,
     ) -> AllocationDecision:
+        resolve_reasoning_profile(profile, explicit_maximum_opt_in=explicit_maximum_opt_in)
         return self.allocator.allocate(task, profile=profile)
 
     def package_senior_context(
@@ -123,8 +125,11 @@ class Phase3ServiceFacade:
         *,
         profile: ReasoningProfile = ReasoningProfile.BALANCED,
         provenance: dict[str, str] | None = None,
+        explicit_maximum_opt_in: bool = False,
     ) -> SeniorContextPackage:
-        spec = resolve_reasoning_profile(profile, explicit_maximum_opt_in=True)
+        spec = resolve_reasoning_profile(
+            profile, explicit_maximum_opt_in=explicit_maximum_opt_in
+        )
         return self.packager.package(
             sections, token_budget=spec.context_token_budget, provenance=provenance
         )

@@ -18,15 +18,18 @@ from app.credentials.registry import (
     ResearchCredentialVerifier,
 )
 from app.credentials.security import CredentialValidationError, KeychainBackendStatus
-from app.database.models import AuditLog, ModelEligibility
+from app.database.models import ModelEligibility
 from app.inference.base import InferenceProvider
 from app.inference.config import InferenceConfig
 from app.inference.discovery import build_default_inference_providers
 from app.inference.eligibility import EligibilityEngine, FreeEligibilityStatus
+from app.inference.free_models import APPROVAL, withdraw_approvals
 from app.inference.registry import InferenceModelRegistry
 from app.inference.schemas.capability import CostClassification, RoutingMode
 from app.inference.schemas.model import ModelProfileInfo
 from app.providers.discovery import ProviderDiscovery, discover_providers
+from app.security.policy_config import PolicyConfigError
+from app.security.policy_service import PolicyService
 
 
 def _utc_now() -> datetime:
@@ -75,21 +78,12 @@ class SetupDiscoveryReport(BaseModel):
     suggestions: list[str] = Field(default_factory=list)
 
 
-def _load_routing_mode(session: Session, config: InferenceConfig) -> RoutingMode:
-    latest = (
-        session.query(AuditLog)
-        .filter(AuditLog.action == "routing_mode_changed")
-        .order_by(AuditLog.created_at.desc())
-        .first()
-    )
-    if latest and isinstance(latest.metadata_json, dict):
-        raw = latest.metadata_json.get("mode")
-        if isinstance(raw, str):
-            try:
-                return RoutingMode(raw)
-            except ValueError:
-                pass
-    return config.default_mode
+def _load_routing_mode() -> RoutingMode:
+    """The saved policy is the only source. Audit rows are history and change nothing."""
+    try:
+        return RoutingMode(PolicyService().load().routing_mode.lower())
+    except (PolicyConfigError, ValueError, OSError):
+        return RoutingMode.FREE_ONLY
 
 
 def _map_cost_to_eligibility(models: list[ModelProfileInfo]) -> FreeEligibilityStatus:
@@ -202,8 +196,9 @@ class ProviderOnboardingService:
             )
             self.session.add(row)
         else:
+            approval = (row.conditions_json or {}).get(APPROVAL)
             row.status = status.value
-            row.conditions_json = conditions
+            row.conditions_json = {**conditions, **({APPROVAL: approval} if approval else {})}
             row.confidence = confidence
             row.checked_at = now
         self.session.commit()
@@ -228,7 +223,7 @@ class ProviderOnboardingService:
                 missing_suggestion=desc.missing_suggestion,
                 docs_url=desc.docs_url,
             )
-        installed = bool(discovery.executable_path or discovery.provider_type == "codex")
+        installed = bool(discovery.executable_path)
         auth_ok = discovery.authentication == "AUTHENTICATED"
         additional: list[ConnectionState] = []
         if auth_ok:
@@ -240,7 +235,11 @@ class ProviderOnboardingService:
             elig = FreeEligibilityStatus.FREE_WITH_CONDITIONS
             suggestion = None
         elif installed:
-            primary = ConnectionState.NOT_CONFIGURED
+            primary = (
+                ConnectionState.SIGNED_OUT
+                if discovery.authentication == "UNAUTHENTICATED"
+                else ConnectionState.INSTALLED
+            )
             elig = FreeEligibilityStatus.NOT_CONFIGURED
             suggestion = desc.missing_suggestion
         else:
@@ -378,6 +377,8 @@ class ProviderOnboardingService:
                     category=desc.category,
                     connection_state=ConnectionState.NOT_CONFIGURED
                     if cred_source in {"missing", "revoked"}
+                    else ConnectionState.NOT_RUNNING
+                    if ptype == "ollama"
                     else ConnectionState.CONNECTED,
                     eligibility_status=FreeEligibilityStatus.UNKNOWN,
                     billing_bucket=desc.billing_bucket,
@@ -519,6 +520,8 @@ class ProviderOnboardingService:
                 category=desc.category,
                 connection_state=ConnectionState.NOT_CONFIGURED
                 if not auth_ok and ptype != "ollama"
+                else ConnectionState.NOT_RUNNING
+                if ptype == "ollama"
                 else ConnectionState.CONNECTED,
                 authenticated=auth_ok,
                 healthy=False,
@@ -592,7 +595,7 @@ class ProviderOnboardingService:
                 quota_summary="Quota unknown",
                 auth_source="none",
                 execution_implemented=False,
-                detail="No credential configured. Research tool execution is deferred to Phase 3.",
+                detail="No credential configured. Web search is not available yet.",
                 missing_suggestion=desc.missing_suggestion,
                 docs_url=desc.docs_url,
             )
@@ -600,7 +603,7 @@ class ProviderOnboardingService:
         state = override_state or ConnectionState.CONNECTED
         detail = override_detail or (
             "Credential stored securely. Shared research-tool execution is NOT yet "
-            "operational (scheduled for Phase 3)."
+            "operational (searches are not available yet)."
         )
         is_auth = authenticated if authenticated is not None else (
             state == ConnectionState.AUTHENTICATED
@@ -612,11 +615,11 @@ class ProviderOnboardingService:
             connection_state=state,
             additional_states=[ConnectionState.QUOTA_UNKNOWN],
             authenticated=is_auth,
-            healthy=False,  # Execution deferred to Phase 3: never claim operational!
+            healthy=False,  # Not used for searches yet, so never reported as working.
             session_ready=False,
             eligibility_status=FreeEligibilityStatus.UNKNOWN,
             billing_bucket=desc.billing_bucket,
-            quota_summary="Quota unknown (execution deferred to Phase 3)",
+            quota_summary="Quota unknown (not used yet)",
             auth_source=src,
             execution_implemented=False,
             capabilities_summary={"execution_status": "deferred_phase_3"},
@@ -626,7 +629,7 @@ class ProviderOnboardingService:
 
     async def discover_all(self) -> SetupDiscoveryReport:
         keychain = self.credentials.check_backend()
-        routing_mode = _load_routing_mode(self.session, self.config)
+        routing_mode = _load_routing_mode()
         free_only = routing_mode == RoutingMode.FREE_ONLY
 
         coding_discovered = await self._coding_discoverer()
@@ -711,6 +714,8 @@ class ProviderOnboardingService:
 
         # Validate & store provided credentials securely in OS Keychain.
         provided = secrets or {}
+        # The new key may belong to another account, with billing.
+        withdraw_approvals(self.session, ptype, reason="new key")
         if desc.credential_fields:
             for spec in desc.credential_fields:
                 value = provided.get(spec.credential_name)
@@ -761,7 +766,7 @@ class ProviderOnboardingService:
 
         # Inference provider: run ONLY non-billable health + model discovery by default.
         # `allow_billable_probe` is explicitly refused while FREE_ONLY is enforced.
-        routing_mode = _load_routing_mode(self.session, self.config)
+        routing_mode = _load_routing_mode()
         if allow_billable_probe and routing_mode == RoutingMode.FREE_ONLY:
             raise CredentialValidationError(
                 "Billable probe refused while FREE_ONLY policy is enforced."
@@ -785,6 +790,7 @@ class ProviderOnboardingService:
         self.credentials.disconnect_provider(
             desc.provider_type, credential_names=names, actor=actor
         )
+        withdraw_approvals(self.session, desc.provider_type, reason="disconnected")
         return ProviderStatusReport(
             provider_type=desc.provider_type,
             display_name=desc.display_name,

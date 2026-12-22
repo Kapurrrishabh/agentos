@@ -54,6 +54,8 @@ class RateLimiter:
             if retry_after_seconds is not None and retry_after_seconds > 0
             else self.default_cooldown_seconds
         )
+        # Retries already failed, so asking again within a second would only fail again.
+        cooldown_secs = max(1.0, cooldown_secs)
         until = datetime.now(UTC) + timedelta(seconds=cooldown_secs)
         self._cooldowns[(provider_type, model_id)] = until
         if snapshot is not None:
@@ -91,11 +93,43 @@ class RateLimiter:
             self.db.commit()
         return until
 
+    def _recorded(self, provider_type: str, model_id: str | None) -> datetime | None:
+        """The pause that earlier steps and other windows wrote down.
+
+        Two models of one provider at their limit mean that the account is, so all of its models
+        pause. Repeated limits within an hour double the pause, because free plans count failed
+        requests too.
+        """
+        if self.db is None:
+            return None
+        now = datetime.now(UTC)
+        rows = (
+            self.db.query(RateLimitEvent)
+            .filter(
+                RateLimitEvent.provider_type == provider_type,
+                RateLimitEvent.observed_at > now - timedelta(hours=1),
+            )
+            .order_by(RateLimitEvent.observed_at)
+            .all()
+        )
+        ends: dict[str | None, datetime] = {}
+        seen: dict[str | None, int] = {}
+        for row in rows:
+            seen[row.model_id] = seen.get(row.model_id, 0) + 1
+            wait = (row.retry_after_seconds or 0.0) * 2 ** min(seen[row.model_id] - 1, 6)
+            observed = _ensure_utc(row.observed_at) or now
+            ends[row.model_id] = observed + timedelta(seconds=min(wait, 3600.0))
+        active = {model: end for model, end in ends.items() if end > now}
+        if None in active or len(active) > 1:
+            return max(active.values())
+        return active.get(model_id)
+
     def cooldown_until(self, provider_type: str, model_id: str | None = None) -> datetime | None:
         now = datetime.now(UTC)
         candidates = [
             _ensure_utc(self._cooldowns.get((provider_type, model_id))),
             _ensure_utc(self._cooldowns.get((provider_type, None))),
+            self._recorded(provider_type, model_id),
         ]
         active = [dt for dt in candidates if dt is not None and dt > now]
         return max(active) if active else None

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import math
+import re
+
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.database.models import RoutingDecision
+from app.database.models import RoutingDecision, Task
 from app.inference.budget_manager import BudgetManager
 from app.inference.capability_manager import CapabilityManager
 from app.inference.config import InferenceConfig
+from app.inference.free_models import can_be_approved
 from app.inference.rate_limiter import RateLimiter
 from app.inference.registry import InferenceModelRegistry
 from app.inference.schemas.capability import (
@@ -20,7 +24,73 @@ from app.inference.schemas.capability import (
 )
 from app.inference.schemas.model import ModelProfileInfo
 from app.inference.schemas.request import RoutingRequirement
-from app.routing.metrics import ModelMetricsCollector
+from app.routing.metrics import ModelMetricsCollector, ModelPerformanceStats
+
+# Reasons that can clear by themselves. Anything else means no worker can take this task.
+_TRANSIENT_EXCLUSIONS = ("rate_limited", "cooldown", "_exhausted", "daily_", "monthly_")
+
+_PARAMETER_SIZE_RE = re.compile(r"^\s*([\d.]+)\s*([KMBT])\s*$", re.I)
+_PARAMETER_UNITS = {"K": 1e-6, "M": 1e-3, "B": 1.0, "T": 1e3}
+
+
+def parameter_billions(model: ModelProfileInfo) -> float | None:
+    """Parse ``parameter_size`` such as ``999.89M`` or ``8.0B`` into billions."""
+    match = _PARAMETER_SIZE_RE.match(model.parameter_size or "")
+    if match is None:
+        # Hosted providers often give the size only in the name, as in "llama-3.3-70b".
+        named = re.search(r"(?<![\w.])(\d{1,4}(?:\.\d+)?)b(?![a-z0-9])", model.model_id, re.I)
+        return float(named.group(1)) if named else None
+    try:
+        return float(match.group(1)) * _PARAMETER_UNITS[match.group(2).upper()]
+    except ValueError:
+        return None
+
+
+# After this many judged answers of one kind, a model that mostly fails at it is left out.
+ENOUGH_SAMPLES = 4
+POOR_PASS_RATE = 0.4
+# Listed by hosted providers next to chat models, but made for speech, pictures, search or safety.
+_NOT_FOR_CHAT = re.compile(
+    r"whisper|transcri|speech|(?:^|[^a-z])tts(?:[^a-z]|$)|orpheus|parakeet|melotts|"
+    r"(?:^|[^a-z])(?:live|audio|aura|asr|riva)(?:[^a-z]|$)|"
+    r"guard|moderation|nsfw|safety|reward|embed|rerank|(?:^|[^a-z])bge(?:[^a-z]|$)|retriev|"
+    r"image|imagen|(?:^|[^a-z])veo|flux|diffusion|dreamshaper|lyria|resnet|detr|"
+    r"sora|nano-banana|video|learnlm|translat|m2m100|bart|distilbert|(?:^|[^a-z])(?:aqa|clip|ocr)(?:[^a-z]|$)|computer-use",
+    re.I,
+)
+
+
+def is_chat_model(model: ModelProfileInfo) -> bool:
+    """Whether ``model`` answers in text, judged by its name. Model lists rarely say it."""
+    return _NOT_FOR_CHAT.search(model.model_id) is None
+
+
+def can_work_now(model: ModelProfileInfo) -> bool:
+    """Whether a model answers in text, says how much it accepts, and is free or allowed."""
+    free = {CostClassification.FREE_LOCAL, CostClassification.FREE_TIER_VERIFIED}
+    return bool(
+        model.context_limit and is_chat_model(model) and model.cost_classification in free
+    )
+
+
+def could_be_used(model: ModelProfileInfo) -> bool:
+    """Whether a model answers in text, says how much it accepts, and is or can be free."""
+    return bool(
+        can_work_now(model)
+        or (model.context_limit and is_chat_model(model) and can_be_approved(model))
+    )
+
+
+def estimated_local_memory_bytes(model: ModelProfileInfo, context_tokens: int) -> int | None:
+    """Estimate weights plus KV cache for a local model, or ``None`` when size is unknown.
+
+    The KV cache is taken as 15% of the weights per 4096 context tokens. That is above the
+    computed value for the small and mid-size models checked (gemma3 1B, Llama 3 8B).
+    """
+    if model.size_bytes is None or model.size_bytes <= 0:
+        return None
+    return int(model.size_bytes * (1 + 0.15 * context_tokens / 4096))
+
 
 TASK_TYPE_TO_PROFILE: dict[str, TaskProfile] = {
     "small_worker": TaskProfile.SMALL_WORKER,
@@ -53,6 +123,28 @@ class RoutePlan(BaseModel):
     reason: str = ""
     escalate_to_coding_agent: bool = False
     decision_id: str | None = None
+
+
+def explained(decision: RoutingDecision) -> list[str]:
+    """A decision in lines for a person: who was chosen, who was not and why, how it went."""
+    chosen = ":".join(p for p in (decision.selected_provider, decision.selected_model) if p)
+    outcome = decision.outcome_json or {}
+    lines = [f"Chosen: {chosen or 'nobody'}. {decision.selection_reason}"]
+    others = [
+        ":".join(str(item[key]) for key in ("provider", "model") if item.get(key))
+        + f" ({item.get('reason') or 'no reason noted'})"
+        for item in decision.excluded_json or []
+    ]
+    if others:
+        more = f" and {len(others) - 5} more" if len(others) > 5 else ""
+        lines.append(f"Not possible: {'; '.join(others[:5])}{more}")
+    if outcome.get("status"):
+        why = outcome.get("issues") or outcome.get("error")
+        why = " ".join(map(str, why)) if isinstance(why, list) else why
+        lines.append(f"Result: {outcome['status']}" + (f". {why}" if why else ""))
+    if outcome.get("gate") == "topic_check":
+        lines.append("Asked to compare the answer with the question, not to answer it.")
+    return lines
 
 
 class InferenceRouter:
@@ -92,18 +184,36 @@ class InferenceRouter:
             return 50.0 + (base * 0.2)
         return base
 
-    def _quality_score(self, model: ModelProfileInfo, complexity: str) -> float:
+    def _quality_score(
+        self,
+        model: ModelProfileInfo,
+        complexity: str,
+        stats: ModelPerformanceStats | None = None,
+    ) -> float:
+        """A guess for models without results, moved toward what was measured.
+
+        File size is not used: quantization changes it without changing what the model knows.
+        """
         if model.quality_score is not None:
             return max(0.0, min(100.0, model.quality_score))
-        # Use honest size heuristic only when no measured quality score exists
-        size = model.size_bytes or 0
-        if model.execution_location == "hosted":
-            return 78.0 if complexity == "high" else 72.0
-        if size >= 2_000_000_000:
-            return 68.0
-        if size >= 1_000_000_000:
-            return 58.0
-        return 48.0 if complexity == "low" else 35.0
+        billions = parameter_billions(model)
+        if billions is None:
+            # Hosted catalogs hold far larger models than an 8 GB Mac can run.
+            prior = 70.0 if model.execution_location == "hosted" else 40.0
+        else:
+            # 1B scores 45, 8B 66, 70B 88: each doubling adds 7 points.
+            prior = max(20.0, min(95.0, 45.0 + 7.0 * math.log2(max(billions, 0.1))))
+        if complexity == "high":
+            prior -= 10.0
+        if stats is None or stats.quality_pass_rate is None:
+            return prior
+        if stats.task_samples:
+            # What it did on this kind of task says more than what it did on others.
+            weight = stats.task_samples / (stats.task_samples + 5)
+            prior = (1 - weight) * prior + weight * (stats.task_pass_rate or 0.0) * 100.0
+        # Ten judged results outweigh the prior equally; a few results move it only a little.
+        weight = stats.quality_samples / (stats.quality_samples + 10)
+        return (1 - weight) * prior + weight * stats.quality_pass_rate * 100.0
 
     def _speed_score(self, model: ModelProfileInfo) -> float:
         if model.avg_latency_seconds is not None:
@@ -117,7 +227,12 @@ class InferenceRouter:
             return 65.0
         return 45.0
 
-    def _weights_for_mode(self, mode: RoutingMode) -> dict[str, float]:
+    def _weights_for_mode(
+        self, mode: RoutingMode, complexity: str = "medium"
+    ) -> dict[str, float]:
+        if complexity == "high" and mode in {RoutingMode.BALANCED, RoutingMode.FREE_ONLY}:
+            # Being fast, free and close by does not help if the answer is wrong.
+            return {"capability": 0.25, "cost": 0.15, "quality": 0.45, "speed": 0.15}
         if mode == RoutingMode.ECONOMY:
             return {"capability": 0.25, "cost": 0.45, "quality": 0.15, "speed": 0.15}
         if mode == RoutingMode.QUALITY:
@@ -155,6 +270,16 @@ class InferenceRouter:
                         "provider": model.provider_type,
                         "model": model.model_id,
                         "reason": "already_tried",
+                    }
+                )
+                continue
+
+            if not is_chat_model(model):
+                excluded.append(
+                    {
+                        "provider": model.provider_type,
+                        "model": model.model_id,
+                        "reason": "not_a_chat_model",
                     }
                 )
                 continue
@@ -255,31 +380,71 @@ class InferenceRouter:
                 )
                 continue
 
-            # Local memory safeguard for 8 GB Apple Silicon Macs
+            stats = self.metrics.stats_for(
+                model.provider_type, model.model_id, requirement.task_type
+            )
             if (
-                model.execution_location == "local"
-                and model.size_bytes is not None
-                and model.size_bytes > self.config.ollama.max_model_bytes
+                stats.task_samples >= ENOUGH_SAMPLES
+                and (stats.task_pass_rate or 0.0) < POOR_PASS_RATE
+                and mode != RoutingMode.MANUAL
             ):
                 excluded.append(
                     {
                         "provider": model.provider_type,
                         "model": model.model_id,
-                        "reason": f"exceeds_local_memory_limit:{model.size_bytes}",
+                        "reason": f"measured_quality_too_low:{requirement.task_type}"
+                        f":{stats.task_pass_rate:.0%}_of_{stats.task_samples}",
                     }
                 )
                 continue
 
-            # Context and output limits
-            if model.context_limit is not None and required_total > model.context_limit:
+            # Context windows must be known to make a safe admission decision. Reserve
+            # at least 20% (bounded to 512..2048 tokens) for output, then honor a
+            # larger caller-requested completion budget when one was supplied.
+            if model.context_limit is None or model.context_limit <= 0:
                 excluded.append(
                     {
                         "provider": model.provider_type,
                         "model": model.model_id,
-                        "reason": f"context_limit:{model.context_limit}",
+                        "reason": "CONTEXT_LIMIT_UNKNOWN",
                     }
                 )
                 continue
+            window = model.context_limit
+            if model.execution_location == "local":
+                # AgentOS starts local models with a bounded context, so budget against that.
+                window = min(window, self.config.ollama.max_context_tokens)
+            output_reserve = min(2048, max(512, (window + 4) // 5))
+            required_output = max(requirement.max_output_tokens, output_reserve)
+            if requirement.input_tokens_estimate + required_output > window:
+                excluded.append(
+                    {
+                        "provider": model.provider_type,
+                        "model": model.model_id,
+                        "reason": f"context_limit:{window}",
+                    }
+                )
+                continue
+
+            if model.execution_location == "local":
+                memory = estimated_local_memory_bytes(model, window)
+                limit = self.config.ollama.max_model_bytes
+                # A model of unknown size is never loaded automatically.
+                if memory is None and mode != RoutingMode.MANUAL:
+                    memory_reason = "LOCAL_MEMORY_UNKNOWN"
+                elif memory is not None and memory > limit:
+                    memory_reason = f"exceeds_local_memory_limit:{memory}"
+                else:
+                    memory_reason = None
+                if memory_reason is not None:
+                    excluded.append(
+                        {
+                            "provider": model.provider_type,
+                            "model": model.model_id,
+                            "reason": memory_reason,
+                        }
+                    )
+                    continue
             if model.max_output is not None and requirement.max_output_tokens > model.max_output:
                 excluded.append(
                     {
@@ -336,13 +501,15 @@ class InferenceRouter:
 
             eligible.append(model)
 
-        weights = self._weights_for_mode(mode)
+        weights = self._weights_for_mode(mode, requirement.complexity)
         ranked: list[RouteCandidate] = []
         for model in eligible:
-            stats = self.metrics.stats_for(model.provider_type, model.model_id)
+            stats = self.metrics.stats_for(
+                model.provider_type, model.model_id, requirement.task_type
+            )
             cap_s = self.capability_manager.profile_match_score(model, profile)
             cost_s = self._cost_score(model, mode)
-            qual_s = self._quality_score(model, requirement.complexity)
+            qual_s = self._quality_score(model, requirement.complexity, stats)
             speed_s = (
                 max(10.0, min(100.0, 100.0 - stats.avg_latency_seconds * 10.0))
                 if (model.avg_latency_seconds is None and stats.avg_latency_seconds is not None)
@@ -387,8 +554,15 @@ class InferenceRouter:
 
         ranked.sort(key=lambda c: (-c.score, c.provider_type, c.model_id))
         selected = ranked[0] if ranked else None
+        blockers = [item["reason"] for item in excluded if item["reason"] != "already_tried"]
+        no_worker_fits = bool(blockers) and not any(
+            token in reason for reason in blockers for token in _TRANSIENT_EXCLUSIONS
+        )
         escalate = selected is None and (
-            mode == RoutingMode.PREMIUM_ESCALATION or requirement.task_tier == TaskTier.L4
+            mode == RoutingMode.PREMIUM_ESCALATION
+            or requirement.task_tier == TaskTier.L4
+            or no_worker_fits
+            or not candidates
         )
 
         if selected is not None:
@@ -397,7 +571,9 @@ class InferenceRouter:
                 f"(score={selected.score}, cost={selected.cost_classification})"
             )
         else:
-            reason = f"mode={mode.value}: no eligible inference model ({len(excluded)} excluded)"
+            why = ", ".join(sorted({item["reason"] for item in excluded})[:3])
+            reason = f"mode={mode.value}: no eligible inference model ({len(excluded)} excluded"
+            reason += f": {why})" if why else ")"
             if escalate:
                 reason += "; escalate to senior coding agent"
 
@@ -412,6 +588,15 @@ class InferenceRouter:
                 ranking_json=[c.model_dump(mode="json") for c in ranked],
                 excluded_json=excluded,
                 selection_reason=reason,
+                outcome_json={
+                    "policy": {
+                        "mode": mode.value,
+                        "budget": requirement.budget_policy.value,
+                        "privacy": requirement.privacy.value,
+                    },
+                    "task_type": requirement.task_type,
+                    "status": "chosen" if selected else "nobody",
+                },
                 estimated_cost=0.0
                 if (selected and selected.cost_classification == "free_local")
                 else None,
@@ -432,9 +617,15 @@ class InferenceRouter:
         )
 
     def explain_task(self, task_id: str) -> list[RoutingDecision]:
+        """All decisions for a task, its steps and the subtasks that models worked on."""
+        found, level = {task_id}, {task_id}
+        while level:
+            below = self.db.query(Task.id).filter(Task.parent_task_id.in_(level))
+            level = {key for (key,) in below} - found
+            found |= level
         return (
             self.db.query(RoutingDecision)
-            .filter(RoutingDecision.task_id == task_id)
+            .filter(RoutingDecision.task_id.in_(found))
             .order_by(RoutingDecision.created_at.desc())
             .all()
         )

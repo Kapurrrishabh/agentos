@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 
-from alembic import op
+from alembic import context, op
 
 revision: str = "e5f3a9b2c406"
 down_revision: str | Sequence[str] | None = "d4e2f8a1b305"
@@ -19,9 +19,12 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    inspector = sa.inspect(bind)
-    existing_tables = set(inspector.get_table_names())
+    if context.is_offline_mode():
+        existing_tables: set[str] = set()
+    else:
+        bind = op.get_bind()
+        inspector = sa.inspect(bind)
+        existing_tables = set(inspector.get_table_names())
 
     if "model_profiles" not in existing_tables:
         op.create_table(
@@ -176,9 +179,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    inspector = sa.inspect(bind)
-    existing_tables = set(inspector.get_table_names())
+    if context.is_offline_mode():
+        existing_tables = {
+            "model_usage_snapshots",
+            "routing_decisions",
+            "rate_limit_events",
+            "worker_runs",
+            "model_profiles",
+        }
+    else:
+        bind = op.get_bind()
+        inspector = sa.inspect(bind)
+        existing_tables = set(inspector.get_table_names())
 
     for table in (
         "model_usage_snapshots",

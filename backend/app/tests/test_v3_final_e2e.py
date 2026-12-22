@@ -38,6 +38,7 @@ from app.memory.coordinator import MemoryCoordinator, MemoryUpdateProposalInput
 from app.memory.graph_store import ProjectGraphStore
 from app.memory.indexer import ProjectIndexer
 from app.memory.markdown_store import MarkdownMemoryStore
+from app.memory.projector import Projector
 from app.memory.session_bootstrap import SessionBootstrapEngine
 from app.routing.coding_agent_router import CodingAgentRouter
 from app.services.planner_service import PlannerService
@@ -192,7 +193,44 @@ async def test_v3_part19_full_free_only_graph_memory_e2e(tmp_path: Path):
             write_paths=["auth.py", "login.html", "test_auth.py", "docs/auth.md"],
         ),
     )
-    mcp = AgentOSMCPServer(db, worker_pool=pool)
+    from datetime import UTC, datetime, timedelta
+
+    from app.database.models import ProviderCredential
+    from app.mcp.auth import ALL_MCP_SCOPES, MCPClientContext
+
+    _exp = datetime.now(UTC) + timedelta(hours=1)
+    _ref = "keychain://mcp_client/v3-e2e-senior"
+    db.add(
+        ProviderCredential(
+            provider_type="mcp_client",
+            category="mcp",
+            credential_name=f"v3-e2e-senior:{project.id}",
+            credential_ref=_ref,
+            auth_method="capability_token",
+            connection_status="CONNECTED",
+            expires_at=_exp,
+            metadata_json={
+                "client_id": "v3-e2e-senior",
+                "project_id": project.id,
+                "scopes": sorted(ALL_MCP_SCOPES),
+                "token_sha256": "a" * 64,
+                "expires_at": _exp.isoformat(),
+                "revoked": False,
+            },
+        )
+    )
+    db.commit()
+    mcp = AgentOSMCPServer(
+        db,
+        worker_pool=pool,
+        auth_context=MCPClientContext(
+            client_id="v3-e2e-senior",
+            project_id=project.id,
+            scopes=ALL_MCP_SCOPES,
+            credential_ref=_ref,
+            expires_at=_exp,
+        ),
+    )
     del_res = await mcp.call_tool(
         "agentos.delegate_subtask",
         {
@@ -222,7 +260,9 @@ async def test_v3_part19_full_free_only_graph_memory_e2e(tmp_path: Path):
         )
     )
     coord.merge_proposal(mem_prop.id)
-    assert coord.process_outbox(project.id, graph_store=graph)["processed"] == 1
+    graph.close()
+    assert Projector(db, project).run().processed >= 1
+    graph = ProjectGraphStore(repo, project_id=project.id)
 
     # 6. Write code, UI, tests, docs in isolated worktree (main stays clean!)
     (wt / "auth.py").write_text("def validate_token(tok):\n    return bool(tok and tok.strip())\n")
@@ -247,6 +287,53 @@ async def test_v3_part19_full_free_only_graph_memory_e2e(tmp_path: Path):
             summary="Verified auth module, login UI, tests, and docs.",
         )
 
+    ver_cmd = VerificationCommand(check_type="unit_tests", command=f"{sys.executable} test_auth.py")
+    import hashlib
+    import json
+    import shlex
+
+    from app.security.redaction import SecretRedactor
+    from app.workspaces.verification_approval import (
+        VerificationApprovalService,
+        VerificationCommandBinding,
+    )
+
+    cfg_sha = hashlib.sha256(
+        json.dumps([ver_cmd.model_dump(mode="json")], sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    binding = VerificationCommandBinding.create(
+        canonical_repo_root=str(wt.resolve()),
+        config_sources=("explicit",),
+        config_sha256=cfg_sha,
+        executable_path=str(Path(sys.executable).resolve()),
+        argv=shlex.split(ver_cmd.command or ""),
+        canonical_working_dir=str(wt.resolve()),
+        scopes=("unit_tests",),
+        redactor=SecretRedactor(),
+    )
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.workspaces import verification_approval as va_module
+    from app.workspaces.verification_approval import prompt_verification_approval
+
+    app_svc = VerificationApprovalService(db)
+    pending = app_svc.request_approval(binding, task_id=root_task.id, requested_by="test")
+    fake_tty = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True, readline=lambda: "y\n"),
+        stdout=SimpleNamespace(
+            isatty=lambda: True, write=lambda _s: len(_s), flush=lambda: None
+        ),
+    )
+    with patch.object(va_module, "sys", fake_tty):
+        confirmation = prompt_verification_approval(pending)
+    assert confirmation is not None
+    app_svc.grant_approval(
+        pending.id, approved_by="owner", confirmation=confirmation, actor_type="human_cli"
+    )
+
     pipeline = VerificationPipeline(db, reviewer=IndependentReviewer(db, review_fn=review_ok))
     ver = await pipeline.verify_and_correct(
         project=project,
@@ -254,9 +341,7 @@ async def test_v3_part19_full_free_only_graph_memory_e2e(tmp_path: Path):
         workspace=ws,
         author_provider="ollama",
         author_model="gemma3:1b",
-        verification_commands=[
-            VerificationCommand(check_type="unit_tests", command=f"{sys.executable} test_auth.py")
-        ],
+        verification_commands=[ver_cmd],
     )
     assert ver.passed is True
     proposals = IntegrationProposalService(db)
@@ -269,13 +354,14 @@ async def test_v3_part19_full_free_only_graph_memory_e2e(tmp_path: Path):
     assert (repo / "login.html").is_file()
 
     # 8. Persist across close & reopen of BOTH SQLite and LadybugDB
+    project_id = project.id
     graph_nodes_before = graph.stats()["nodes"]
     graph.close()
     db.close()
     eng.dispose()
 
     re_eng, re_db = make_db(db_path)
-    re_graph = ProjectGraphStore(repo)
+    re_graph = ProjectGraphStore(repo, project_id=project_id)
     assert re_graph.stats()["nodes"] == graph_nodes_before
     assert re_db.query(WorkerRun).filter(WorkerRun.provider_type == "ollama").count() == 1
     assert (

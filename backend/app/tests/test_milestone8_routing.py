@@ -133,6 +133,7 @@ def test_adaptive_historical_metrics_influence_inference_ranking(tmp_path: Path)
     )
     candidates = [
         ModelProfileInfo(
+            context_limit=32768,
             provider_type="ollama",
             model_id="model-a",
             display_name="A",
@@ -143,6 +144,7 @@ def test_adaptive_historical_metrics_influence_inference_ranking(tmp_path: Path)
             size_bytes=800_000_000,
         ),
         ModelProfileInfo(
+            context_limit=32768,
             provider_type="ollama",
             model_id="model-b",
             display_name="B",

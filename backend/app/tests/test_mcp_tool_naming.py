@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -13,11 +14,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.provider_registry import db_get_or_create_provider
+from app.credentials.manager import CredentialManager
 from app.database.models import Agent, Base, Project, Task, Workspace
 from app.database.models import Session as SessionRow
 from app.inference.mock_provider import MockInferenceProvider
 from app.inference.registry import InferenceModelRegistry
 from app.inference.worker_pool import InferenceWorkerPool
+from app.mcp.auth import SCOPE_TASK_READ, MCPAuthManager
 from app.mcp.server import (
     ANTIGRAVITY_TOOL_NAME_RE,
     MCP_SERVER_NAME,
@@ -27,6 +30,22 @@ from app.mcp.server import (
     normalize_tool_name,
 )
 from app.workspaces.ownership import FileOwnershipManager, OwnershipScope
+
+
+class InMemoryTestKeyring:
+    """Explicit test-only keyring backend (never touches macOS Keychain)."""
+
+    def __init__(self) -> None:
+        self._store: dict[tuple[str, str], str] = {}
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self._store[(service, username)] = password
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self._store.get((service, username))
+
+    def delete_password(self, service: str, username: str) -> None:
+        self._store.pop((service, username), None)
 
 
 def _make_db(db_path: Path):
@@ -149,7 +168,44 @@ async def test_bare_and_legacy_dispatch_and_security_enforcement(tmp_path: Path)
     eng, db = _make_db(tmp_path / "dispatch.db")
     try:
         project, _repo, parent, other_task, session, ws, pool = await _seed_env(tmp_path, db)
-        server = AgentOSMCPServer(db, worker_pool=pool)
+        from datetime import UTC, datetime, timedelta
+
+        from app.database.models import ProviderCredential
+        from app.mcp.auth import ALL_MCP_SCOPES, MCPClientContext
+
+        _exp = datetime.now(UTC) + timedelta(hours=1)
+        _ref = "keychain://mcp_client/naming-test-client"
+        db.add(
+            ProviderCredential(
+                provider_type="mcp_client",
+                category="mcp",
+                credential_name=f"naming-test-client:{project.id}",
+                credential_ref=_ref,
+                auth_method="capability_token",
+                connection_status="CONNECTED",
+                expires_at=_exp,
+                metadata_json={
+                    "client_id": "naming-test-client",
+                    "project_id": project.id,
+                    "scopes": sorted(ALL_MCP_SCOPES),
+                    "token_sha256": "a" * 64,
+                    "expires_at": _exp.isoformat(),
+                    "revoked": False,
+                },
+            )
+        )
+        db.commit()
+        server = AgentOSMCPServer(
+            db,
+            worker_pool=pool,
+            auth_context=MCPClientContext(
+                client_id="naming-test-client",
+                project_id=project.id,
+                scopes=ALL_MCP_SCOPES,
+                credential_ref=_ref,
+                expires_at=_exp,
+            ),
+        )
         model_id = InferenceModelRegistry(db).list_models(enabled_only=True)[0].model_id
 
         # 7. New bare-name dispatch works
@@ -235,7 +291,8 @@ async def test_bare_and_legacy_dispatch_and_security_enforcement(tmp_path: Path)
                 },
             )
             assert denied_cross_project["isError"] is True
-            assert "different project" in denied_cross_project["content"][0]["text"].lower()
+            err_text = denied_cross_project["content"][0]["text"].lower()
+            assert "cross-project" in err_text or "different project" in err_text
 
             allowed = await server.call_tool(
                 tool_name,
@@ -322,7 +379,55 @@ def test_stdio_initialize_tools_list_and_harmless_invocation(tmp_path: Path) -> 
         assert "." not in t["name"]
         prefixed = f"mcp_{MCP_SERVER_NAME}_{t['name']}"
         assert ANTIGRAVITY_TOOL_NAME_RE.match(prefixed)
-    assert responses[2]["result"]["isError"] is False
-    assert responses[2]["result"]["structuredContent"]["task_id"] == task_id
-    assert responses[3]["result"]["isError"] is False
-    assert responses[3]["result"]["structuredContent"]["task_id"] == task_id
+    assert responses[2]["result"]["isError"] is True
+    assert "MCP_UNAUTHENTICATED" in responses[2]["result"]["content"][0]["text"]
+    assert responses[3]["result"]["isError"] is True
+    assert "MCP_UNAUTHENTICATED" in responses[3]["result"]["content"][0]["text"]
+
+    # Verify authenticated JSON-RPC dispatch over handle_message for both bare and legacy names.
+    async def _verify_authenticated_dispatch() -> None:
+        eng2, db2 = _make_db(db_path)
+        try:
+            proj = db2.query(Project).first()
+            assert proj is not None
+            keyring = InMemoryTestKeyring()
+            cm = CredentialManager(db2, keyring_backend=keyring, allow_test_backend=True)
+            auth = MCPAuthManager(db2, credential_manager=cm)
+            ctx = auth.issue_capability(
+                client_id="naming-test",
+                project_id=proj.id,
+                scopes={SCOPE_TASK_READ},
+                ttl_seconds=3600,
+            )
+            svc_name, acct_name = CredentialManager._keychain_coords(
+                "mcp_client", MCPAuthManager.credential_name("naming-test", proj.id)
+            )
+            raw_secret = keyring.get_password(svc_name, acct_name)
+            assert raw_secret
+            server = AgentOSMCPServer(db2, auth_context=None, credential_manager=cm)
+            auth_resp = await server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "agentos/authenticate",
+                    "params": {"credential_ref": ctx.credential_ref, "token": raw_secret},
+                }
+            )
+            assert auth_resp is not None and auth_resp["result"]["authenticated"] is True
+            for req_id, tool_name in [(11, "get_task_context"), (12, "agentos.get_task_context")]:
+                call_resp = await server.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {"task_id": task_id}},
+                    }
+                )
+                assert call_resp is not None
+                assert call_resp["result"]["isError"] is False
+                assert call_resp["result"]["structuredContent"]["task_id"] == task_id
+        finally:
+            db2.close()
+            eng2.dispose()
+
+    asyncio.run(_verify_authenticated_dispatch())

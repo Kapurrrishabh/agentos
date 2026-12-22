@@ -25,6 +25,7 @@ from app.inference.schemas.response import (
     InferenceStreamChunk,
 )
 from app.inference.schemas.usage import ModelUsage
+from app.security.plain_error import plain_error
 
 
 def _genai_sdk_installed() -> bool:
@@ -63,8 +64,8 @@ class GeminiInferenceProvider(InferenceProvider):
                     provider_type=self.provider_type,
                     code="sdk_missing",
                     message=(
-                        "Install optional package `google-genai` "
-                        "(e.g. `pip install -e '.[inference]'`)."
+                        "The `google-genai` package is missing. Install AgentOS with "
+                        "backend/requirements-extras.lock, as README.md shows."
                     ),
                     retryable=False,
                 )
@@ -133,7 +134,7 @@ class GeminiInferenceProvider(InferenceProvider):
                 status="DEGRADED",
                 authenticated=False,
                 sdk_installed=True,
-                message=f"Gemini health check failed: {exc}",
+                message=f"Gemini health check failed: {plain_error(str(exc))}",
                 billing=self._billing_status(model_available=False),
             )
 
@@ -246,6 +247,7 @@ class GeminiInferenceProvider(InferenceProvider):
         )
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
+        request = await self._gate_tool_definitions(request)
         client = self._ensure_client()
         contents, config = self._build_contents_and_config(request)
         started = time.monotonic()
@@ -301,6 +303,7 @@ class GeminiInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
+        request = await self._gate_tool_definitions(request)
         client = self._ensure_client()
         contents, config = self._build_contents_and_config(request)
         try:

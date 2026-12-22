@@ -17,3 +17,9 @@ backend/.agentos/
 *.lbdb.wal
 .env
 frontend/node_modules/
+.env.*
+!.env.example
+.agentos/memory/
+/Desktop/
+dist/
+*.agentos.lock

@@ -186,7 +186,44 @@ async def test_final_end_to_end_multi_tier_engineering_workflow(tmp_path: Path):
             paid_api_usage=PaidApiUsageConfig(enabled=False),
         ),
     )
-    mcp_server = AgentOSMCPServer(db, worker_pool=pool)
+    from datetime import UTC, datetime, timedelta
+
+    from app.database.models import ProviderCredential
+    from app.mcp.auth import ALL_MCP_SCOPES, MCPClientContext
+
+    _exp = datetime.now(UTC) + timedelta(hours=1)
+    _ref = "keychain://mcp_client/e2e-senior"
+    db.add(
+        ProviderCredential(
+            provider_type="mcp_client",
+            category="mcp",
+            credential_name=f"e2e-senior:{project.id}",
+            credential_ref=_ref,
+            auth_method="capability_token",
+            connection_status="CONNECTED",
+            expires_at=_exp,
+            metadata_json={
+                "client_id": "e2e-senior",
+                "project_id": project.id,
+                "scopes": sorted(ALL_MCP_SCOPES),
+                "token_sha256": "a" * 64,
+                "expires_at": _exp.isoformat(),
+                "revoked": False,
+            },
+        )
+    )
+    db.commit()
+    mcp_server = AgentOSMCPServer(
+        db,
+        worker_pool=pool,
+        auth_context=MCPClientContext(
+            client_id="e2e-senior",
+            project_id=project.id,
+            scopes=ALL_MCP_SCOPES,
+            credential_ref=_ref,
+            expires_at=_exp,
+        ),
+    )
     del_res = await mcp_server.call_tool(
         "agentos.delegate_subtask",
         {
@@ -234,6 +271,56 @@ async def test_final_end_to_end_multi_tier_engineering_workflow(tmp_path: Path):
             summary="Auth module, tests, and docs verified.",
         )
 
+    ver_cmd = VerificationCommand(
+        check_type="unit_tests",
+        command=f"{sys.executable} test_auth.py",
+    )
+    import hashlib
+    import json
+    import shlex
+
+    from app.security.redaction import SecretRedactor
+    from app.workspaces.verification_approval import (
+        VerificationApprovalService,
+        VerificationCommandBinding,
+    )
+
+    cfg_sha = hashlib.sha256(
+        json.dumps([ver_cmd.model_dump(mode="json")], sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    binding = VerificationCommandBinding.create(
+        canonical_repo_root=str(wt.resolve()),
+        config_sources=("explicit",),
+        config_sha256=cfg_sha,
+        executable_path=str(Path(sys.executable).resolve()),
+        argv=shlex.split(ver_cmd.command or ""),
+        canonical_working_dir=str(wt.resolve()),
+        scopes=("unit_tests",),
+        redactor=SecretRedactor(),
+    )
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.workspaces import verification_approval as va_module
+    from app.workspaces.verification_approval import prompt_verification_approval
+
+    app_svc = VerificationApprovalService(db)
+    pending = app_svc.request_approval(binding, task_id=root_task.id, requested_by="test")
+    fake_tty = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True, readline=lambda: "y\n"),
+        stdout=SimpleNamespace(
+            isatty=lambda: True, write=lambda _s: len(_s), flush=lambda: None
+        ),
+    )
+    with patch.object(va_module, "sys", fake_tty):
+        confirmation = prompt_verification_approval(pending)
+    assert confirmation is not None
+    app_svc.grant_approval(
+        pending.id, approved_by="owner", confirmation=confirmation, actor_type="human_cli"
+    )
+
     pipeline = VerificationPipeline(
         db, reviewer=IndependentReviewer(db, review_fn=independent_review)
     )
@@ -243,12 +330,7 @@ async def test_final_end_to_end_multi_tier_engineering_workflow(tmp_path: Path):
         workspace=ws,
         author_provider="ollama",
         author_model="gemma3:1b",
-        verification_commands=[
-            VerificationCommand(
-                check_type="unit_tests",
-                command=f"{sys.executable} test_auth.py",
-            )
-        ],
+        verification_commands=[ver_cmd],
     )
     assert ver_res.passed is True
     assert ver_res.proposal_id is not None

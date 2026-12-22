@@ -9,7 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(0, (len(text) + 3) // 4)
+    """Conservative upper bound: UTF-8 bytes plus 10%, as for worker prompts."""
+    return (len(text.encode("utf-8")) * 11 + 9) // 10
+
+
+_TRUNCATED = "\n...[truncated]"
+_HEADING_TOKENS = 24
 
 
 class SeniorContextPackage(BaseModel):
@@ -51,7 +56,8 @@ class SeniorContextPackager:
         token_budget: int = 2500,
         provenance: dict[str, str] | None = None,
     ) -> SeniorContextPackage:
-        remaining_chars = max(256, token_budget * 4)
+        # Leave room for the section headings that render() adds.
+        remaining = max(64, token_budget - _HEADING_TOKENS * len(sections))
         packed: dict[str, str] = {}
         truncated: list[str] = []
 
@@ -62,20 +68,26 @@ class SeniorContextPackager:
             raw = (sections.get(key) or "").strip()
             if not raw:
                 continue
-            if remaining_chars <= 0:
+            if remaining <= 0:
                 truncated.append(key)
                 continue
-            if len(raw) <= remaining_chars:
+            cost = _estimate_tokens(raw)
+            if cost <= remaining:
                 packed[key] = raw
-                remaining_chars -= len(raw)
-            else:
-                packed[key] = raw[:remaining_chars].rstrip() + "\n...[truncated]"
-                remaining_chars = 0
-                truncated.append(key)
+                remaining -= cost
+                continue
+            truncated.append(key)
+            room = max(0, remaining * 10 // 11 - len(_TRUNCATED))
+            cut = raw.encode("utf-8")[:room].decode("utf-8", errors="ignore").rstrip()
+            if cut:
+                packed[key] = cut + _TRUNCATED
+            remaining = 0
 
         canonical = json.dumps(packed, sort_keys=True, ensure_ascii=False)
         checksum = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-        total_tokens = _estimate_tokens("\n\n".join(packed.values()))
+        total_tokens = _estimate_tokens(
+            "\n\n".join(f"### {key}\n{value}" for key, value in packed.items())
+        )
         return SeniorContextPackage(
             checksum=checksum,
             estimated_tokens=total_tokens,

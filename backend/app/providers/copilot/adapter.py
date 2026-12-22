@@ -4,7 +4,6 @@ from typing import Any
 
 from app.models.provider import (
     AccountAuthInfo,
-    CapabilityState,
     CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
@@ -13,19 +12,54 @@ from app.models.provider import (
     ProviderSession,
     ProviderUsage,
     QuotaConfidence,
+    observed_provider_usage,
 )
 from app.providers.acp_client import (
     ACPError,
     ACPTransport,
-    acp_event_text,
+    acp_allow_once,
+    acp_turn_status,
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
-from app.providers.events import normalize_provider_event
+from app.providers.capabilities import declared_capabilities
 from app.providers.executable import find_provider_executable
+from app.providers.process import run_provider_command
+from app.security.env_policy import EnvProfile
+
+
+def _build_copilot_permission_resolver(
+    mode: Any,
+    *,
+    allowed_write_root: str,
+    owned_paths: list[str] | None,
+    upstream_resolver: Any | None,
+    read_root: str,
+):
+    from app.workforce.permissions import PermissionGuard
+
+    guard = PermissionGuard(mode)
+
+    async def _resolver(params: dict[str, Any]) -> dict[str, Any]:
+        check = guard.evaluate_acp_permission(
+            params,
+            allowed_write_root=allowed_write_root,
+            owned_paths=owned_paths,
+            read_root=read_root,
+        )
+        if check.allowed:
+            return acp_allow_once(params)
+        if check.requires_confirmation and upstream_resolver is not None:
+            return await upstream_resolver(params)
+        return {"outcome": "cancelled"}
+
+    return _resolver
 
 
 class CopilotACPProvider(AgentProvider):
+    # A run can bring the AgentOS server, with which the agent hands jobs to free models.
+    accepts_mcp_servers = True
+
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or find_provider_executable("copilot")
         self._transports: dict[str, tuple[ACPTransport, str]] = {}
@@ -34,31 +68,32 @@ class CopilotACPProvider(AgentProvider):
     async def health_check(self) -> ProviderHealth:
         if self.executable is None:
             return ProviderHealth(status="OFFLINE", message="copilot executable not found")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.executable,
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-        except (FileNotFoundError, TimeoutError, OSError) as exc:
-            return ProviderHealth(
-                status="OFFLINE", executable_path=self.executable, message=str(exc)
-            )
-        version = (
-            output.decode("utf-8", errors="replace").strip().splitlines()[0] if output else None
+        result = await run_provider_command(
+            self.executable, "--version", profile=EnvProfile.COPILOT
         )
+        if result is None:
+            return ProviderHealth(
+                status="OFFLINE",
+                executable_path=self.executable,
+                message=f"{self.executable} did not answer --version",
+            )
+        code, output = result
+        lines = output.strip().splitlines()
         return ProviderHealth(
-            status="HEALTHY" if process.returncode == 0 else "DEGRADED",
+            status="HEALTHY" if code == 0 else "DEGRADED",
             executable_path=self.executable,
-            version=version,
+            version=lines[0] if lines else None,
         )
 
     async def authenticate_status(self) -> bool:
         if self.executable is None:
             return False
-        transport = ACPTransport(self.executable, ("--acp", "--stdio"), cwd=str(Path.cwd()))
+        transport = ACPTransport(
+            self.executable,
+            ("--acp", "--stdio"),
+            cwd=str(Path.cwd()),
+            env_profile=EnvProfile.COPILOT,
+        )
         try:
             await asyncio.wait_for(transport.initialize(), timeout=15)
             return True
@@ -77,40 +112,16 @@ class CopilotACPProvider(AgentProvider):
         )
 
     async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
-        avail = (
-            CapabilityState.VERIFIED if self.executable is not None else CapabilityState.UNSUPPORTED
-        )
-        return CodingAgentCapabilityMatrix(
-            authentication=avail,
-            session_creation=avail,
-            streaming=avail,
-            file_read=avail,
-            file_write=avail,
-            tool_calling=avail,
-            shell_execution=CapabilityState.BLOCKED_BY_POLICY,
-            permission_requests=avail,
-            structured_output=CapabilityState.SUPPORTED_UNTESTED,
-            usage_reporting=CapabilityState.UNKNOWN,
-            cancellation=CapabilityState.SUPPORTED_UNTESTED
-            if self.executable
-            else CapabilityState.UNSUPPORTED,
-            session_resume=CapabilityState.UNSUPPORTED,
-            context_capacity=CapabilityState.UNKNOWN,
-            model_availability=CapabilityState.SUPPORTED_UNTESTED
-            if self.executable
-            else CapabilityState.UNSUPPORTED,
-            workspace_support=avail,
-            sandbox_controls=avail,
-        )
+        return declared_capabilities("copilot", available=self.executable is not None)
 
     async def get_capabilities(self) -> ProviderCapabilities:
         matrix = await self.get_capability_matrix()
         return ProviderCapabilities(
             supports_sessions=self.executable is not None,
-            supports_resume=True,
+            supports_resume=False,  # Only while the same process stays attached.
             supports_streaming=True,
             supports_cancellation=True,
-            supports_usage=True,
+            supports_usage=False,  # Recorded when a turn returns it; not promised.
             transport="acp_stdio",
             supports_file_edits=self.executable is not None,
             supports_command_execution=False,
@@ -134,30 +145,73 @@ class CopilotACPProvider(AgentProvider):
         )
 
     async def create_session(self, config: dict[str, Any]) -> ProviderSession:
+        from app.workforce.permissions import PermissionMode, validate_write_root_and_scope
+
         if self.executable is None:
             raise ACPError("copilot executable not found")
-        cwd = str(config.get("cwd") or Path.cwd())
-        agentos_session_id = str(config["agentos_session_id"])
-        args = ["--acp", "--stdio"]
-        allowed_write_root = config.get("allowed_write_root")
-        if isinstance(allowed_write_root, str):
-            allowed_write_root = str(Path(allowed_write_root).resolve())
-            args.extend(
-                [
-                    f"--allow-tool=write({allowed_write_root}/**)",
-                    "--deny-tool=shell",
-                    "--disallow-temp-dir",
-                ]
+        raw_mode = config.get("permission_mode", PermissionMode.ASK.value)
+        try:
+            permission_mode = (
+                raw_mode
+                if isinstance(raw_mode, PermissionMode)
+                else PermissionMode(str(raw_mode).strip().upper())
             )
+        except ValueError as exc:
+            raise ValueError(f"Unsupported Copilot permission_mode: {raw_mode!r}") from exc
+
+        cwd = str(Path(config.get("cwd") or Path.cwd()).resolve())
+        raw_write_root = config.get("allowed_write_root")
+        raw_owned_paths = config.get("owned_paths")
+        agentos_session_id = str(config["agentos_session_id"])
+
+        args = ["--acp", "--stdio"]
+        if permission_mode in {PermissionMode.READ_ONLY, PermissionMode.PLAN}:
+            args.extend(["--deny-tool=write", "--deny-tool=shell", "--disallow-temp-dir"])
+            effective_root = str(Path(raw_write_root).resolve()) if raw_write_root else ""
+            owned_list: list[str] | None = None
+        else:
+            effective_root, validated_owned, err_code, err_msg = validate_write_root_and_scope(
+                raw_write_root,
+                raw_owned_paths,
+            )
+            if err_code is not None or effective_root is None:
+                raise ValueError(f"{err_code}: {err_msg}")
+            owned_list = list(validated_owned)
+            # Never emit workspace-wide --allow-tool=write(root/**) preapproval.
+            # In AUTO_EDIT, preapprove only validated task-owned patterns while keeping
+            # shell denied and runtime ACP permission checks enforced.
+            if permission_mode == PermissionMode.AUTO_EDIT:
+                for pat in validated_owned:
+                    args.append(f"--allow-tool=write({effective_root}/{pat})")
+            args.extend(["--deny-tool=shell", "--disallow-temp-dir"])
+
+        if config.get("mcp_servers"):
+            # AgentOS's own server, whose tools are limited by the token issued for this run.
+            args.append("--allow-tool=agentos")
+
+        resolver = _build_copilot_permission_resolver(
+            permission_mode,
+            allowed_write_root=effective_root,
+            owned_paths=owned_list,
+            upstream_resolver=config.get("approval_resolver"),
+            read_root=cwd,
+        )
         transport = ACPTransport(
             self.executable,
             tuple(args),
             cwd=cwd,
-            approval_resolver=config.get("approval_resolver"),
+            approval_resolver=resolver,
             request_timeout_seconds=float(config.get("request_timeout_seconds", 120)),
+            env_profile=EnvProfile.COPILOT,
+            on_event=config.get("on_event"),
+            provider_type="copilot",
         )
-        await transport.initialize()
-        result = await transport.new_session(cwd)
+        try:
+            await transport.initialize()
+            result = await transport.new_session(cwd, config.get("mcp_servers"))
+        except BaseException:
+            await transport.close()
+            raise
         provider_session_id = str(result["sessionId"])
         self._transports[provider_session_id] = (transport, agentos_session_id)
         return ProviderSession(
@@ -181,24 +235,11 @@ class CopilotACPProvider(AgentProvider):
             raise ACPError("Provider session not found")
         transport, _ = self._transports[provider_session_id]
         result = await transport.prompt(provider_session_id, message)
-        events = []
-        text_chunks: list[str] = []
-        while True:
-            try:
-                message_event = transport.events.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            normalized = normalize_acp_event(message_event)
-            normalized["payload"]["normalized_type"] = normalize_provider_event(
-                "copilot", normalized["event_type"], normalized["payload"]
-            ).value
-            events.append(normalized)
-            text_chunks.append(acp_event_text(message_event))
-        from app.models.provider import ProviderEvent
-
         return ProviderExecutionResult(
-            output=str(result.get("response", result.get("output", ""))) or "".join(text_chunks),
-            events=tuple(ProviderEvent.model_validate(event) for event in events),
+            output=str(result.get("response", result.get("output", ""))) or transport.turn_text(),
+            events=transport.turn_events(),
+            usage=observed_provider_usage("acp-prompt-result", result.get("usage")),
+            turn_status=acp_turn_status(result),
             exit_code=transport.process.returncode if transport.process is not None else None,
         )
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Container
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
 from app.database.models import ModelProfile, Provider
 from app.inference.capability_manager import CapabilityManager
+from app.inference.capability_probe import ProbeRecord
+from app.inference.free_models import approved_models, effective_cost
 from app.inference.schemas.capability import (
     BillingStatus,
     CostClassification,
@@ -128,7 +131,8 @@ class InferenceModelRegistry:
             self.db.add(row)
         else:
             row.display_name = info.display_name
-            row.capabilities_json = caps_payload
+            probes = (row.capabilities_json or {}).get("probes")
+            row.capabilities_json = {**caps_payload, **({"probes": probes} if probes else {})}
             row.context_limit = info.context_limit
             row.max_output = info.max_output
             row.execution_location = info.execution_location
@@ -157,7 +161,8 @@ class InferenceModelRegistry:
         if enabled_only:
             query = query.filter(ModelProfile.enabled.is_(True), Provider.enabled.is_(True))
         rows = query.order_by(Provider.provider_type.asc(), ModelProfile.model_id.asc()).all()
-        return [self._to_info(model, provider) for model, provider in rows]
+        approved = approved_models(self.db)
+        return [self._to_info(model, provider, approved) for model, provider in rows]
 
     def get_model(
         self, model_id: str, *, provider_type: str | None = None
@@ -172,9 +177,14 @@ class InferenceModelRegistry:
         row = query.first()
         if row is None:
             return None
-        return self._to_info(row[0], row[1])
+        return self._to_info(row[0], row[1], approved_models(self.db))
 
-    def _to_info(self, model: ModelProfile, provider: Provider) -> ModelProfileInfo:
+    def _to_info(
+        self,
+        model: ModelProfile,
+        provider: Provider,
+        approved: Container[tuple[str, str]],
+    ) -> ModelProfileInfo:
         raw_caps = dict(model.capabilities_json or {})
         billing_raw = raw_caps.pop("billing", None)
         quant = raw_caps.pop("quantization", None)
@@ -184,12 +194,13 @@ class InferenceModelRegistry:
             if isinstance(billing_raw, dict)
             else BillingStatus()
         )
+        probes = raw_caps.pop("probes", None)
         caps = self.capability_manager.from_storage_dict(raw_caps)
         try:
             cost_cls = CostClassification(model.cost_classification)
         except ValueError:
             cost_cls = CostClassification.UNKNOWN
-        return ModelProfileInfo(
+        info = ModelProfileInfo(
             provider_type=provider.provider_type,
             model_id=model.model_id,
             display_name=model.display_name,
@@ -206,3 +217,39 @@ class InferenceModelRegistry:
             billing=billing,
             verified_at=model.last_verified_at,
         )
+        # What the provider said stays stored as it is, so that an approval can end.
+        cost = effective_cost(info, (provider.provider_type, model.model_id) in approved)
+        return self._apply_probes(info.model_copy(update={"cost_classification": cost}), probes)
+
+    @staticmethod
+    def _apply_probes(info: ModelProfileInfo, probes: object) -> ModelProfileInfo:
+        """Fill in capabilities that the provider left undeclared, from recent probes only."""
+        updates: dict[str, bool] = {}
+        for raw in probes.values() if isinstance(probes, dict) else ():
+            try:
+                record = ProbeRecord.model_validate(raw)
+            except ValueError:
+                continue
+            verdict = record.verdict_for(info)
+            if verdict is not None and getattr(info.capabilities, record.capability) is None:
+                updates[record.capability] = verdict
+        if not updates:
+            return info
+        return info.model_copy(
+            update={"capabilities": info.capabilities.model_copy(update=updates)}
+        )
+
+    def record_probe(self, info: ModelProfileInfo, record: ProbeRecord) -> None:
+        row = (
+            self.db.query(ModelProfile)
+            .join(Provider, ModelProfile.provider_id == Provider.id)
+            .filter(
+                Provider.provider_type == info.provider_type,
+                ModelProfile.model_id == info.model_id,
+            )
+            .one()
+        )
+        stored = dict(row.capabilities_json or {})
+        probes = {**(stored.get("probes") or {}), record.capability: record.model_dump(mode="json")}
+        row.capabilities_json = {**stored, "probes": probes}
+        self.db.commit()

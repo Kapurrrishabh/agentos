@@ -77,7 +77,16 @@ This document is the carry-forward status source. The architecture and acceptanc
 - Docs created under `docs/tools/` (5 files) and `docs/orchestration/` (3 files).
 - Verification: `ruff check` → `All checks passed!`, `pytest -q` → `112 passed, 2 skipped in 18.25s` (0 warnings), wheel `agentos-0.1.0-py3-none-any.whl` (`257,037` bytes) reinstalled in `backend/.venv`, live DB untouched read-only at `a7b5c2d4e608` (31 tables, `ok`).
 
+## Phase 4: Native Multi-Agent Coding Workspace (2026-12-20)
+
+- **Status:** COMPLETE (`AGENTOS_NATIVE_WORKSPACE_ACCEPTANCE.md`)
+- Implemented `backend/app/workforce/` (`PermissionGuard` with `READ_ONLY`/`PLAN`/`ASK`/`AUTO_EDIT`, `AdaptiveResourceManager`, 12-role `WorkforceManager`, `ParallelWorkforceRunner`, 8-template `WorkflowEngine` + approval-gated custom workflows, `ChiefOrchestrator`).
+- Upgraded `backend/app/tui/shell.py` (36 slash commands, multiline input, workforce/reasoning/permission/workflow commands) and `backend/app/cli.py` (`--project`, `agentos tools list|inspect`).
+- Created 10 docs under `docs/cli/` and `docs/workforce/`, updated root `README.md`.
+- Verification: `ruff check` → `All checks passed!`, `pytest -q` → `120 passed, 2 skipped in 20.03s` (0 warnings), wheel `agentos-0.1.0-py3-none-any.whl` (`278,554` bytes) reinstalled in `backend/.venv`, real local Ollama `gemma3:1b` disposable-repo E2E + `pytest` + approval gate verified.
+
 ## Next Work
 
-1. Optionally connect hosted search/inference providers via `agentos connect <provider>` for live external smoke tests under `FREE_ONLY`.
-2. Proceed to Phase 4 (native interactive AgentOS CLI/TUI built on `Phase3ServiceFacade` and Phase 2 onboarding services) when ready.
+1. Optionally connect hosted inference and search providers via `agentos connect <provider>` under `FREE_ONLY`.
+2. Optionally evaluate real concurrent multi-provider execution if running on > 8 GB RAM hardware.
+3. Optionally create a Git commit checkpoint when ready.

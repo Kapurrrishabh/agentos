@@ -104,8 +104,13 @@ class SessionService:
         backend: AgentProvider,
         cwd: str,
         config: dict[str, Any] | None = None,
+        into: SessionRow | None = None,
     ) -> SessionContinuationRecord:
-        """Resume natively if supported; otherwise start a fresh session and rebuild context."""
+        """Resume natively if supported; otherwise start a fresh session and rebuild context.
+
+        ``into`` is a session row the caller already created for the continued work. The record
+        then describes that row, and its ID is the one the provider session is attached to.
+        """
         row = self.db.get(SessionRow, session_id)
         if row is None:
             raise ValueError(f"Session not found: {session_id}")
@@ -114,14 +119,34 @@ class SessionService:
         if row.provider_session_id and caps.supports_cold_resume:
             try:
                 resumed = await backend.resume_session(row.provider_session_id)
-                row.status = resumed.status
-                self.db.add(row)
+                target = into or row
+                if target is not row:
+                    # One provider conversation belongs to one session row, so it moves over.
+                    row.provider_session_id = None
+                    self.db.add(
+                        AuditLog(
+                            actor_type="orchestrator",
+                            actor_id="session_continuation",
+                            action="session_resumed",
+                            resource_type="session",
+                            resource_id=target.id,
+                            result="native_resume",
+                            metadata_json={
+                                "previous_session_id": row.id,
+                                "provider_session_id": resumed.provider_session_id,
+                            },
+                        )
+                    )
+                    self.db.flush()
+                target.provider_session_id = resumed.provider_session_id
+                target.status = resumed.status
+                self.db.add(target)
                 self.db.commit()
-                rec = self.inspect_identity(row.id)
+                rec = self.inspect_identity(target.id)
                 rec.continuation_mode = "native_resume"
                 return rec
             except Exception:
-                pass
+                self.db.rollback()
 
         # Honest fallback: new provider session + SessionBootstrapEngine context reconstruction.
         bundle = SessionBootstrapEngine(self.db).build_bundle(
@@ -130,7 +155,7 @@ class SessionService:
             session_id=row.id,
             persist_artifacts=False,
         )
-        new_row = SessionRow(
+        new_row = into or SessionRow(
             agent_id=row.agent_id,
             provider_id=row.provider_id,
             project_id=row.project_id,

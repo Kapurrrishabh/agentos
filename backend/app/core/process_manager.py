@@ -28,11 +28,20 @@ class ProviderProcessManager:
             started_at=datetime.now(UTC),
             task=task,
         )
-        return await task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            # The caller was cancelled, not only the child; do not leave the child running.
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            self.executions.pop(name, None)
 
     async def cancel(self, name: str) -> bool:
         execution = self.executions.get(name)
-        if execution is None:
+        if execution is None or execution.task.done():
             return False
         execution.task.cancel()
         return True

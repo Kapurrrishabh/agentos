@@ -1,4 +1,3 @@
-import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from app.models.provider import (
     ProviderSession,
     ProviderUsage,
 )
+from app.security.git import run_git
 
 
 class AgentProvider(ABC):
@@ -78,20 +78,8 @@ class AgentProvider(ABC):
         root = Path(cwd).resolve()
         if not (root / ".git").exists():
             return {"is_git": False, "status": "", "diff": ""}
-        status = subprocess.run(
-            ["git", "status", "--short"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        diff = subprocess.run(
-            ["git", "diff"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        status = run_git(root, "status", "--short", check=False)
+        diff = run_git(root, "diff", check=False)
         return {
             "is_git": True,
             "status": status.stdout.strip(),

@@ -51,6 +51,7 @@ class _ScriptedInferenceProvider(InferenceProvider):
     async def discover_models(self) -> list[ModelProfileInfo]:
         return [
             ModelProfileInfo(
+                size_bytes=815_000_000,
                 provider_type=self.provider_type,
                 model_id="scripted-worker:1b",
                 display_name="Scripted Worker",
@@ -152,7 +153,10 @@ async def test_delegation_context_bundle_bounded_and_checksummed(tmp_path: Path)
         tmp_path,
         [
             '```json\n{"summary": "Covers Delegation and Graph tools", '
-            '"categories": ["Delegation", "Graph"]}\n```'
+            '"categories": ["Delegation", "Graph"], '
+            '"criteria_results": [{"criterion": "Include Delegation and Graph accurately", '
+            '"status": "PASS", '
+            '"evidence_refs": ["output:Covers Delegation and Graph tools"]}]}\n```'
         ],
     )
     try:
@@ -181,7 +185,7 @@ async def test_delegation_context_bundle_bounded_and_checksummed(tmp_path: Path)
                     "properties": {"summary": {"type": "string"}, "categories": {"type": "array"}},
                 },
                 privacy="local_only",
-                max_input_tokens=1200,
+                max_input_tokens=4000,
             )
         )
         assert result["status"] == "COMPLETED"
@@ -192,6 +196,13 @@ async def test_delegation_context_bundle_bounded_and_checksummed(tmp_path: Path)
         assert meta["structured_output"] == {
             "summary": "Covers Delegation and Graph tools",
             "categories": ["Delegation", "Graph"],
+            "criteria_results": [
+                {
+                    "criterion": "Include Delegation and Graph accurately",
+                    "status": "PASS",
+                    "evidence_refs": ["output:Covers Delegation and Graph tools"],
+                }
+            ],
         }
 
         prompt = adapter.received_prompts[0]
@@ -211,7 +222,9 @@ async def test_delegation_quality_retry_recovers_on_second_attempt(tmp_path: Pat
         tmp_path,
         [
             "Generic answer missing required details.",
-            "Summary covers Delegation and Graph accurately from supplied context.",
+            '{"summary":"Summary covers Delegation and Graph accurately from supplied context",'
+            '"criteria_results":[{"criterion":"Mention Delegation and Graph",'
+            '"status":"PASS","evidence_refs":["output:Summary covers Delegation and Graph"]}]}',
         ],
     )
     try:
@@ -306,6 +319,41 @@ def test_validator_extracts_fenced_json_and_rejects_refusal() -> None:
     assert refusal.requires_escalation is True
 
 
+def test_validator_requires_each_criterion_and_anchored_pass_evidence() -> None:
+    validator = WorkerOutputValidator()
+    criteria = ["Add bounded retry handling", "Preserve cancellation"]
+    missing = validator.validate(
+        '{"criteria_results":[{"criterion":"Add bounded retry handling",'
+        '"status":"PASS","evidence_refs":["output:invented reference"]}]}',
+        acceptance_criteria=criteria,
+    )
+    assert not missing.passed
+    assert any("Missing result" in issue for issue in missing.issues)
+    assert any("no evidence reference anchored" in issue for issue in missing.issues)
+
+
+def test_validator_rejects_unknown_or_unsupported_criterion_claims() -> None:
+    validator = WorkerOutputValidator()
+    result = validator.validate(
+        '{"criteria_results":[{"criterion":"Add bounded retry handling",'
+        '"status":"UNKNOWN","evidence_refs":[]},'
+        '{"criterion":"Unrequested criterion","status":"PASS",'
+        '"evidence_refs":["output:Unrequested criterion"]}]}',
+        acceptance_criteria=["Add bounded retry handling"],
+    )
+    assert not result.passed
+    assert any("is UNKNOWN" in issue for issue in result.issues)
+    assert any("undeclared acceptance criteria" in issue for issue in result.issues)
+
+
+def test_security_implementation_escalates_before_worker_execution() -> None:
+    escalate, reason = WorkerOutputValidator().should_escalate_before_execution(
+        task_type="security_implementation", complexity="low"
+    )
+    assert escalate is True
+    assert reason is not None and "senior coding agent" in reason
+
+
 @pytest.mark.asyncio
 async def test_codex_adapter_captures_delta_text_and_token_usage() -> None:
     class _FakeHandle:
@@ -339,6 +387,37 @@ async def test_codex_adapter_captures_delta_text_and_token_usage() -> None:
     assert res.provider_turn_id == "turn-123"
     assert res.usage is not None
     assert "42" in (res.usage.usage_value or "")
+    assert res.usage.quota_confidence.value == "OBSERVED"
+    events = await provider.get_events("thr-123")
+    assert len(events) == len(res.events)
+
+
+@pytest.mark.asyncio
+async def test_codex_missing_usage_is_unknown_not_observed() -> None:
+    class _Handle:
+        id = "turn-no-usage"
+        thread_id = "thread-no-usage"
+
+        async def stream(self):
+            yield SimpleNamespace(method="future/provider/event", payload={"opaque": "data"})
+            yield SimpleNamespace(
+                method="turn/completed",
+                payload=SimpleNamespace(turn=SimpleNamespace(final_response="done", usage=None)),
+            )
+
+    class _Thread:
+        async def turn(self, _message: str, source: str = "ci"):
+            return _Handle()
+
+    provider = CodexSDKProvider()
+    provider._threads["thread-no-usage"] = _Thread()
+    result = await provider.send_message("thread-no-usage", "task")
+    assert result.usage is not None
+    assert result.usage.usage_value is None
+    assert result.usage.quota_confidence.value == "UNKNOWN"
+    assert result.events[0].event_type == "future/provider/event"
+    assert result.events[0].payload["normalized_type"] == "unknown"
+    assert len(await provider.get_events("thread-no-usage")) == 2
 
 
 @pytest.mark.asyncio

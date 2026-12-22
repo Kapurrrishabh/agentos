@@ -29,6 +29,14 @@ def map_cloudflare_model(
         and "paid" in str(p.get("value")).lower()
         for p in properties
     )
+    window = next(
+        (
+            str(p.get("value"))
+            for p in properties
+            if isinstance(p, dict) and p.get("property_id") == "context_window"
+        ),
+        "",
+    )
     if requires_paid:
         cost_cls = CostClassification.PAID
         elig_status = FreeEligibilityStatus.PAID
@@ -45,7 +53,7 @@ def map_cloudflare_model(
         provider_type="cloudflare",
         model_id=model_id,
         display_name=model_id,
-        context_limit=None,
+        context_limit=int(window) if window.isdecimal() and int(window) > 0 else None,
         max_output=None,
         capabilities=ModelCapabilities(
             tool_calling=None,

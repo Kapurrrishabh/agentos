@@ -15,10 +15,13 @@ TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.ASSIGNED: frozenset(
         {TaskStatus.STARTING, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
     ),
-    TaskStatus.STARTING: frozenset({TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.CANCELLED}),
+    TaskStatus.STARTING: frozenset(
+        {TaskStatus.RUNNING, TaskStatus.INTERRUPTED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+    ),
     TaskStatus.RUNNING: frozenset(
         {
             TaskStatus.PAUSED,
+            TaskStatus.INTERRUPTED,
             TaskStatus.BLOCKED,
             TaskStatus.REVIEW_REQUIRED,
             TaskStatus.VERIFYING,
@@ -26,6 +29,9 @@ TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
         }
+    ),
+    TaskStatus.INTERRUPTED: frozenset(
+        {TaskStatus.READY, TaskStatus.QUEUED, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
     ),
     TaskStatus.PAUSED: frozenset(
         {TaskStatus.READY, TaskStatus.QUEUED, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
@@ -57,3 +63,23 @@ def transition_task(current: str, target: TaskStatus) -> None:
         raise InvalidTaskTransition(
             f"Invalid task transition: {current_status.value} -> {target.value}"
         )
+
+
+_WORK_PATH = (
+    TaskStatus.PLANNED,
+    TaskStatus.READY,
+    TaskStatus.QUEUED,
+    TaskStatus.ASSIGNED,
+    TaskStatus.STARTING,
+    TaskStatus.RUNNING,
+    TaskStatus.COMPLETED,
+)
+
+
+def complete_through_all_states(current: str) -> str:
+    """Return COMPLETED after checking every transition on the way there from ``current``."""
+    position = [status.value for status in _WORK_PATH].index(current)
+    for target in _WORK_PATH[position + 1 :]:
+        transition_task(current, target)
+        current = target.value
+    return current

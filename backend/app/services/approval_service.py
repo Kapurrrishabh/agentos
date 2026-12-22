@@ -2,12 +2,67 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
-from app.database.models import Approval, AuditLog
+from app.database.models import (
+    Approval,
+    AuditLog,
+    IntegrationApprovalHistory,
+    IntegrationProposal,
+)
+
+MERGE_APPROVAL_ACTION = "integration_merge_approval"
+# A merge approval stays usable for a day; the diff hash still has to match exactly.
+MERGE_APPROVAL_SECONDS = 24 * 60 * 60
+
+
+class MergeApprovalError(PermissionError):
+    """The stored approval does not cover this merge."""
 
 
 class ApprovalService:
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    def verify_for_merge(self, proposal: IntegrationProposal) -> Approval:
+        """Re-read the approval from the database right before a merge; fail closed.
+
+        The proposal's own status and hash are not proof. The approval row must exist, be an
+        approved and unexpired merge approval, and its history entry must tie it to this
+        proposal and to this exact diff.
+        """
+        approval = (
+            self.db.query(Approval)
+            .populate_existing()
+            .filter(Approval.id == proposal.approval_id)
+            .one_or_none()
+            if proposal.approval_id
+            else None
+        )
+        if approval is None:
+            raise MergeApprovalError("APPROVAL_MISSING: no approval record exists for this merge.")
+        if approval.action_type != MERGE_APPROVAL_ACTION or approval.task_id != proposal.task_id:
+            raise MergeApprovalError("APPROVAL_MISMATCH: the approval is for something else.")
+        if approval.approval_status != "approved":
+            raise MergeApprovalError(
+                f"APPROVAL_NOT_GRANTED: the approval is '{approval.approval_status}'."
+            )
+        expires_at = approval.expires_at
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at is None or expires_at <= datetime.now(UTC):
+            raise MergeApprovalError("APPROVAL_EXPIRED: approve the proposal again.")
+        bound = (
+            self.db.query(IntegrationApprovalHistory)
+            .filter(
+                IntegrationApprovalHistory.approval_id == approval.id,
+                IntegrationApprovalHistory.proposal_id == proposal.id,
+                IntegrationApprovalHistory.action == "approved",
+                IntegrationApprovalHistory.diff_hash == proposal.diff_hash,
+            )
+            .count()
+        )
+        if not bound:
+            raise MergeApprovalError("APPROVAL_DIFF_MISMATCH: the approval is for another diff.")
+        return approval
 
     def create(
         self,

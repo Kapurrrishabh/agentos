@@ -1,4 +1,6 @@
+import json
 from enum import StrEnum
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -6,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class QuotaConfidence(StrEnum):
     VERIFIED = "VERIFIED"
     OBSERVED = "OBSERVED"
+    ESTIMATED = "ESTIMATED"
     MANUAL = "MANUAL"
     UNKNOWN = "UNKNOWN"
 
@@ -33,6 +36,7 @@ class NormalizedAgentEventType(StrEnum):
     TURN_COMPLETED = "turn_completed"
     ERROR = "error"
     CANCELLATION = "cancellation"
+    UNKNOWN = "unknown"
 
 
 class AccountAuthInfo(BaseModel):
@@ -105,14 +109,100 @@ class ProviderAvailability(BaseModel):
     quota_status: str = "UNKNOWN"
 
 
+class TokenCounts(BaseModel):
+    """Token counts for one turn. A count the provider did not return stays ``None``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_tokens: int | None = Field(default=None, ge=0)
+    cached_input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    reasoning_output_tokens: int | None = Field(default=None, ge=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+
+
+_TOKEN_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "input_tokens": ("input_tokens", "inputTokens", "prompt_tokens", "promptTokens"),
+    "cached_input_tokens": ("cached_input_tokens", "cachedInputTokens", "cachedReadTokens"),
+    "output_tokens": ("output_tokens", "outputTokens", "completion_tokens", "completionTokens"),
+    "reasoning_output_tokens": (
+        "reasoning_output_tokens",
+        "reasoningOutputTokens",
+        "thoughtTokens",
+    ),
+    "total_tokens": ("total_tokens", "totalTokens"),
+}
+
+
+def _plain_mapping(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", by_alias=True)
+    if hasattr(value, "__dict__"):
+        return dict(vars(value))
+    return None
+
+
+def extract_token_counts(raw: Any) -> TokenCounts | None:
+    """Return recognized provider-returned counts, or ``None`` when there are none.
+
+    Codex reports ``{"last": ..., "total": ...}`` where ``last`` is the most recent turn;
+    ``total`` accumulates across the thread and must not be recorded as one turn's usage.
+    """
+    data = _plain_mapping(raw)
+    if data is None:
+        return None
+    for nested in ("last", "total"):
+        inner = _plain_mapping(data.get(nested)) if data.get(nested) is not None else None
+        if inner is not None:
+            data = inner
+            break
+    found: dict[str, int] = {}
+    for field, aliases in _TOKEN_KEY_ALIASES.items():
+        for alias in aliases:
+            count = data.get(alias)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                found[field] = count
+                break
+    return TokenCounts(**found) if found else None
+
+
 class ProviderUsage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     usage_source: str
     usage_value: str | None = None
+    tokens: TokenCounts | None = None
     quota_remaining: int | None = Field(default=None, ge=0)
     quota_confidence: QuotaConfidence = QuotaConfidence.UNKNOWN
     quota_status: str = "UNKNOWN"
+
+
+def observed_provider_usage(source: str, raw: Any) -> ProviderUsage:
+    """Label usage OBSERVED only when the provider returned a recognized token count."""
+    tokens = extract_token_counts(raw)
+    if tokens is None:
+        return ProviderUsage(usage_source=source)
+    return ProviderUsage(
+        usage_source=source,
+        usage_value=json.dumps(_plain_mapping(raw), sort_keys=True, default=str),
+        tokens=tokens,
+        quota_confidence=QuotaConfidence.OBSERVED,
+        quota_status="TOKEN_USAGE_OBSERVED_NOT_REMAINING_QUOTA",
+    )
+
+
+def serialize_provider_usage(usage: Any) -> dict[str, Any]:
+    """Convert an adapter's usage value to the JSON stored in ``provider_turns.usage_json``.
+
+    Missing or unrecognized usage is stored as explicit UNKNOWN, never as an empty object.
+    """
+    if isinstance(usage, ProviderUsage):
+        return usage.model_dump(mode="json")
+    if usage:
+        return observed_provider_usage("provider-result", usage).model_dump(mode="json")
+    return ProviderUsage(usage_source="provider-result").model_dump(mode="json")
 
 
 class ProviderSession(BaseModel):
@@ -140,6 +230,9 @@ class ProviderError(BaseModel):
     quota_exhausted: bool = False
 
 
+TurnStatus = Literal["completed", "cancelled", "refused", "limit_reached", "failed", "unknown"]
+
+
 class ProviderExecutionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -147,5 +240,20 @@ class ProviderExecutionResult(BaseModel):
     events: tuple[ProviderEvent, ...] = ()
     provider_turn_id: str | None = None
     usage: ProviderUsage | None = None
+    # How the provider itself said the turn ended. A session process normally stays alive
+    # between turns, so it has no exit code to judge a turn by.
+    turn_status: TurnStatus = "unknown"
     exit_code: int | None = None
+    error: str | None = None
     artifacts: tuple[dict[str, object], ...] = ()
+
+
+def turn_succeeded(result: Any) -> bool:
+    """Fail closed: succeed only on a reported completion or an explicit exit code of 0."""
+    exit_code = getattr(result, "exit_code", None)
+    if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
+        return False
+    status = getattr(result, "turn_status", "unknown")
+    if status == "completed":
+        return True
+    return status == "unknown" and exit_code == 0

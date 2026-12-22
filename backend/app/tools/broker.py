@@ -13,16 +13,19 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
+from app.core.resources import AdaptiveResourceManager, ExecutionCategory
 from app.credentials.security import SecretRedactor
 from app.database.models import AuditLog
 from app.inference.schemas.model import ModelProfileInfo
 from app.inference.schemas.request import ToolCallProposal
 from app.tools.policy import ToolPolicyEngine
-from app.tools.registry import ToolRegistry
+from app.tools.registry import RegisteredTool, ToolRegistry
 from app.tools.schemas import (
     ToolCallContext,
     ToolExecutionPath,
     ToolInvocationResult,
+    ToolPermissionClass,
+    ToolPolicyDecision,
     ToolSpec,
     ToolUsageEntry,
     ToolUsageSummary,
@@ -168,8 +171,13 @@ class ToolExecutionService:
         normalizer: ToolResultNormalizer | None = None,
         usage_tracker: ToolUsageTracker | None = None,
         audit_service: ToolAuditService | None = None,
+        project_id: str | None = None,
+        resources: AdaptiveResourceManager | None = None,
     ) -> None:
         self.registry = registry
+        # The one project that the handlers can reach. Calls for another one are refused.
+        self.project_id = project_id
+        self.resources = resources
         self.policy = policy_engine or ToolPolicyEngine()
         self.normalizer = normalizer or ToolResultNormalizer()
         self.usage = usage_tracker or ToolUsageTracker()
@@ -224,6 +232,12 @@ class ToolExecutionService:
         decision = self.policy.evaluate(
             spec, context, spent_usd=self.usage.total_estimated_cost()
         )
+        if self.project_id is not None and context.project_id != self.project_id:
+            decision = ToolPolicyDecision(
+                allowed=False,
+                reason="This tool belongs to another project.",
+                blocked_by="project_scope",
+            )
         if not decision.allowed:
             result = ToolInvocationResult(
                 call_id=cid,
@@ -277,16 +291,56 @@ class ToolExecutionService:
                     return hit
                 del self._cache[cache_k]
 
+        lease = None
+        if self.resources is not None:
+            outside = spec.permission_class == ToolPermissionClass.EXTERNAL_REQUEST
+            _admission, lease = await self.resources.lease_when_free(
+                ExecutionCategory.BROWSER_SEARCH if outside else ExecutionCategory.LIGHT_TOOL,
+                provider_type="tools",
+                project_id=context.project_id or "default",
+                patience_seconds=spec.timeout_seconds,
+            )
+            if lease is None:
+                result = ToolInvocationResult(
+                    call_id=cid,
+                    tool_id=spec.id,
+                    tool_name=spec.name,
+                    status="timeout",
+                    execution_path=context.execution_path,
+                    error="No free slot for tools.",
+                    provenance=spec.provenance,
+                )
+                self.usage.record(spec, result)
+                self.audit.log(spec, context, result)
+                return result
+        try:
+            return await self._attempts(registered, spec, validated_in, context, cid, cache_k)
+        finally:
+            if lease is not None:
+                lease.release()
+
+    async def _attempts(
+        self,
+        registered: RegisteredTool,
+        spec: ToolSpec,
+        validated_in: BaseModel,
+        context: ToolCallContext,
+        cid: str,
+        cache_k: str | None,
+    ) -> ToolInvocationResult:
         started = time.perf_counter()
         last_error: str | None = None
         retries_used = 0
         for attempt in range(spec.max_retries + 1):
             try:
-                call_coro = registered.handler(validated_in, context)
-                if inspect.isawaitable(call_coro):
-                    raw_res = await asyncio.wait_for(call_coro, timeout=spec.timeout_seconds)
+                if inspect.iscoroutinefunction(registered.handler):
+                    work = registered.handler(validated_in, context)
                 else:
-                    raw_res = call_coro
+                    # In a thread, so that a slow one cannot stop everything else.
+                    work = asyncio.to_thread(registered.handler, validated_in, context)
+                raw_res = await asyncio.wait_for(work, timeout=spec.timeout_seconds)
+                if inspect.isawaitable(raw_res):
+                    raw_res = await asyncio.wait_for(raw_res, timeout=spec.timeout_seconds)
                 if isinstance(raw_res, BaseModel):
                     validated_out = spec.output_schema.model_validate(
                         raw_res.model_dump(mode="python")

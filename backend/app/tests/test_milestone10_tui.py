@@ -57,8 +57,12 @@ def test_interactive_terminal_slash_commands_and_multiline(tmp_path: Path):
     assert "AgentOS Interactive Engineering Terminal" in out
     assert "Routing mode updated to economy" in out
     assert "Context compacted" in out
-    assert "Planned DAG" in out
-    assert len(SLASH_COMMANDS) == 25
+    assert "Plan (" in out
+    # Every listed command has a handler, and every handler is listed.
+    handlers = {
+        name.replace("_cmd_", "/") for name in dir(AgentOSTerminal) if name.startswith("_cmd_")
+    }
+    assert handlers | {"/exit"} == set(SLASH_COMMANDS)
     db.close()
     engine.dispose()
 
@@ -69,7 +73,6 @@ def test_bare_agentos_and_mcp_cli_commands(monkeypatch, tmp_path: Path):
     )
     Base.metadata.create_all(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    monkeypatch.setattr(cli, "engine", engine)
     monkeypatch.setattr(cli, "SessionLocal", SessionFactory)
 
     runner = CliRunner()

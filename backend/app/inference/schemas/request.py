@@ -55,6 +55,8 @@ class InferenceRequest(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     response_format: dict[str, object] | Literal["json"] | None = None
     tools: list[ToolDefinition] = Field(default_factory=list)
+    # Set by the worker pool from the registry, where an unexpired capability probe is stored.
+    tool_calling_verified: bool = False
     stream: bool = False
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
     keep_alive: str | int | None = None

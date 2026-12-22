@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import func
@@ -122,6 +123,13 @@ class UsageTracker:
         self.db.refresh(run)
         return run
 
+    def cancel_run(self, run: WorkerRun) -> WorkerRun:
+        run.execution_status = "cancelled"
+        run.completed_at = datetime.now(UTC)
+        self.db.add(run)
+        self.db.commit()
+        return run
+
     def summary(self) -> dict[str, object]:
         totals = self.db.query(
             func.count(WorkerRun.id),
@@ -154,3 +162,10 @@ class UsageTracker:
                 for row in by_provider_rows
             ],
         }
+
+
+@dataclass(frozen=True)
+class SeniorUsage:
+    turns: int
+    tokens: int
+    unreported: int

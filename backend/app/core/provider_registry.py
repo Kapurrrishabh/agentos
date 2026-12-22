@@ -1,6 +1,10 @@
+from collections.abc import Collection
+from datetime import UTC, datetime, timedelta
+
 from sqlalchemy.orm import Session
 
 from app.database.models import Provider
+from app.providers.capabilities import can_edit_files, declared_capabilities
 from app.providers.discovery import ProviderDiscovery
 
 
@@ -37,57 +41,25 @@ class ProviderRegistry:
             else "OFFLINE"
         )
         provider.authentication_status = discovery.authentication
-        from app.models.provider import CapabilityState, CodingAgentCapabilityMatrix
-
         is_codex = discovery.provider_type == "codex"
         is_copilot = discovery.provider_type == "copilot"
         is_agy = discovery.provider_type == "antigravity"
         usable = bool(discovery.executable_path and (discovery.acp_supported or is_codex))
-        auth_state = (
-            CapabilityState.VERIFIED
-            if discovery.authentication == "AUTHENTICATED"
-            else CapabilityState.UNKNOWN
+        matrix = declared_capabilities(
+            discovery.provider_type,
+            available=usable,
+            signed_in=discovery.authentication == "AUTHENTICATED",
         )
-        matrix = CodingAgentCapabilityMatrix(
-            authentication=auth_state,
-            session_creation=CapabilityState.VERIFIED if usable else CapabilityState.UNSUPPORTED,
-            streaming=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            file_read=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            file_write=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            tool_calling=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            shell_execution=(
-                CapabilityState.BLOCKED_BY_POLICY
-                if is_copilot
-                else (CapabilityState.VERIFIED if is_agy else CapabilityState.SUPPORTED_UNTESTED)
-            ),
-            permission_requests=(
-                CapabilityState.VERIFIED
-                if (is_agy or is_copilot)
-                else CapabilityState.SUPPORTED_UNTESTED
-            ),
-            structured_output=CapabilityState.SUPPORTED_UNTESTED,
-            usage_reporting=(
-                CapabilityState.VERIFIED
-                if is_codex
-                else (CapabilityState.SUPPORTED_UNTESTED if is_agy else CapabilityState.UNKNOWN)
-            ),
-            cancellation=CapabilityState.SUPPORTED_UNTESTED if usable else CapabilityState.UNKNOWN,
-            session_resume=CapabilityState.VERIFIED if is_codex else CapabilityState.UNSUPPORTED,
-            context_capacity=CapabilityState.VERIFIED if is_codex else CapabilityState.UNKNOWN,
-            model_availability=CapabilityState.SUPPORTED_UNTESTED
-            if usable
-            else CapabilityState.UNKNOWN,
-            workspace_support=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            sandbox_controls=CapabilityState.VERIFIED if usable else CapabilityState.UNKNOWN,
-            context_window_tokens=258400 if is_codex else None,
-        )
+        noted = (provider.capabilities_json or {}).get("unavailable")
         provider.capabilities_json = {
+            # Looking for the program again says nothing about a used-up quota.
+            **({"unavailable": noted} if noted else {}),
             "category": "coding_agent",
             "transport": "codex_sdk" if is_codex else "acp_stdio",
             "acp_supported": discovery.acp_supported,
             "usage_supported": discovery.usage_supported,
             "version": discovery.version,
-            "supports_file_edits": usable,
+            "supports_file_edits": can_edit_files(discovery.provider_type, usable),
             "supports_command_execution": (
                 False if is_copilot else (True if is_agy else None)
             ),
@@ -113,3 +85,33 @@ def db_get_or_create_provider(db: Session, *, provider_type: str, display_name: 
         db.add(provider)
         db.flush()
     return provider
+
+
+SIGN_IN_CHECK_LASTS = timedelta(minutes=10)
+
+
+def register_installed_agents(db: Session, agents: Collection[str]) -> None:
+    """Make sure that every agent found on this Mac has a row with what it may do.
+
+    Finding the program is cheap and done before each choice. A missing sign-in is only believed
+    for a short time, because the person may have signed in since.
+    """
+    now = datetime.now(UTC)
+    for agent in agents:
+        row = db_get_or_create_provider(db, provider_type=agent, display_name=agent.title())
+        known = dict(row.capabilities_json or {})
+        matrix = declared_capabilities(agent, available=True)
+        row.capabilities_json = {
+            **known,
+            "category": "coding_agent",
+            "capability_matrix": matrix.model_dump(mode="json"),
+        }
+        row.health_status = "HEALTHY"
+        checked = row.last_health_check
+        if checked is not None and checked.tzinfo is None:
+            checked = checked.replace(tzinfo=UTC)
+        if row.authentication_status == "UNAUTHENTICATED" and (
+            checked is None or now - checked > SIGN_IN_CHECK_LASTS
+        ):
+            row.authentication_status = "UNKNOWN"
+    db.commit()

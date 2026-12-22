@@ -24,6 +24,9 @@ class ConnectionState(StrEnum):
     FREE_WITH_CONDITIONS = "Free with conditions"
     PAID = "Paid"
     NOT_CONFIGURED = "Not configured"
+    INSTALLED = "Installed, sign-in not checked"
+    SIGNED_OUT = "Installed, not signed in"
+    NOT_RUNNING = "Not running"
     TEMPORARILY_EXHAUSTED = "Temporarily exhausted"
     ACCESS_DENIED = "Access denied"
     CREDENTIAL_EXPIRED = "Credential expired"
@@ -307,7 +310,7 @@ class ProviderConnectionRegistry:
                     "Connect NVIDIA NIM (`agentos connect nvidia_nim`) or skip to stay local-only."
                 ),
             ),
-            # --- Research & Search Providers (credential onboarding only; execution Phase 3) ---
+            # --- Research & Search Providers (used once a person has allowed the search) ---
             ProviderDescriptor(
                 provider_type="tavily",
                 display_name="Tavily Search",
@@ -325,7 +328,7 @@ class ProviderConnectionRegistry:
                 execution_implemented=False,
                 notes=(
                     "Credential onboarding ready. Full shared research-tool execution "
-                    "is scheduled for Phase 3; saving a key does NOT mark search operational."
+                    "is not available yet; saving a key does not turn search on."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -350,7 +353,7 @@ class ProviderConnectionRegistry:
                 execution_implemented=False,
                 notes=(
                     "Credential onboarding ready. Full shared research-tool execution "
-                    "is scheduled for Phase 3; saving a key does NOT mark search operational."
+                    "is not available yet; saving a key does not turn search on."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -375,7 +378,7 @@ class ProviderConnectionRegistry:
                 execution_implemented=False,
                 notes=(
                     "Credential onboarding ready. Full shared research-tool execution "
-                    "is scheduled for Phase 3; saving a key does NOT mark search operational."
+                    "is not available yet; saving a key does not turn search on."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -391,7 +394,7 @@ class ProviderConnectionRegistry:
 class ResearchCredentialVerifier:
     """Performs non-destructive credential checks for research providers.
 
-    Does NOT execute full Phase 3 research workflows or claim search tools are operational.
+    Does NOT run research workflows or claim search tools are operational.
     """
 
     def __init__(self, *, http_client: httpx.AsyncClient | None = None) -> None:
@@ -430,7 +433,7 @@ class ResearchCredentialVerifier:
                 status="CONNECTED",
                 detail=(
                     "Credential stored securely in Keychain. Live search-tool execution "
-                    "and credit-free probe are deferred to Phase 3 (not marked operational)."
+                    "and credit-free probe are not available yet."
                 ),
             )
 
@@ -453,7 +456,7 @@ class ResearchCredentialVerifier:
                     status="AUTHENTICATED",
                     detail=(
                         "Credential accepted; full shared research-tool execution is "
-                        "deferred to Phase 3."
+                        "not available yet."
                     ),
                 )
             if resp.status_code in {401, 403}:

@@ -95,26 +95,82 @@ def test_diff_evidence_verification_pass_and_fail(tmp_path: Path):
 
     ws_service = WorkspaceService(db)
     ws = ws_service.create_or_resume(project, task)
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(
+            task_id=task.id,
+            workspace_id=ws.id,
+            write_paths=["src/feature.py"],
+        ),
+    )
     wt = Path(ws.worktree_path)
     (wt / "src" / "feature.py").write_text("def greet():\n    return 'hello'\n")
     ws_service.checkpoint_successful_changes(ws)
 
     proposals = IntegrationProposalService(db)
 
+    import hashlib
+    import json
+    import shlex
+
+    from app.security.redaction import SecretRedactor
+    from app.workspaces.verification_approval import (
+        VerificationApprovalService,
+        VerificationCommandBinding,
+        prompt_verification_approval,
+    )
+
+    def _approve_ver_cmd(cmd: VerificationCommand) -> None:
+        cfg_sha = hashlib.sha256(
+            json.dumps([cmd.model_dump(mode="json")], sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        binding = VerificationCommandBinding.create(
+            canonical_repo_root=str(wt.resolve()),
+            config_sources=("explicit",),
+            config_sha256=cfg_sha,
+            executable_path=str(Path(sys.executable).resolve()),
+            argv=shlex.split(cmd.command or ""),
+            canonical_working_dir=str(wt.resolve()),
+            scopes=("unit_tests",),
+            redactor=SecretRedactor(),
+        )
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from app.workspaces import verification_approval as va_module
+
+        svc = VerificationApprovalService(db)
+        req = svc.request_approval(binding, task_id=task.id, requested_by="test")
+        fake_tty = SimpleNamespace(
+            stdin=SimpleNamespace(isatty=lambda: True, readline=lambda: "y\n"),
+            stdout=SimpleNamespace(
+                isatty=lambda: True, write=lambda _s: len(_s), flush=lambda: None
+            ),
+        )
+        with patch.object(va_module, "sys", fake_tty):
+            confirmation = prompt_verification_approval(req)
+        assert confirmation is not None
+        svc.grant_approval(
+            req.id, approved_by="reviewer", confirmation=confirmation, actor_type="human_cli"
+        )
+
+    fail_cmd = VerificationCommand(
+        check_type="unit_tests",
+        command=(
+            f"{sys.executable} -c "
+            "'import sys; print(\"boom\", file=sys.stderr); sys.exit(2)'"
+        ),
+    )
+    _approve_ver_cmd(fail_cmd)
+
     # Failed check blocks proposal
     failed = proposals.create_proposal(
         project_id=project.id,
         task_id=task.id,
         workspace_id=ws.id,
-        verification_commands=[
-            VerificationCommand(
-                check_type="unit_tests",
-                command=(
-                    f"{sys.executable} -c "
-                    "'import sys; print(\"boom\", file=sys.stderr); sys.exit(2)'"
-                ),
-            )
-        ],
+        verification_commands=[fail_cmd],
     )
     assert failed.status == ProposalStatus.CHECKS_FAILED.value
     assert failed.verification_json["tests"] == "failed"
@@ -127,15 +183,16 @@ def test_diff_evidence_verification_pass_and_fail(tmp_path: Path):
     with pytest.raises(InvalidProposalTransitionError):
         proposals.approve(failed.id, actor="reviewer")
 
+    pass_cmd = VerificationCommand(
+        check_type="unit_tests",
+        command=f"{sys.executable} -c 'print(\"ok\")'",
+    )
+    _approve_ver_cmd(pass_cmd)
+
     # Passing check marks READY_FOR_REVIEW and persists diff artifact
     passed = proposals.refresh_proposal(
         failed.id,
-        verification_commands=[
-            VerificationCommand(
-                check_type="unit_tests",
-                command=f"{sys.executable} -c 'print(\"ok\")'",
-            )
-        ],
+        verification_commands=[pass_cmd],
     )
     assert passed.status == ProposalStatus.READY_FOR_REVIEW.value
     assert passed.verification_json["tests"] == "passed"
@@ -174,6 +231,14 @@ def test_approve_apply_protected_branch_and_no_auto_merge(tmp_path: Path):
 
     ws_service = WorkspaceService(db)
     ws = ws_service.create_or_resume(project, task)
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(
+            task_id=task.id,
+            workspace_id=ws.id,
+            write_paths=["src/new_mod.py"],
+        ),
+    )
     wt = Path(ws.worktree_path)
     (wt / "src" / "new_mod.py").write_text("ANSWER = 42\n")
     ws_service.checkpoint_successful_changes(ws)
@@ -189,7 +254,9 @@ def test_approve_apply_protected_branch_and_no_auto_merge(tmp_path: Path):
     assert git(repo, "rev-parse", "main") == base_commit
     assert proposal.status == ProposalStatus.READY_FOR_REVIEW.value
 
-    approved = proposals.approve(proposal.id, actor="alice", note="LGTM")
+    approved = proposals.approve(
+        proposal.id, actor="alice", note="LGTM", accept_unverified=True
+    )
     assert approved.status == ProposalStatus.APPROVED.value
     assert approved.approved_diff_hash == approved.diff_hash
     assert approved.approved_by == "alice"
@@ -227,6 +294,14 @@ def test_diff_hash_change_invalidates_approval_and_rejection_flow(tmp_path: Path
 
     ws_service = WorkspaceService(db)
     ws = ws_service.create_or_resume(project, task)
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(
+            task_id=task.id,
+            workspace_id=ws.id,
+            write_paths=["src/app.py"],
+        ),
+    )
     wt = Path(ws.worktree_path)
     (wt / "src" / "app.py").write_text("VALUE = 2\n")
     ws_service.checkpoint_successful_changes(ws)
@@ -238,7 +313,7 @@ def test_diff_hash_change_invalidates_approval_and_rejection_flow(tmp_path: Path
         workspace_id=ws.id,
         run_verification=False,
     )
-    proposals.approve(proposal.id, actor="alice")
+    proposals.approve(proposal.id, actor="alice", accept_unverified=True)
 
     # Mutate branch AFTER approval!
     (wt / "src" / "app.py").write_text("VALUE = 999\n")
@@ -293,6 +368,10 @@ def test_merge_conflict_detection_and_failed_work_preservation(tmp_path: Path):
 
     ws_service = WorkspaceService(db)
     ws_a = ws_service.create_or_resume(project, task_a)
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(task_id=task_a.id, workspace_id=ws_a.id, write_paths=["src/app.py"]),
+    )
     wt_a = Path(ws_a.worktree_path)
     (wt_a / "src" / "app.py").write_text("VALUE = 100\n")
     ws_service.preserve_failed_changes(ws_a)

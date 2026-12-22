@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -12,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.database.models import AuditLog, Project, Task, Workspace
 from app.inference.context_manager import ContextManager
 from app.inference.schemas.request import ToolCallProposal, ToolDefinition
+from app.security.git import run_git
+from app.security.redaction import SecretRedactor
 from app.workspaces.locks import LockConflictError, WorkspaceLockManager
 from app.workspaces.ownership import (
     FileOwnershipManager,
@@ -294,7 +295,7 @@ class InferenceToolExecutor:
                 call_id=proposal.call_id,
                 tool_name=proposal.name,
                 status="ok",
-                output=self.context_manager.get_file_excerpt(full),
+                output=self.context_manager.get_file_excerpt(full, project_root=root),
             )
 
         if proposal.name == "list_files":
@@ -371,18 +372,12 @@ class InferenceToolExecutor:
             )
 
         if proposal.name == "inspect_git_diff":
-            proc = subprocess.run(
-                ["git", "diff", "HEAD"],
-                cwd=root,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            proc = run_git(root, "diff", "HEAD", check=False)
             return ToolExecutionResult(
                 call_id=proposal.call_id,
                 tool_name=proposal.name,
                 status="ok",
-                output={"diff": proc.stdout[:4000]},
+                output={"diff": SecretRedactor().redact_text(proc.stdout)[:4000]},
             )
 
         # request_review

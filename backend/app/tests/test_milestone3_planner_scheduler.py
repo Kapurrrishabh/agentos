@@ -86,13 +86,48 @@ async def test_scheduler_bounds_parallel_tasks_and_releases_dependencies(tmp_pat
         return f"completed {task.id}"
 
     scheduler = DAGScheduler(db, max_concurrency=2, executor=mock_executor)
-    scheduler._select_provider = lambda: _mock_provider(db)
+    _mock_provider(db)
     results = await scheduler.run(project.id)
 
     assert len(results) == len(tasks)
     assert peak == 2
     assert all(task.status == TaskStatus.COMPLETED.value for task in tasks)
     assert db.query(TaskCheckpoint).count() >= len(tasks) * 2
+
+
+@pytest.mark.asyncio
+async def test_dag_scheduler_does_not_swallow_non_cancel_base_exception(tmp_path):
+    class StopExecution(BaseException):
+        pass
+
+    db = make_db(tmp_path)
+    project = Project(name="Base exception", root_path="/tmp")
+    db.add(project)
+    db.commit()
+    tasks = PlannerService(db).persist(
+        project,
+        EngineeringPlan(
+            objective="Propagate stop",
+            tasks=[
+                PlannedTask(
+                    id="stop-task",
+                    name="Stop task",
+                    description="Propagate cancellation-like BaseException",
+                    role="implementer",
+                    dependencies=[],
+                )
+            ],
+        ),
+    )
+
+    async def stop_executor(_task: Task, _provider) -> str:
+        raise StopExecution("must propagate")
+
+    scheduler = DAGScheduler(db, max_concurrency=1, executor=stop_executor)
+    _mock_provider(db)
+    with pytest.raises(StopExecution, match="must propagate"):
+        await scheduler.run(project.id)
+    assert tasks[0].status == TaskStatus.RUNNING.value
 
 
 def _mock_provider(db):
@@ -131,7 +166,7 @@ async def test_scheduler_retries_failed_task_and_persists_recovery(tmp_path):
         return "recovered"
 
     scheduler = DAGScheduler(db, max_concurrency=1, executor=flaky_executor)
-    scheduler._select_provider = lambda: _mock_provider(db)
+    _mock_provider(db)
     await scheduler.run(project.id)
 
     task = tasks[0]
@@ -176,7 +211,7 @@ async def test_scheduler_stops_when_failed_dependency_blocks_remaining_tasks(tmp
         executor=failing_executor,
         max_retries=0,
     )
-    scheduler._select_provider = lambda: _mock_provider(db)
+    _mock_provider(db)
     await asyncio.wait_for(scheduler.run(project.id), timeout=1)
 
     db.refresh(parent)

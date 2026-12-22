@@ -28,6 +28,7 @@ from app.inference.schemas.response import (
 )
 from app.inference.schemas.usage import ModelUsage, ProviderQuota
 from app.models.provider import QuotaConfidence
+from app.security.plain_error import plain_error
 
 
 class OpenRouterInferenceProvider(InferenceProvider):
@@ -78,6 +79,20 @@ class OpenRouterInferenceProvider(InferenceProvider):
                 billing=BillingStatus(paid_usage_authorized=self._paid_usage_authorized),
             )
         try:
+            # The model list is public, so only this shows whether the key is valid.
+            key = await self._get_client(timeout=15.0).get("/key", headers=self._headers())
+            if key.status_code != 200:
+                refused = key.status_code in {401, 403}
+                return InferenceHealth(
+                    provider_type=self.provider_type,
+                    status="DEGRADED",
+                    authenticated=False,
+                    sdk_installed=True,
+                    message="OpenRouter does not accept this key."
+                    if refused
+                    else f"OpenRouter could not check the key (HTTP {key.status_code}).",
+                    billing=BillingStatus(paid_usage_authorized=self._paid_usage_authorized),
+                )
             models = await self.discover_models()
             free_count = sum(
                 1
@@ -108,7 +123,7 @@ class OpenRouterInferenceProvider(InferenceProvider):
                 status="DEGRADED",
                 authenticated=False,
                 sdk_installed=True,
-                message=f"OpenRouter health check failed: {exc}",
+                message=f"OpenRouter health check failed: {plain_error(str(exc))}",
             )
 
     async def discover_models(self) -> list[ModelProfileInfo]:
@@ -182,6 +197,7 @@ class OpenRouterInferenceProvider(InferenceProvider):
         )
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
+        request = await self._gate_tool_definitions(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=False)
         started = time.monotonic()
@@ -254,6 +270,7 @@ class OpenRouterInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
+        request = await self._gate_tool_definitions(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=True)
         async with self._get_client(timeout=request.timeout_seconds).stream(

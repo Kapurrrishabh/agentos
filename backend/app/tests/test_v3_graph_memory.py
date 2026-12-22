@@ -22,6 +22,7 @@ from app.memory.coordinator import (
 from app.memory.graph_store import ProjectGraphStore
 from app.memory.indexer import ProjectIndexer
 from app.memory.markdown_store import MarkdownMemoryStore
+from app.memory.projector import Projector
 from app.memory.session_bootstrap import SessionBootstrapEngine
 
 
@@ -63,9 +64,9 @@ def test_ladybug_ast_indexer_incremental_and_reopen(tmp_path: Path):
     assert r1["indexed_files"] == 3  # .env ignored!
     assert r1["skipped_unchanged"] == 0
 
-    importers = store.query_importers("src/auth.py")
+    importers = store.query_importers(project.id, "src/auth.py")
     assert any(i["path"] == "src/api.py" for i in importers)
-    tests = store.query_tests_for_module("src/auth.py")
+    tests = store.query_tests_for_module(project.id, "src/auth.py")
     assert any(t["path"] == "tests/test_auth.py" for t in tests)
 
     # Second run skips unchanged files incrementally
@@ -105,7 +106,7 @@ def test_markdown_coordinator_locks_conflicts_secrets_and_outbox(tmp_path: Path)
     db.add(task)
     db.commit()
 
-    md = MarkdownMemoryStore(repo)
+    md = MarkdownMemoryStore(repo, project_id=project.id)
     created = md.initialize(write_native_rules=True)
     assert "AGENTS.md" in created
     assert "GEMINI.md" in created
@@ -165,13 +166,14 @@ def test_markdown_coordinator_locks_conflicts_secrets_and_outbox(tmp_path: Path)
         coord.merge_proposal(p2_stale.id)
     db.refresh(p2_stale)
     assert p2_stale.status == "conflict"
-    assert Path(repo / p2_stale.proposal_file).is_file()
+    assert md.resolve_safe_path(p2_stale.proposal_file).is_file()
+    assert not (repo / ".agentos").exists()
 
     # Outbox sync projects merged decision into LadybugDB
-    gstore = ProjectGraphStore(repo)
-    sync_res = coord.process_outbox(project.id, graph_store=gstore)
-    assert sync_res == {"processed": 1, "failed": 0}
-    assert gstore.query_by_text(project.id, "memory_merged")
+    report = Projector(db, project).run()
+    assert (report.processed, report.failed) == (1, 0)
+    gstore = ProjectGraphStore(repo, project_id=project.id)
+    assert gstore.query_by_text(project.id, "decision")
 
     # Session bootstrap builds a token-bounded ContextBundle preserving security & criteria
     task.acceptance_criteria = ["MUST verify token signature"]
@@ -187,7 +189,8 @@ def test_markdown_coordinator_locks_conflicts_secrets_and_outbox(tmp_path: Path)
     assert "Never expose API keys" in bundle.security_constraints
     assert "MUST verify token signature" in bundle.acceptance_criteria
     assert bundle.bundle_checksum
-    assert (repo / ".agentos" / "context" / "bootstrap_manifest.json").is_file()
+    assert (md.context_dir / "bootstrap_manifest.json").is_file()
+    assert not (repo / ".agentos").exists()
     gstore.close()
     db.close()
     eng.dispose()
@@ -211,7 +214,6 @@ def test_v3_alembic_migration_and_cli_commands(monkeypatch, tmp_path: Path):
     command.upgrade(cfg, "head")
 
     SessionFactory = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
-    monkeypatch.setattr(cli, "engine", eng)
     monkeypatch.setattr(cli, "SessionLocal", SessionFactory)
 
     repo = tmp_path / "cli_repo"
@@ -226,6 +228,7 @@ def test_v3_alembic_migration_and_cli_commands(monkeypatch, tmp_path: Path):
     db.commit()
     tid = task.id
     db.close()
+    monkeypatch.chdir(repo)
 
     runner = CliRunner()
     for args in (

@@ -1,0 +1,75 @@
+DATABASE_NOT_INITIALIZED: run `agentos setup` to create the database (or 
+`agentos db upgrade`).
+[exit 2] agentos status
+  Not set up: tavily, brave_search, exa
+How to set one up: agentos connect <name>
+[exit 0] agentos setup --non-interactive
+AgentOS Doctor                                                                  
+┏━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Check              ┃ Result  ┃ Details                                       ┃
+┡━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ Python             │ ok      │ 3.13.9                                        │
+│ Installation       │ ok      │ /private/tmp/claude-501/s/176661091874/scratc │
+│                    │         │ hpad/clean/venv                               │
+│ App data           │ ok      │ /private/tmp/claude-501/s/176661091874/scratc │
+│                    │         │ hpad/clean/home1 (private)                    │
+│ Database           │ ok      │ /private/tmp/claude-501/s/176661091874/scratc │
+│                    │         │ hpad/clean/home1/agentos.db (schema           │
+│                    │         │ e2b7a9c4d815, intact)                         │
+│ Keychain           │ warning │ Rejected insecure keyring backend             │
+│                    │         │ 'keyring.backends.null.Keyring'; AgentOS      │
+│                    │         │ never falls back to plaintext credential      │
+│                    │         │ storage.                                      │
+│ Policy             │ ok      │ permission ASK, routing FREE_ONLY, paid APIs  │
+│                    │         │ off                                           │
+│ Git                │ ok      │ /usr/bin/git                                  │
+│ Memory             │ warning │ 1738 MB available; loading a local model      │
+│                    │         │ needs 3072 MB                                 │
+│ Google Antigravity │ warning │ not installed (optional)                      │
+│ GitHub Copilot     │ ok      │ fake 1.0, sign-in not checked                 │
+│ OpenAI Codex       │ warning │ not installed (optional)                      │
+│ Ollama             │ warning │ not reachable at http://127.0.0.1:9           │
+└────────────────────┴─────────┴───────────────────────────────────────────────┘
+
+What to do:
+  Keychain: Without it, API keys cannot be saved.
+  Memory: Close other apps before using local models.
+  Ollama: Start the Ollama app to use local models.
+
+No problems; the notes are optional.
+[exit 0] agentos doctor
+[MOCK] Step 6: Update Documentation (same senior turn as the change, if its files are in scope, would edit files)
+[MOCK] Step 7: Independent Code Review (senior coding agent, reads only)
+[MOCK] Simulated only: no agent ran, no file changed, nothing was saved.
+[exit 0] agentos run Add a subtraction function --mock
+Policy updated: permission AUTO_EDIT, routing FREE_ONLY
+[exit 0] agentos policy set --permission-mode AUTO_EDIT --confirm
+  [0s] edit: Edit app/calc.py
+Done in 1s, 1,000 tokens.
+Done.
+Changed: app/calc.py
+The agent did not say whether this affects security. Check that yourself.
+Proposal b228842b: READY_FOR_REVIEW
+Review it with agentos integration diff b228842b, then agentos integration approve b228842b
+Or have a senior agent review it first: agentos tasks execute dbb99c77  (Independent Code Review)
+[exit 0] agentos run Add a subtraction function --agent copilot --scope app/calc.py
+proposal=b228842b
+Proposal b228842b-976f-4ab7-ab12-9c0b46d45984: APPROVED (bound 
+diff=d2ca62715797)
+[exit 0] agentos integration approve b228842b --yes --accept-unverified
+Proposal b228842b-976f-4ab7-ab12-9c0b46d45984: MERGED 
+(merge_commit=506e0858b1bc40016bf7fced6a0955bbe79068bd)
+[exit 0] agentos integration apply b228842b --yes --allow-protected
+
+def sub(a, b):
+    return a - b
+       0
+. .. .git app │ rows            │ 70                                                         │
+└─────────────────┴────────────────────────────────────────────────────────────┘
+[exit 0] agentos db backup
+Indexed 1 file(s) (skipped 1 unchanged); nodes=23 edges=25 rev=2
+[exit 0] agentos graph index
+│ Total Tokens           │ 0                        │
+│ Remaining Hosted Quota │ UNKNOWN (not fabricated) │
+└────────────────────────┴──────────────────────────┘
+[exit 0] agentos usage

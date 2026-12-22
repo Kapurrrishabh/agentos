@@ -49,6 +49,7 @@ class SearchResult(BaseModel):
     domain: str = ""
     language: str | None = None
     snippet_only: bool = True
+    injection_flags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

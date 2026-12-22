@@ -11,7 +11,7 @@ from pathlib import Path
 from app.mcp.provider_configs import generate_mcp_config
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-OPTIONAL_SDK_IMPORTS = frozenset({"google", "groq", "openai_codex"})
+OPTIONAL_SDK_IMPORTS = frozenset({"google", "groq", "openai_codex", "prompt_toolkit"})
 
 
 def _normalize_dist_name(name: str) -> str:
@@ -88,5 +88,8 @@ def test_antigravity_mcp_config_uses_supported_schema(tmp_path: Path) -> None:
     server = snippet["config"]["mcpServers"]["agentos"]  # type: ignore[index]
     assert set(server.keys()) == {"command", "args", "env"}
     assert "cwd" not in server
-    expected_url = f"sqlite:///{tmp_path.resolve() / 'agentos.db'}"
+    from app.paths import resolve_app_paths
+
+    expected_url = f"sqlite:///{resolve_app_paths().database_path}"
     assert server["env"]["AGENTOS_DATABASE_URL"] == expected_url
+    assert str(tmp_path.resolve() / "agentos.db") not in server["env"]["AGENTOS_DATABASE_URL"]

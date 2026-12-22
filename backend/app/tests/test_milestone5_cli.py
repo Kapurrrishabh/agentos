@@ -33,7 +33,6 @@ def test_m5_cli_commands_end_to_end(monkeypatch, tmp_path: Path):
     Base.metadata.create_all(engine)
     SessionFactory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-    monkeypatch.setattr(cli, "engine", engine)
     monkeypatch.setattr(cli, "SessionLocal", SessionFactory)
 
     repo = tmp_path / "repo"
@@ -44,6 +43,7 @@ def test_m5_cli_commands_end_to_end(monkeypatch, tmp_path: Path):
     (repo / "README.md").write_text("hello\n")
     git(repo, "add", "README.md")
     git(repo, "commit", "-m", "init")
+    monkeypatch.chdir(repo)
 
     db = SessionFactory()
     project = Project(name="CLIProj", root_path=str(repo), default_branch="main")
@@ -95,7 +95,7 @@ def test_m5_cli_commands_end_to_end(monkeypatch, tmp_path: Path):
 
     # Approve non-interactively
     approve_res = runner.invoke(
-        cli.app, ["integration", "approve", prop_id, "--yes", "--actor", "cli-tester"]
+        cli.app, ["integration", "approve", prop_id[:8], "--yes", "--accept-unverified"]
     )
     assert approve_res.exit_code == 0, approve_res.output
     assert "APPROVED" in approve_res.output

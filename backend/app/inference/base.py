@@ -53,6 +53,15 @@ class InferenceProvider(ABC):
     async def get_capabilities(self, model: str) -> ModelCapabilities:
         """Inspect capabilities for a specific model (never assume provider-wide support)."""
 
+    async def _gate_tool_definitions(self, request: InferenceRequest) -> InferenceRequest:
+        """Only forward tool schemas when this exact model is verified tool-capable."""
+        if not request.tools or request.tool_calling_verified:
+            return request
+        capabilities = await self.get_capabilities(request.model_id)
+        if capabilities.tool_calling is True:
+            return request
+        return request.model_copy(update={"tools": []})
+
     async def get_free_eligibility(self, model_id: str) -> EligibilityRecord:
         """Evaluate free-tier eligibility truthfully without fabricating zero-cost claims."""
         info = await self.get_model_info(model_id)

@@ -38,6 +38,7 @@ class TaskStatus(enum.StrEnum):
     STARTING = "STARTING"
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
+    INTERRUPTED = "INTERRUPTED"
     BLOCKED = "BLOCKED"
     REVIEW_REQUIRED = "REVIEW_REQUIRED"
     VERIFYING = "VERIFYING"
@@ -145,6 +146,8 @@ class Task(Base):
     assigned_provider_id: Mapped[str | None] = mapped_column(ForeignKey("providers.id"))
     workspace_id: Mapped[str | None] = mapped_column(String(36))
     acceptance_criteria: Mapped[list[str]] = mapped_column(JSON, default=list)
+    # What the step needs; see ``app.orchestration.contract.TaskContract``.
+    contract_json: Mapped[dict[str, object] | None] = mapped_column(JSON)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -298,6 +301,7 @@ class ProposalStatus(enum.StrEnum):
     READY_FOR_REVIEW = "READY_FOR_REVIEW"
     REJECTED = "REJECTED"
     APPROVED = "APPROVED"
+    PREFLIGHT_FAILED = "PREFLIGHT_FAILED"
     MERGE_IN_PROGRESS = "MERGE_IN_PROGRESS"
     MERGED = "MERGED"
     MERGE_FAILED = "MERGE_FAILED"
@@ -530,6 +534,8 @@ class RoutingDecision(Base):
     selection_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     estimated_cost: Mapped[float | None] = mapped_column(Float)
     actual_cost: Mapped[float | None] = mapped_column(Float)
+    # Policy and lease at the time of the choice, and later how it went.
+    outcome_json: Mapped[dict[str, object] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -596,7 +602,11 @@ class MemoryProposal(Base):
 
 class MemoryOutbox(Base):
     __tablename__ = "memory_outbox"
-    __table_args__ = (Index("ix_memory_outbox_project_state", "project_id", "projection_state"),)
+    __table_args__ = (
+        Index("ix_memory_outbox_project_state", "project_id", "projection_state"),
+        Index("uq_memory_outbox_event_key", "event_key", unique=True),
+        Index("uq_memory_outbox_project_sequence", "project_id", "sequence", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
@@ -605,11 +615,67 @@ class MemoryOutbox(Base):
     source_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
     target_projection: Mapped[str] = mapped_column(String(50), nullable=False, default="both")
     payload_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+    # The same fact has the same key, so that writing it twice is impossible.
+    event_key: Mapped[str | None] = mapped_column(String(200))
+    # Order within a project. The highest one is the revision of the project's context.
+    sequence: Mapped[int | None] = mapped_column(Integer)
     projection_state: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ProjectIssue(Base):
+    """A defect or finding of a project, from the first report to the proof of its fix."""
+
+    __tablename__ = "project_issues"
+    __table_args__ = (
+        UniqueConstraint("project_id", "issue_key", name="uq_project_issues_key"),
+        Index("ix_project_issues_state", "project_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"))
+    issue_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    source: Mapped[str] = mapped_column(String(50), nullable=False)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, default="medium")
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    files_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    state: Mapped[str] = mapped_column(String(30), nullable=False, default="OPEN")
+    fact_kind: Mapped[str] = mapped_column(String(30), nullable=False, default="observed")
+    evidence: Mapped[str | None] = mapped_column(Text)
+    revision: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ContextRecord(Base):
+    """Which context a worker got for a task: sources, hashes, sizes, and what was left out."""
+
+    __tablename__ = "context_records"
+    __table_args__ = (Index("ix_context_records_task", "task_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"))
+    worker: Mapped[str] = mapped_column(String(200), nullable=False)
+    context_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sources_json: Mapped[list[dict[str, object]]] = mapped_column(JSON, default=list)
+    omitted_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    bytes_loaded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    estimated_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    full_context_tokens: Mapped[int | None] = mapped_column(Integer)
+    graph_facts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    milliseconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # ``current``, or ``limited`` when the graph or a file could not be used.
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="current")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class GraphSyncState(Base):
@@ -671,3 +737,60 @@ class ProviderCredential(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
+class VerificationApprovalStatus(enum.StrEnum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    DENIED = "DENIED"
+    REVOKED = "REVOKED"
+    EXPIRED = "EXPIRED"
+
+
+class VerificationCommandApproval(Base):
+    """Dedicated approval record for verification-command execution (Stage 0.2).
+
+    Distinct from generic ``Approval`` (file mutation / merge / agent approvals).
+    Never stores raw secrets or unredacted command arguments — only the
+    cryptographic ``command_binding_digest`` and a redacted preview string.
+    """
+
+    __tablename__ = "verification_command_approvals"
+    __table_args__ = (
+        Index(
+            "ix_verification_cmd_approvals_digest_status",
+            "command_binding_digest",
+            "status",
+        ),
+        Index(
+            "ix_verification_cmd_approvals_repo_status",
+            "canonical_repo_root",
+            "status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    approval_kind: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="verification_command_execution"
+    )
+    proposal_id: Mapped[str | None] = mapped_column(String(36))
+    task_id: Mapped[str | None] = mapped_column(String(36))
+    canonical_repo_root: Mapped[str] = mapped_column(Text, nullable=False)
+    config_sources_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    config_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    executable_path: Mapped[str] = mapped_column(Text, nullable=False)
+    argv_redacted_preview: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_working_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    scopes_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    command_binding_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default=VerificationApprovalStatus.PENDING.value
+    )
+    requested_by: Mapped[str] = mapped_column(String(100), nullable=False, default="system")
+    approved_by: Mapped[str | None] = mapped_column(String(100))
+    revoked_by: Mapped[str | None] = mapped_column(String(100))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

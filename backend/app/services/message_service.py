@@ -3,9 +3,11 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from app.core.liveness import is_owner_alive, process_token
 from app.database.models import AuditLog, Message, Provider, Task
 from app.database.models import Session as SessionRow
 from app.providers.manager import ProviderManager
+from app.security.redaction import SecretRedactor
 
 
 class MessageService:
@@ -98,6 +100,21 @@ class MessageService:
         self.db.refresh(response)
         return response
 
+    def recover_interrupted(self) -> int:
+        """Requeue messages whose delivering process has gone away."""
+        stuck = self.db.query(Message).filter(Message.delivery_status == "delivering").all()
+        recovered = 0
+        for message in stuck:
+            owner = (message.last_delivery_error or "").removeprefix("owner:")
+            if is_owner_alive(owner):
+                continue
+            message.delivery_status = "pending"
+            message.last_delivery_error = "Delivery was interrupted and will be retried"
+            recovered += 1
+        if recovered:
+            self.db.commit()
+        return recovered
+
     def pending(self, *, limit: int = 100) -> list[Message]:
         if limit < 1:
             raise ValueError("Message queue limit must be positive")
@@ -167,8 +184,22 @@ class MessageService:
 
         manager = provider_manager or ProviderManager()
         adapter = manager.get(provider.provider_type)
-        message.delivery_status = "delivering"
+        # Atomic conditional claim ensures concurrent deliver() calls cannot double-deliver.
+        from sqlalchemy import update
+
+        claim = self.db.execute(
+            update(Message)
+            .where(Message.id == message.id, Message.delivery_status == "pending")
+            .values(delivery_status="delivering", last_delivery_error=f"owner:{process_token()}")
+        )
+        if claim.rowcount != 1:
+            self.db.rollback()
+            self.db.expire(message)
+            raise ValueError(
+                f"Message {message.id} is already being delivered or not pending"
+            )
         self.db.commit()
+        self.db.refresh(message)
         try:
             await adapter.resume_session(recipient.provider_session_id)
             result = await adapter.send_message(
@@ -177,12 +208,13 @@ class MessageService:
             )
         except Exception as exc:
             message.retry_count += 1
-            message.last_delivery_error = str(exc)
+            message.last_delivery_error = SecretRedactor().redact_text(str(exc))
             message.delivery_status = "pending" if message.retry_count < max_attempts else "failed"
             self.db.add(message)
             self.db.commit()
             raise
 
+        message.last_delivery_error = None
         delivered = self.mark_delivered(message)
         if message.message_type == "response":
             return delivered

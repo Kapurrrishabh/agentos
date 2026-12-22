@@ -296,6 +296,8 @@ def test_onboarding_native_coding_auth_outage_access_denied_quota_and_research(
                 ),
                 models=[
                     ModelProfileInfo(
+                        size_bytes=815_000_000,
+                        context_limit=32768,
                         provider_type="ollama",
                         model_id="gemma3:1b",
                         display_name="Gemma 3 1B",
@@ -365,9 +367,10 @@ def test_onboarding_native_coding_auth_outage_access_denied_quota_and_research(
             assert codex_report.billing_bucket == "chatgpt_subscription"
             assert codex_report.auth_source == "native_cli"
 
-            # Unauthenticated coding agent remains NOT_CONFIGURED with suggestion.
+            # An installed agent with unknown sign-in is not called connected or missing.
             copilot_report = await service.test_provider("copilot")
-            assert copilot_report.connection_state == ConnectionState.NOT_CONFIGURED
+            assert copilot_report.connection_state == ConnectionState.INSTALLED
+            assert copilot_report.authenticated is False
             assert copilot_report.missing_suggestion is not None
 
             # Access denied redacts secret from detail.
@@ -435,6 +438,7 @@ def test_free_only_excludes_unknown_pricing_expired_eligibility_paid_and_tool_mi
     registry = InferenceModelRegistry(session)
 
     unknown_model = ModelProfileInfo(
+        context_limit=32768,
         provider_type="openrouter",
         model_id="mystery/unknown-price",
         display_name="Unknown Price",
@@ -442,6 +446,7 @@ def test_free_only_excludes_unknown_pricing_expired_eligibility_paid_and_tool_mi
         cost_classification=CostClassification.UNKNOWN,
     )
     paid_model = ModelProfileInfo(
+        context_limit=32768,
         provider_type="groq",
         model_id="paid/flagship",
         display_name="Paid Model",
@@ -449,6 +454,8 @@ def test_free_only_excludes_unknown_pricing_expired_eligibility_paid_and_tool_mi
         cost_classification=CostClassification.PAID,
     )
     local_no_tools = ModelProfileInfo(
+        size_bytes=815_000_000,
+        context_limit=32768,
         provider_type="ollama",
         model_id="gemma3:1b",
         display_name="Gemma 3 1B",
@@ -565,6 +572,14 @@ def test_cli_phase2_commands_smoke(tmp_path: Path, monkeypatch) -> None:
     )
 
     runner = CliRunner()
+    prepared = runner.invoke(cli_module.app, ["db", "upgrade"])
+    assert prepared.exit_code == 0, prepared.output
+
+    async def one_agent(**_kwargs):
+        found = ("copilot", "GitHub Copilot", "/x/copilot", "1.0", True, True, "UNKNOWN")
+        return [ProviderDiscovery(*found)]
+
+    monkeypatch.setattr("app.diagnostics.discover_providers", one_agent)
     for args in (
         ["setup", "--non-interactive"],
         ["providers", "list"],
@@ -584,3 +599,41 @@ def test_cli_phase2_commands_smoke(tmp_path: Path, monkeypatch) -> None:
     assert isinstance(SimpleNamespace(), SimpleNamespace)
     session.close()
     eng.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Stage 0.1R2 R12: assert_no_secret_in_payload short-secret & fail-closed tests
+# ---------------------------------------------------------------------------
+
+
+def test_assert_no_secret_in_payload_detects_short_secret() -> None:
+    with pytest.raises(CredentialValidationError):
+        assert_no_secret_in_payload({"note": "tok=s3c"}, ["s3c"])
+
+
+def test_assert_no_secret_in_payload_ignores_empty_secret() -> None:
+    assert_no_secret_in_payload({"note": "ordinary payload"}, [""])
+
+
+def test_assert_no_secret_in_payload_ignores_whitespace_only_secret() -> None:
+    assert_no_secret_in_payload({"note": "ordinary payload"}, ["   ", "\t\n"])
+
+
+def test_assert_no_secret_in_payload_does_not_leak_secret_in_error() -> None:
+    secret = "z9x"
+    with pytest.raises(CredentialValidationError) as exc_info:
+        assert_no_secret_in_payload({"leak": secret}, [secret])
+    assert secret not in str(exc_info.value)
+
+
+def test_assert_no_secret_in_payload_fails_closed_when_repr_raises() -> None:
+    secret_detail = "INTERNAL_REPR_BOOM_TOKEN"
+
+    class _ExplodingRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError(secret_detail)
+
+    with pytest.raises(CredentialValidationError) as exc_info:
+        assert_no_secret_in_payload(_ExplodingRepr(), ["abc"])
+    assert secret_detail not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None

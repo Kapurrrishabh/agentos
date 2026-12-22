@@ -3,28 +3,86 @@
 from __future__ import annotations
 
 import asyncio
+import random
 
 from sqlalchemy.orm import Session
 
+from app.core.resources import AdaptiveResourceManager, ExecutionCategory
+from app.database.models import RoutingDecision
 from app.inference.base import InferenceError, InferenceProvider
 from app.inference.budget_manager import BudgetManager
 from app.inference.config import InferenceConfig
+from app.inference.context_manager import ContextManager
+from app.inference.free_models import withdraw_approvals
 from app.inference.queue import InferenceQueue
 from app.inference.rate_limiter import RateLimiter
 from app.inference.registry import InferenceModelRegistry
 from app.inference.router import InferenceRouter, RoutePlan
 from app.inference.schemas.model import ModelProfileInfo, WorkerStatus
 from app.inference.schemas.request import ChatMessage, InferenceRequest, RoutingRequirement
-from app.inference.schemas.response import InferenceResponse
+from app.inference.schemas.response import InferenceErrorInfo, InferenceResponse
 from app.inference.usage_tracker import UsageTracker
+
+RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+# The account or key is the problem, so every model of that provider would fail the same way.
+PROVIDER_WIDE_STATUS_CODES = frozenset({401, 402, 403})
+PROVIDER_WIDE_ERROR_CODES = frozenset(
+    {
+        "authentication_failed",
+        "billing_required",
+        "invalid_api_key",
+        "invalid_credentials",
+        "invalid_key",
+        "missing_api_key",
+        "quota_exhausted",
+        "sdk_missing",
+    }
+)
+PERMANENT_ERROR_CODES = PROVIDER_WIDE_ERROR_CODES | {
+    "insufficient_memory",
+    "model_not_found",
+    "policy_denied",
+    "prompt_too_large",
+}
+
+
+def is_provider_wide_failure(info: InferenceErrorInfo) -> bool:
+    return (
+        info.quota_exhausted
+        or info.status_code in PROVIDER_WIDE_STATUS_CODES
+        or info.code.lower() in PROVIDER_WIDE_ERROR_CODES
+    )
+
+
+MAX_RETRY_AFTER_SECONDS = 2.0
+
+
+def is_retryable(info: InferenceErrorInfo) -> bool:
+    """Retry only failures that can pass by themselves; a permanent signal always wins."""
+    if is_provider_wide_failure(info) or info.code.lower() in PERMANENT_ERROR_CODES:
+        return False
+    if info.status_code is not None and info.status_code not in RETRYABLE_STATUS_CODES:
+        return False
+    return info.retryable or info.rate_limited
 
 
 class NoEligibleModelError(RuntimeError):
     """Raised when no inference model satisfies task requirements and policies."""
 
-    def __init__(self, message: str, route_plan: RoutePlan | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        route_plan: RoutePlan | None = None,
+        *,
+        escalate_to_coding_agent: bool | None = None,
+    ) -> None:
         super().__init__(message)
         self.route_plan = route_plan
+        self.escalate_to_coding_agent = (
+            escalate_to_coding_agent
+            if escalate_to_coding_agent is not None
+            else bool(route_plan and route_plan.escalate_to_coding_agent)
+        )
 
 
 class InferenceWorkerPool:
@@ -37,8 +95,13 @@ class InferenceWorkerPool:
         rate_limiter: RateLimiter | None = None,
         budget_manager: BudgetManager | None = None,
         registry: InferenceModelRegistry | None = None,
+        resources: AdaptiveResourceManager | None = None,
+        project_id: str = "default",
     ) -> None:
         self.db = db
+        # Shared with everything else that runs in the same terminal.
+        self.resources = resources or AdaptiveResourceManager()
+        self.project_id = project_id
         self.adapters = adapters
         self.config = config or InferenceConfig()
         self.registry = registry or InferenceModelRegistry(db)
@@ -60,6 +123,16 @@ class InferenceWorkerPool:
             "gemini": asyncio.Semaphore(self.config.gemini.max_concurrency),
         }
         self._active_counts: dict[str, int] = {}
+
+    def for_session(self, db: Session) -> InferenceWorkerPool:
+        """A pool on another database session that shares the adapters, limits and leases."""
+        return InferenceWorkerPool(
+            db,
+            self.adapters,
+            config=self.config,
+            resources=self.resources,
+            project_id=self.project_id,
+        )
 
     def _provider_semaphore(self, provider_type: str) -> asyncio.Semaphore:
         sem = self._provider_sems.get(provider_type)
@@ -102,11 +175,22 @@ class InferenceWorkerPool:
         tools: list | None = None,
         request_id: str | None = None,
         max_fallbacks: int = 3,
+        exclude: set[tuple[str, str]] | None = None,
     ) -> tuple[InferenceResponse, RoutePlan]:
         """Route, dispatch under concurrency guards, track usage, and fall back safely on error."""
-        tried: set[tuple[str, str]] = set()
+        tried: set[tuple[str, str]] = set(exclude or ())
         last_error: InferenceError | None = None
         last_plan: RoutePlan | None = None
+        known_models = models or self.registry.list_models()
+        # Budget the real request. A caller's estimate may raise this number, never lower it.
+        measured = ContextManager().estimate_request_tokens(
+            messages, tools=tools or [], response_format=response_format
+        )
+        requirement = requirement.model_copy(
+            update={
+                "input_tokens_estimate": max(measured, requirement.input_tokens_estimate)
+            }
+        )
 
         for attempt_idx in range(max_fallbacks):
             plan = self.router.route(
@@ -125,6 +209,26 @@ class InferenceWorkerPool:
             adapter = self.adapters.get(candidate.provider_type)
             if adapter is None:
                 continue
+            candidate_model = next(
+                (
+                    model
+                    for model in known_models
+                    if model.provider_type == candidate.provider_type
+                    and model.model_id == candidate.model_id
+                ),
+                None,
+            )
+            verified_tool_calling = (
+                candidate_model is not None
+                and candidate_model.capabilities.tool_calling is True
+            )
+
+            # A schema is only enforced by models known to support it. Others still see the
+            # contract in the prompt, and the validator checks the reply either way.
+            schema_supported = (
+                candidate_model is not None
+                and candidate_model.capabilities.structured_output is True
+            )
 
             req = InferenceRequest(
                 request_id=f"{request_id}-{attempt_idx}"
@@ -137,8 +241,11 @@ class InferenceWorkerPool:
                 messages=messages,
                 task_id=requirement.task_id,
                 max_output_tokens=requirement.max_output_tokens,
-                response_format=response_format,  # type: ignore[arg-type]
-                tools=list(tools or []),
+                response_format=response_format if schema_supported else None,  # type: ignore[arg-type]
+                tool_calling_verified=verified_tool_calling,
+                # Tool schemas are only sent when this exact model has a verified
+                # tool_calling=True capability. UNKNOWN and False fail closed.
+                tools=list(tools or []) if verified_tool_calling else [],
             )
 
             try:
@@ -147,9 +254,16 @@ class InferenceWorkerPool:
                     request=req,
                     routing_mode=plan.mode.value,
                 )
+                self.note_outcome(
+                    plan.decision_id,
+                    status="answered",
+                    tokens=response.usage.total_tokens,
+                    seconds=response.duration_seconds,
+                )
                 return response, plan
             except InferenceError as exc:
                 last_error = exc
+                self.note_outcome(plan.decision_id, status="failed", error=exc.info.code)
                 if exc.info.rate_limited:
                     self.rate_limiter.record_rate_limit(
                         provider_type=candidate.provider_type,
@@ -159,7 +273,12 @@ class InferenceWorkerPool:
                         retry_after_seconds=exc.info.retry_after_seconds,
                         snapshot=exc.info.rate_limit,
                     )
-                # Do NOT blindly retry quota-exhausted providers — fall through to next candidate
+                if is_provider_wide_failure(exc.info):
+                    tried.update(
+                        (m.provider_type, m.model_id)
+                        for m in known_models
+                        if m.provider_type == candidate.provider_type
+                    )
                 continue
 
         if last_error is not None:
@@ -168,6 +287,15 @@ class InferenceWorkerPool:
             last_plan.reason if last_plan else "No eligible inference model found",
             route_plan=last_plan,
         )
+
+    def note_outcome(self, decision_id: str | None, **facts: object) -> None:
+        """Add to a routing decision how it went."""
+        row = self.db.get(RoutingDecision, decision_id) if decision_id else None
+        if row is None:
+            return
+        known = {key: value for key, value in facts.items() if value is not None}
+        row.outcome_json = {**(row.outcome_json or {}), **known}
+        self.db.commit()
 
     async def _execute_single(
         self,
@@ -179,44 +307,92 @@ class InferenceWorkerPool:
         provider_type = adapter.provider_type
         provider_sem = self._provider_semaphore(provider_type)
         max_attempts = self.config.retries.max_attempts
+        retry_started = asyncio.get_running_loop().time()
 
-        async with self._global_sem:
-            async with provider_sem:
-                self._active_counts[provider_type] = self._active_counts.get(provider_type, 0) + 1
-                try:
-                    for attempt in range(max_attempts):
-                        run = self.usage_tracker.start_run(
-                            request_id=request.request_id,
-                            provider_type=provider_type,
-                            model_id=request.model_id,
-                            routing_mode=routing_mode,
-                            task_id=request.task_id,
-                            retry_count=attempt,
+        local = provider_type == "ollama"
+        for attempt in range(max_attempts):
+            decision, lease = await self.resources.lease_when_free(
+                ExecutionCategory.LOCAL_OLLAMA if local else ExecutionCategory.HOSTED_INFERENCE,
+                provider_type=provider_type,
+                model_id=request.model_id,
+                project_id=self.project_id,
+            )
+            if lease is None:
+                raise InferenceError(
+                    InferenceErrorInfo(
+                        provider_type=provider_type,
+                        code="insufficient_memory" if local else "no_free_slot",
+                        message=decision.reason,
+                    )
+                )
+            try:
+                run = self.usage_tracker.start_run(
+                    request_id=request.request_id,
+                    provider_type=provider_type,
+                    model_id=request.model_id,
+                    routing_mode=routing_mode,
+                    task_id=request.task_id,
+                    retry_count=attempt,
+                )
+            except BaseException:
+                lease.release()
+                raise
+            try:
+                async with self._global_sem:
+                    async with provider_sem:
+                        self._active_counts[provider_type] = (
+                            self._active_counts.get(provider_type, 0) + 1
                         )
                         try:
                             response = await adapter.generate(request)
-                            self.rate_limiter.record_snapshot(
-                                provider_type, response.rate_limit, model_id=request.model_id
+                        finally:
+                            lease.release()  # Never held while waiting for the next attempt.
+                            self._active_counts[provider_type] = max(
+                                0, self._active_counts.get(provider_type, 1) - 1
                             )
-                            self.usage_tracker.complete_run(run, response)
-                            return response
-                        except InferenceError as exc:
-                            self.usage_tracker.fail_run(run, exc.info)
-                            # Never retry quota-exhausted or non-retryable errors on same model
-                            if (
-                                not exc.info.retryable
-                                or exc.info.rate_limited
-                                or exc.info.quota_exhausted
-                                or attempt + 1 >= max_attempts
-                            ):
-                                raise
-                            delay = self.config.retries.base_delay_seconds * (
-                                (2**attempt) if self.config.retries.exponential_backoff else 1
-                            )
-                            if delay > 0:
-                                await asyncio.sleep(delay)
-                finally:
-                    self._active_counts[provider_type] = max(
-                        0, self._active_counts.get(provider_type, 1) - 1
+                self.rate_limiter.record_snapshot(
+                    provider_type, response.rate_limit, model_id=request.model_id
+                )
+                self.usage_tracker.complete_run(run, response)
+                if (response.usage.actual_cost_usd or 0.0) > 0.0:
+                    # Allowed as free, and yet it cost something. Never ask it again.
+                    withdraw_approvals(
+                        self.db, provider_type, request.model_id, reason="reported a cost"
                     )
+                return response
+            except asyncio.CancelledError:
+                lease.release()
+                self.usage_tracker.cancel_run(run)
+                raise
+            except InferenceError as exc:
+                self.usage_tracker.fail_run(run, exc.info)
+                if not is_retryable(exc.info) or attempt + 1 >= max_attempts:
+                    raise
+                if exc.info.rate_limited and not (
+                    exc.info.retry_after_seconds is not None
+                    and exc.info.retry_after_seconds <= MAX_RETRY_AFTER_SECONDS
+                ):
+                    raise  # It would be refused again, and that may count against the quota.
+                ceiling = min(2.0, self.config.retries.base_delay_seconds * (
+                    (2**attempt) if self.config.retries.exponential_backoff else 1
+                ))
+                delay = random.uniform(0.0, ceiling)
+                if exc.info.retry_after_seconds is not None:
+                    delay = min(2.0, max(0.0, exc.info.retry_after_seconds))
+                remaining = 5.0 - (asyncio.get_running_loop().time() - retry_started)
+                if remaining <= 0:
+                    raise
+                delay = min(delay, remaining)
+                if delay > 0:
+                    # Both concurrency leases have been released before sleeping.
+                    await asyncio.sleep(delay)
+            except Exception as exc:
+                # A malformed reply must not leave the run recorded as still running.
+                info = InferenceErrorInfo(
+                    provider_type=provider_type,
+                    code="adapter_error",
+                    message=f"{type(exc).__name__}: {exc}"[:500],
+                )
+                self.usage_tracker.fail_run(run, info)
+                raise InferenceError(info) from exc
         raise RuntimeError("Unreachable inference retry exit")

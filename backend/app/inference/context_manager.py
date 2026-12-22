@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.inference.schemas.request import ChatMessage, ToolDefinition
+from app.security.file_policy import FileOperation, FilePolicyConfig, SafeFilePolicy
+from app.security.redaction import SecretRedactor
+
+# Role markers and separators a chat template adds around each message.
+MESSAGE_OVERHEAD_TOKENS = 8
 
 
 class ContextPacket(BaseModel):
@@ -26,9 +34,17 @@ class ContextPacket(BaseModel):
 
 
 class ContextManager:
-    def __init__(self, *, max_file_chars: int = 4000, max_diff_chars: int = 4000) -> None:
+    def __init__(
+        self,
+        *,
+        max_file_chars: int = 4000,
+        max_diff_chars: int = 4000,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
         self.max_file_chars = max_file_chars
         self.max_diff_chars = max_diff_chars
+        self.redactor = redactor or SecretRedactor()
+        self.file_policy = SafeFilePolicy()
         self._file_hash_cache: dict[str, tuple[str, str]] = {}  # path -> (sha256, excerpt)
         self._repo_summary_cache: dict[str, tuple[str, str]] = {}  # root -> (sig, summary)
         self._seen_request_hashes: set[str] = set()
@@ -43,30 +59,44 @@ class ContextManager:
     def invalidate_repository(self, root: str | Path) -> None:
         self._repo_summary_cache.pop(str(Path(root).resolve()), None)
 
-    def get_file_excerpt(self, file_path: str | Path) -> dict[str, str]:
-        resolved = Path(file_path).resolve()
+    def get_file_excerpt(
+        self,
+        file_path: str | Path,
+        *,
+        project_root: str | Path,
+    ) -> dict[str, str]:
+        """Read a file for a model. The rules depend on its place below ``project_root``."""
+        root = Path(project_root).resolve()
+        decision = self.file_policy.evaluate(
+            root,
+            file_path,
+            FileOperation.READ,
+            FilePolicyConfig(),
+        )
+        if not decision.allowed or decision.resolved_path is None:
+            raise PermissionError(
+                f"ContextManager read denied ({decision.reason_code}): {decision.reason}"
+            )
+        resolved = Path(decision.resolved_path)
         content = resolved.read_text(encoding="utf-8", errors="replace")
-        digest = self._sha256(content)
+        safe_content = self.redactor.redact_text(content)
+        digest = self._sha256(safe_content)
         cached = self._file_hash_cache.get(str(resolved))
         if cached is not None and cached[0] == digest:
             return {"path": str(resolved), "sha256": digest, "excerpt": cached[1], "cached": "true"}
 
-        excerpt = content[: self.max_file_chars]
-        if len(content) > self.max_file_chars:
-            excerpt += f"\n... [truncated {len(content) - self.max_file_chars} chars]"
+        excerpt = safe_content[: self.max_file_chars]
+        if len(safe_content) > self.max_file_chars:
+            excerpt += f"\n... [truncated {len(safe_content) - self.max_file_chars} chars]"
         self._file_hash_cache[str(resolved)] = (digest, excerpt)
         return {"path": str(resolved), "sha256": digest, "excerpt": excerpt, "cached": "false"}
 
     def get_repository_summary(self, root: str | Path, *, max_entries: int = 40) -> str:
         repo = Path(root).resolve()
-        entries = sorted(
-            str(p.relative_to(repo))
-            for p in repo.rglob("*")
-            if ".git" not in p.parts
-            and "__pycache__" not in p.parts
-            and ".venv" not in p.parts
-            and p.is_file()
-        )[:max_entries]
+        cfg = FilePolicyConfig()
+        candidates = [str(p.relative_to(repo)) for p in sorted(repo.rglob("*")) if p.is_file()]
+        allowed = self.file_policy.filter_list_entries(repo, candidates, cfg)
+        entries = [d.relative_path for d in allowed if d.allowed and d.relative_path][:max_entries]
         sig = self._sha256("\n".join(entries))
         cached = self._repo_summary_cache.get(str(repo))
         if cached is not None and cached[0] == sig:
@@ -95,21 +125,28 @@ class ContextManager:
         files_payload: list[dict[str, str]] = []
         root_resolved = Path(project_root).resolve() if project_root else None
         for fp in relevant_file_paths or []:
-            candidate = Path(fp)
-            if not candidate.is_absolute() and root_resolved is not None:
-                candidate = (root_resolved / candidate).resolve()
-            else:
-                candidate = candidate.resolve()
-            if root_resolved is not None and not candidate.is_relative_to(root_resolved):
+            if root_resolved is None:
                 continue
+            decision = self.file_policy.evaluate(
+                root_resolved,
+                fp,
+                FileOperation.READ,
+                FilePolicyConfig(),
+            )
+            if not decision.allowed or decision.resolved_path is None:
+                continue
+            candidate = Path(decision.resolved_path)
             if candidate.is_file():
-                files_payload.append(self.get_file_excerpt(candidate))
+                files_payload.append(
+                    self.get_file_excerpt(candidate, project_root=root_resolved)
+                )
 
         diff_excerpt = None
         if diff_text:
-            diff_excerpt = diff_text[: self.max_diff_chars]
-            if len(diff_text) > self.max_diff_chars:
-                diff_excerpt += f"\n... [truncated {len(diff_text) - self.max_diff_chars} chars]"
+            safe_diff = self.redactor.redact_text(diff_text)
+            diff_excerpt = safe_diff[: self.max_diff_chars]
+            if len(safe_diff) > self.max_diff_chars:
+                diff_excerpt += f"\n... [truncated {len(safe_diff) - self.max_diff_chars} chars]"
 
         summary = self.get_repository_summary(root_resolved) if root_resolved else None
 
@@ -140,4 +177,28 @@ class ContextManager:
         return False
 
     def estimate_tokens(self, text: str) -> int:
-        return max(1, len(text) // 4)
+        """Conservative fallback when the selected model tokenizer is unavailable.
+
+        UTF-8 bytes are treated as a token upper-bound estimate and padded by 10%.
+        This deliberately over-rejects some prompts rather than undercounting them.
+        """
+        byte_count = len(text.encode("utf-8"))
+        return max(1, (byte_count * 11 + 9) // 10)
+
+    def estimate_request_tokens(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolDefinition] = (),
+        response_format: dict[str, object] | str | None = None,
+    ) -> int:
+        """Estimate everything sent to the model: every message, tool schema and format."""
+        total = sum(
+            self.estimate_tokens(message.content) + MESSAGE_OVERHEAD_TOKENS
+            for message in messages
+        )
+        for tool in tools:
+            total += self.estimate_tokens(tool.model_dump_json())
+        if isinstance(response_format, dict):
+            total += self.estimate_tokens(json.dumps(response_format))
+        return total

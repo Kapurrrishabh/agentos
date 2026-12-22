@@ -49,6 +49,7 @@ class MockInferenceProvider(InferenceProvider):
                 model_id=f"{provider_type}-small",
                 display_name=f"{provider_type} Small",
                 context_limit=8192,
+                size_bytes=500_000_000,
                 max_output=2048,
                 capabilities=ModelCapabilities(
                     tool_calling=False,

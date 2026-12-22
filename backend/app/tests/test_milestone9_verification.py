@@ -98,6 +98,57 @@ async def test_verification_pipeline_bounded_self_correction_succeeds(tmp_path: 
             ],
         )
 
+    ver_cmd = VerificationCommand(
+        check_type="unit_tests",
+        command=f"{sys.executable} -c 'import auth; assert auth.check(\"abc\")'",
+    )
+    # Stage 0.2: explicitly approve verification command before execution.
+    import hashlib
+    import json
+    import shlex
+
+    from app.security.redaction import SecretRedactor
+    from app.workspaces.verification_approval import (
+        VerificationApprovalService,
+        VerificationCommandBinding,
+    )
+
+    cfg_sha = hashlib.sha256(
+        json.dumps([ver_cmd.model_dump(mode="json")], sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    binding = VerificationCommandBinding.create(
+        canonical_repo_root=str(wt.resolve()),
+        config_sources=("explicit",),
+        config_sha256=cfg_sha,
+        executable_path=str(Path(sys.executable).resolve()),
+        argv=shlex.split(ver_cmd.command or ""),
+        canonical_working_dir=str(wt.resolve()),
+        scopes=("unit_tests",),
+        redactor=SecretRedactor(),
+    )
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.workspaces import verification_approval as va_module
+    from app.workspaces.verification_approval import prompt_verification_approval
+
+    app_svc = VerificationApprovalService(db)
+    pending = app_svc.request_approval(binding, task_id=task.id, requested_by="test")
+    fake_tty = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True, readline=lambda: "y\n"),
+        stdout=SimpleNamespace(
+            isatty=lambda: True, write=lambda _s: len(_s), flush=lambda: None
+        ),
+    )
+    with patch.object(va_module, "sys", fake_tty):
+        confirmation = prompt_verification_approval(pending)
+    assert confirmation is not None
+    app_svc.grant_approval(
+        pending.id, approved_by="reviewer", confirmation=confirmation, actor_type="human_cli"
+    )
+
     pipeline = VerificationPipeline(db, reviewer=IndependentReviewer(db, review_fn=distinct_review))
     res = await pipeline.verify_and_correct(
         project=project,
@@ -105,12 +156,7 @@ async def test_verification_pipeline_bounded_self_correction_succeeds(tmp_path: 
         workspace=ws,
         author_provider="ollama",
         author_model="gemma3:1b",
-        verification_commands=[
-            VerificationCommand(
-                check_type="unit_tests",
-                command=f"{sys.executable} -c 'import auth; assert auth.check(\"abc\")'",
-            )
-        ],
+        verification_commands=[ver_cmd],
         worker_fix_fn=primary_fix,
     )
     assert res.passed is True
@@ -144,6 +190,57 @@ async def test_verification_pipeline_exhaustion_escalates_and_docs_skip_review(t
             "model_id": "m",
         }
 
+    fail_cmd = VerificationCommand(
+        check_type="unit_tests",
+        command=f"{sys.executable} -c 'import sys; sys.exit(1)'",
+    )
+    import hashlib
+    import json
+    import shlex
+
+    from app.security.redaction import SecretRedactor
+    from app.workspaces.verification_approval import (
+        VerificationApprovalService,
+        VerificationCommandBinding,
+    )
+
+    cfg_sha = hashlib.sha256(
+        json.dumps(
+            [fail_cmd.model_dump(mode="json")], sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    wt_esc = Path(ws.worktree_path).resolve()
+    binding = VerificationCommandBinding.create(
+        canonical_repo_root=str(wt_esc),
+        config_sources=("explicit",),
+        config_sha256=cfg_sha,
+        executable_path=str(Path(sys.executable).resolve()),
+        argv=shlex.split(fail_cmd.command or ""),
+        canonical_working_dir=str(wt_esc),
+        scopes=("unit_tests",),
+        redactor=SecretRedactor(),
+    )
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.workspaces import verification_approval as va_module
+    from app.workspaces.verification_approval import prompt_verification_approval
+
+    app_svc = VerificationApprovalService(db)
+    pending = app_svc.request_approval(binding, task_id=task.id, requested_by="test")
+    fake_tty = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True, readline=lambda: "y\n"),
+        stdout=SimpleNamespace(
+            isatty=lambda: True, write=lambda _s: len(_s), flush=lambda: None
+        ),
+    )
+    with patch.object(va_module, "sys", fake_tty):
+        confirmation = prompt_verification_approval(pending)
+    assert confirmation is not None
+    app_svc.grant_approval(
+        pending.id, approved_by="reviewer", confirmation=confirmation, actor_type="human_cli"
+    )
+
     pipeline = VerificationPipeline(db, max_worker_corrections=2, max_alt_workers=1)
     res = await pipeline.verify_and_correct(
         project=project,
@@ -151,12 +248,7 @@ async def test_verification_pipeline_exhaustion_escalates_and_docs_skip_review(t
         workspace=ws,
         author_provider="ollama",
         author_model="gemma3:1b",
-        verification_commands=[
-            VerificationCommand(
-                check_type="unit_tests",
-                command=f"{sys.executable} -c 'import sys; sys.exit(1)'",
-            )
-        ],
+        verification_commands=[fail_cmd],
         worker_fix_fn=noop_fix,
         alt_worker_fix_fn=noop_fix,
     )

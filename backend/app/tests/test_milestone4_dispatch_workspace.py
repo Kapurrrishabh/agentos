@@ -229,7 +229,7 @@ async def test_copilot_adapter_limits_preapproved_tools_to_worktree(monkeypatch,
         async def initialize(self):
             return {}
 
-        async def new_session(self, cwd):
+        async def new_session(self, cwd, _mcp=None):
             captured["cwd"] = cwd
             return {"sessionId": "copilot-session"}
 
@@ -237,16 +237,35 @@ async def test_copilot_adapter_limits_preapproved_tools_to_worktree(monkeypatch,
     adapter = CopilotACPProvider(executable="copilot")
     workspace_root = tmp_path / "worktree"
     workspace_root.mkdir()
+    # Default ASK mode requires explicit owned_paths and must NOT pre-approve write tools.
+    await adapter.create_session(
+        {
+            "agentos_session_id": "agentos-session-ask",
+            "cwd": str(workspace_root),
+            "allowed_write_root": str(workspace_root),
+            "owned_paths": ["src/*.py"],
+        }
+    )
+    ask_args = captured["args"]
+    assert not any(str(a).startswith("--allow-tool=write(") for a in ask_args)
+    assert "--deny-tool=shell" in ask_args
+    assert "--disallow-temp-dir" in ask_args
+    assert "--allow-all" not in ask_args
+
+    # Explicit AUTO_EDIT mode scopes pre-approved write tool strictly to validated owned_paths.
     await adapter.create_session(
         {
             "agentos_session_id": "agentos-session",
             "cwd": str(workspace_root),
             "allowed_write_root": str(workspace_root),
+            "owned_paths": ["src/*.py"],
+            "permission_mode": "AUTO_EDIT",
         }
     )
 
     args = captured["args"]
-    assert f"--allow-tool=write({workspace_root.resolve()}/**)" in args
+    assert f"--allow-tool=write({workspace_root.resolve()}/src/*.py)" in args
+    assert f"--allow-tool=write({workspace_root.resolve()}/**)" not in args
     assert "--deny-tool=shell" in args
     assert "--disallow-temp-dir" in args
     assert "--allow-all" not in args
@@ -381,6 +400,12 @@ def test_workspace_reuse_and_failed_change_preservation(tmp_path):
 
     service = WorkspaceService(db)
     workspace = service.create_or_resume(project, task)
+    from app.workspaces.ownership import FileOwnershipManager, OwnershipScope
+
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(task_id=task.id, workspace_id=workspace.id, write_paths=["README.md"]),
+    )
     with open(f"{workspace.worktree_path}/README.md", "a", encoding="utf-8") as file:
         file.write("failed attempt change\n")
 
@@ -429,6 +454,14 @@ def test_dependent_task_worktree_inherits_committed_parent_changes(tmp_path):
 
     service = WorkspaceService(db)
     parent_workspace = service.create_or_resume(project, parent)
+    from app.workspaces.ownership import FileOwnershipManager, OwnershipScope
+
+    FileOwnershipManager(db).claim(
+        project_id=project.id,
+        scope=OwnershipScope(
+            task_id=parent.id, workspace_id=parent_workspace.id, write_paths=["module.py"]
+        ),
+    )
     (Path(parent_workspace.worktree_path) / "module.py").write_text(
         "def answer():\n    return 42\n"
     )

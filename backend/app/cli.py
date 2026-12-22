@@ -1,16 +1,19 @@
 import asyncio
-import shutil
+import os
+import re
+import shlex
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, NoReturn
 
 import typer
-from rich.console import Console
-from rich.table import Table
+from rich.text import Text
 from sqlalchemy.orm import Session
 
 from app.core.dag_scheduler import DAGScheduler
 from app.core.provider_registry import ProviderRegistry
 from app.credentials import (
+    ConnectionState,
     CredentialManager,
     CredentialValidationError,
     ProviderCategory,
@@ -19,12 +22,12 @@ from app.credentials import (
     ProviderStatusReport,
     SecureBackendError,
 )
+from app.database.import_service import DatabaseImportError, DatabaseImportService
 from app.database.models import (
     Agent,
     Approval,
-    AuditLog,
-    Base,
     GraphSyncState,
+    IntegrationProposal,
     MemoryOutbox,
     MemoryProposal,
     Project,
@@ -33,35 +36,83 @@ from app.database.models import (
     ProviderTurn,
     Task,
     TaskCheckpoint,
+    TaskStatus,
     WorkerRun,
     Workspace,
 )
 from app.database.models import Session as SessionRow
-from app.database.session import SessionLocal, engine
+from app.database.schema import (
+    SCHEMA_REVISION,
+    DatabaseUpgradeError,
+    current_revision,
+    upgrade_database,
+)
+from app.database.session import (
+    SessionLocal,
+    create_agentos_engine,
+    create_session_factory,
+)
+from app.diagnostics import run_checks
+from app.inference.base import InferenceError
+from app.inference.capability_probe import (
+    PROBE_CAPABILITIES,
+    ProbeRecord,
+    probe_capability,
+)
 from app.inference.config import InferenceConfig, OllamaConfig
 from app.inference.discovery import (
     build_default_inference_providers,
     discover_inference_ecosystem,
 )
+from app.inference.free_models import (
+    APPROVAL_DAYS,
+    HOSTED_PROVIDERS,
+    approve_models,
+    approve_search,
+    withdraw_approvals,
+)
 from app.inference.registry import InferenceModelRegistry
-from app.inference.router import InferenceRouter
-from app.inference.schemas.capability import BudgetPolicy, PrivacyPolicy, RoutingMode
-from app.inference.schemas.request import ChatMessage, InferenceRequest, RoutingRequirement
+from app.inference.router import InferenceRouter, could_be_used, explained
+from app.inference.schemas.capability import (
+    BudgetPolicy,
+    CostClassification,
+    PrivacyPolicy,
+    RoutingMode,
+)
+from app.inference.schemas.request import ChatMessage, RoutingRequirement
+from app.inference.schemas.response import InferenceResponse
 from app.inference.usage_tracker import UsageTracker
-from app.inference.worker_pool import InferenceWorkerPool
+from app.inference.worker_pool import InferenceWorkerPool, NoEligibleModelError
+from app.mcp.auth import ALL_MCP_SCOPES, MCPAuthError, MCPAuthManager
 from app.mcp.provider_configs import generate_mcp_config
 from app.mcp.server import AgentOSMCPServer
+from app.memory.context_files import ContextFiles
 from app.memory.coordinator import MemoryCoordinator, MemoryUpdateProposalInput
 from app.memory.graph_store import ProjectGraphStore
 from app.memory.indexer import ProjectIndexer
 from app.memory.markdown_store import MarkdownMemoryStore
+from app.memory.projector import Projector, update_memory
 from app.memory.session_bootstrap import SessionBootstrapEngine
+from app.observability.logger import log_event
+from app.observability.performance import Performance, compare, measure
+from app.paths import DatabaseConfigError, resolve_database_url, resolve_project_state_dir
 from app.providers.discovery import discover_providers
-from app.providers.manager import ProviderManager
+from app.research.access import SEARCH_PROVIDERS
+from app.security.plain_error import plain_error
+from app.security.policy_service import PolicyService
+from app.security.redaction import SecretRedactor
 from app.services.approval_service import ApprovalService
+from app.services.correction import reopen_for_correction
+from app.services.id_lookup import IdLookupError, resolve_record, short_id
 from app.services.message_service import MessageService
-from app.services.planner_service import PlannerService
-from app.tui.shell import AgentOSTerminal
+from app.services.mock_run import rehearse
+from app.services.project_service import canonical_project_root, ensure_project, find_project
+from app.services.review_state import review_notice
+from app.services.workspace_service import WorkspaceService
+from app.tui.prompt import TerminalPromptDriver
+from app.tui.render import PlainTable as Table
+from app.tui.render import make_console, print_diff, visible
+from app.tui.shell import NO_CHECKS, AgentOSTerminal
 from app.workspaces.integration import GitIntegrationError, MainBranchProtectionError
 from app.workspaces.locks import WorkspaceLockManager
 from app.workspaces.ownership import FileOwnershipManager
@@ -87,6 +138,13 @@ graph_app = typer.Typer(help="Local LadybugDB project knowledge graph")
 memory_app = typer.Typer(help="Persistent local Markdown memory and proposals")
 context_app = typer.Typer(help="Token-bounded session bootstrap context inspection")
 credentials_app = typer.Typer(help="Secure OS Keychain credential status (no secrets printed)")
+tools_app = typer.Typer(help="Universal ToolRegistry and MCP catalog inspection")
+verification_approvals_app = typer.Typer(
+    help="Inspect, explicitly approve, or revoke verification-command execution approvals"
+)
+db_app = typer.Typer(help="Canonical database inspection and explicit legacy import")
+state_app = typer.Typer(help="External project runtime state and explicit legacy migration")
+policy_app = typer.Typer(help="Durable AgentOS security policy inspection and updates")
 app.add_typer(providers_app, name="providers")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(tasks_app, name="tasks")
@@ -101,99 +159,563 @@ app.add_typer(graph_app, name="graph")
 app.add_typer(memory_app, name="memory")
 app.add_typer(context_app, name="context")
 app.add_typer(credentials_app, name="credentials")
+app.add_typer(tools_app, name="tools")
+app.add_typer(verification_approvals_app, name="verification-approvals")
+app.add_typer(db_app, name="db")
+app.add_typer(state_app, name="state")
+app.add_typer(policy_app, name="policy")
 
-console = Console()
+console = make_console()
+
+_DEFAULT_SESSION_LOCAL = SessionLocal
+_CLI_DATABASE_OVERRIDE: str | None = None
+_CLI_PROJECT: str | None = None
+_OPEN_CLI_RESOURCES: list[tuple[Session, object | None]] = []
 
 
-def db() -> Session:
-    Base.metadata.create_all(bind=engine)
-    return SessionLocal()
+def _say(message: str, *, style: str = "") -> None:
+    """Print text literally and unwrapped, so names and commands are never altered."""
+    console.print(Text(visible(message), style=style), soft_wrap=True)
 
 
-def ensure_project(session: Session, objective: str) -> Project:
-    project = session.query(Project).first()
+def _fail(message: object, *, code: int = 1) -> NoReturn:
+    _say(SecretRedactor().redact_text(str(message)), style="red")
+    raise typer.Exit(code=code)
+
+
+def _table(title: str, *columns: str) -> Table:
+    """A table that stays readable at 80 columns: long text wraps, the first column never does."""
+    table = Table(title=title, title_justify="left")
+    for index, column in enumerate(columns):
+        table.add_column(column, no_wrap=index == 0, overflow="fold")
+    return table
+
+
+def _find(session: Session, model: Any, text: str, label: str) -> Any:
+    """Look a record up by its full ID or an unambiguous start of it, in this project only."""
+    try:
+        row = resolve_record(session, model, text, label=label)
+    except IdLookupError as exc:
+        _fail(exc)
+    owner = _project_of(session, row)
+    if owner is not None:
+        project = find_project(session, _project_root())
+        if project is None or project.id != owner:
+            _fail(
+                f"That {label} belongs to another project. Go to its folder, or name it: "
+                "agentos --project <folder> ..."
+            )
+    return row
+
+
+def _project_of(session: Session, row: Any) -> str | None:
+    """The project a record belongs to, or ``None`` for records that no project owns."""
+    owner = getattr(row, "project_id", None)
+    task_id = getattr(row, "task_id", None)
+    if owner is None and task_id:
+        task = session.get(Task, task_id)
+        owner = task.project_id if task is not None else None
+    if owner is None and getattr(row, "canonical_repo_root", None):
+        for project in session.query(Project):
+            places = (Path(project.root_path), resolve_project_state_dir(project.id))
+            if any(Path(row.canonical_repo_root).is_relative_to(place) for place in places):
+                return project.id
+    return owner
+
+
+def _only_here(session: Session, rows: list[Any], everywhere: bool) -> list[Any]:
+    """Leave out what belongs to other projects, unless they were asked for."""
+    if everywhere:
+        return rows
+    project = find_project(session, _project_root())
+    here = project.id if project is not None else None
+    return [row for row in rows if _project_of(session, row) in {here, None} and here is not None]
+
+
+# Names of records as the log writes them: "task_id": "<id>".
+_RECORD_ID = re.compile(r'"(?:task|workspace|session|proposal|project)_id": ?"([0-9a-f-]{36})"')
+_EVERYWHERE = typer.Option(False, "--all-projects", help="Also show other projects")
+
+
+def _project_root() -> Path:
+    return canonical_project_root(_CLI_PROJECT or Path.cwd())
+
+
+def _current_project(session: Session) -> Project:
+    """The project of the current folder or --project; fails if it has never been used."""
+    project = find_project(session, _project_root())
     if project is None:
-        project = Project(
-            name="Local AgentOS Project",
-            root_path=str(Path.cwd()),
-            default_branch="main",
-            project_summary=objective,
-        )
-        session.add(project)
-        session.commit()
-        session.refresh(project)
+        _fail(f'No AgentOS project exists for {_project_root()}. Start with: agentos run "..."')
     return project
 
 
-async def approve_workspace_write(approval: Approval, _params: dict[str, object]) -> bool:
-    if not console.is_terminal:
-        return False
-    console.print(f"Provider requests one-time file access: {approval.action_description}")
+def _close_cli_resources() -> None:
+    """Guarantee all CLI-opened SQLAlchemy sessions and transient engines close cleanly."""
+    while _OPEN_CLI_RESOURCES:
+        sess, eng = _OPEN_CLI_RESOURCES.pop()
+        try:
+            sess.close()
+        finally:
+            if eng is not None:
+                dispose = getattr(eng, "dispose", None)
+                if callable(dispose):
+                    dispose()
+
+
+def db() -> Session:
+    # Preserve explicit test-injected engine/SessionLocal monkeypatches.
+    if _CLI_DATABASE_OVERRIDE is None and SessionLocal is not _DEFAULT_SESSION_LOCAL:
+        session = SessionLocal()
+        _OPEN_CLI_RESOURCES.append((session, None))
+        return session
+
     try:
-        return typer.confirm(f"Approve {approval.id}?", default=False)
-    except (EOFError, OSError):
-        return False
+        url, db_path = resolve_database_url(cli_database=_CLI_DATABASE_OVERRIDE)
+    except DatabaseConfigError as exc:
+        console.print(f"[red]Database configuration error ({exc.reason_code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    # Refuse to silently overwrite an existing non-SQLite or corrupt file.
+    if db_path is not None and db_path.exists():
+        import sqlite3
+
+        from app.database.import_service import _is_sqlite_file
+
+        if not _is_sqlite_file(db_path):
+            console.print(
+                f"[red]SOURCE_NOT_SQLITE:[/red] Existing path is not a SQLite database: {db_path}"
+            )
+            raise typer.Exit(code=2)
+        try:
+            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+            row = con.execute("PRAGMA integrity_check").fetchone()
+            con.close()
+        except sqlite3.DatabaseError as exc:
+            console.print(
+                f"[red]SOURCE_DB_CORRUPT:[/red] Existing database could not be opened: "
+                f"{type(exc).__name__}"
+            )
+            raise typer.Exit(code=2) from None
+        if not row or str(row[0]).lower() != "ok":
+            console.print(
+                f"[red]SOURCE_DB_CORRUPT:[/red] Existing database failed integrity_check: {row}"
+            )
+            raise typer.Exit(code=2)
+
+    target_engine = create_agentos_engine(cli_database=_CLI_DATABASE_OVERRIDE)
+    try:
+        if db_path is not None and (not db_path.exists() or db_path.stat().st_size == 0):
+            console.print(
+                "[red]DATABASE_NOT_INITIALIZED:[/red] run `agentos setup` "
+                "to create the database (or `agentos db upgrade`)."
+            )
+            raise typer.Exit(code=2)
+        if db_path is not None:
+            found = current_revision(db_path)
+            if found is not None and found != SCHEMA_REVISION:
+                _fail(
+                    f"DATABASE_UPGRADE_REQUIRED: this database has schema {found}, and this "
+                    f"version of AgentOS needs {SCHEMA_REVISION}. Run `agentos db upgrade`; it "
+                    "makes a backup first.",
+                    code=2,
+                )
+        session = create_session_factory(target_engine)()
+    except typer.Exit:
+        target_engine.dispose()
+        raise
+    except Exception:
+        target_engine.dispose()
+        raise
+    _OPEN_CLI_RESOURCES.append((session, target_engine))
+    _ = url
+    return session
+
+
+@db_app.command("upgrade")
+def db_upgrade() -> None:
+    """Bring the database to this version's schema, after a verified backup."""
+    _upgrade_database()
+
+
+def _upgrade_database() -> None:
+    try:
+        url, path = resolve_database_url(cli_database=_CLI_DATABASE_OVERRIDE)
+        if path is None:
+            _fail("An in-memory database cannot be upgraded.", code=2)
+        result = upgrade_database(url, path)
+    except DatabaseConfigError as exc:
+        _fail(f"Database configuration error ({exc.reason_code}): {exc}", code=2)
+    except DatabaseUpgradeError as exc:
+        _fail(f"DATABASE_UPGRADE_FAILED ({exc.reason_code}): {exc}", code=2)
+    if result.backup_path is not None:
+        _say(f"Pre-upgrade backup: {result.backup_path}")
+        if result.previous_revision != result.revision:
+            _say(f"To go back: agentos db restore '{result.backup_path}' --confirm")
+    _say(f"Database upgraded to head: {result.path} (schema {result.revision})", style="green")
+
+
+@db_app.command("import")
+def db_import(
+    source: Annotated[
+        Path,
+        typer.Option("--source", help="Path to the legacy SQLite database to import."),
+    ],
+    destination: Annotated[
+        Path | None,
+        typer.Option(
+            "--destination",
+            help="Explicit destination SQLite path (defaults to canonical AppPaths database).",
+        ),
+    ] = None,
+    replace: Annotated[
+        bool,
+        typer.Option(
+            "--replace",
+            help="Explicitly replace an existing destination after creating a verified backup.",
+        ),
+    ] = False,
+) -> None:
+    """Explicitly import a legacy SQLite database into AgentOS (backup-first and atomic)."""
+    try:
+        result = DatabaseImportService().import_database(
+            source,
+            destination=destination,
+            replace=replace,
+        )
+    except DatabaseImportError as exc:
+        console.print(f"[red]Database import failed ({exc.reason_code}): {exc}[/red]")
+        if exc.details.get("conflicts"):
+            console.print(f"[yellow]Conflicts: {exc.details['conflicts']}[/yellow]")
+        raise typer.Exit(code=2) from None
+
+    table = Table(title="AgentOS Database Import Summary")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("source", result.source_path)
+    table.add_row("source_sha256", result.source_sha256)
+    table.add_row("destination", result.destination_path)
+    table.add_row("destination_sha256", result.destination_sha256)
+    table.add_row("backup_path", result.backup_path or "none")
+    table.add_row("backup_sha256", result.backup_sha256 or "none")
+    table.add_row("source_alembic_revision", result.source_alembic_revision or "none")
+    table.add_row("destination_alembic_revision", result.destination_alembic_revision or "none")
+    table.add_row("tables", str(result.destination_table_count))
+    table.add_row("integrity_check", result.integrity_check)
+    table.add_row("replaced_existing", str(result.replaced_existing))
+    table.add_row("conflicts", ", ".join(result.conflicts) if result.conflicts else "none")
+    console.print(table)
+
+
+def _database_path() -> Path:
+    """The database every command works on: --database, then the environment, then app data."""
+    try:
+        _url, path = resolve_database_url(cli_database=_CLI_DATABASE_OVERRIDE)
+    except DatabaseConfigError as exc:
+        _fail(f"Database configuration error ({exc.reason_code}): {exc}", code=2)
+    if path is None:
+        _fail("An in-memory database has no file.", code=2)
+    return path
+
+
+@db_app.command("backup")
+def db_backup() -> None:
+    """Create and verify a restrictive online SQLite backup snapshot."""
+    from app.database.backup import DatabaseBackupError, DatabaseBackupService
+
+    try:
+        result = DatabaseBackupService().backup(_database_path())
+    except DatabaseBackupError as exc:
+        console.print(f"[red]Database backup failed ({exc.reason_code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+    table = Table(title="AgentOS Database Backup")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("path", str(result.path))
+    table.add_row("sha256", result.sha256)
+    table.add_row("integrity_check", result.integrity_check)
+    table.add_row("tables", str(result.tables))
+    table.add_row("rows", str(result.rows))
+    console.print(table)
+
+
+@db_app.command("restore")
+def db_restore(
+    backup: Annotated[Path, typer.Argument(help="Verified AgentOS backup file.")],
+    confirm: Annotated[
+        bool,
+        typer.Option(
+            "--confirm", help="Required: replace the canonical database after preserving a backup."
+        ),
+    ] = False,
+) -> None:
+    """Restore a verified backup after explicit confirmation and current-DB backup."""
+    if not confirm:
+        console.print(
+            "[red]RESTORE_CONFIRMATION_REQUIRED:[/red] rerun with --confirm "
+            "after stopping AgentOS processes."
+        )
+        raise typer.Exit(code=2)
+    from app.database.backup import DatabaseBackupError, DatabaseBackupService
+
+    try:
+        result = DatabaseBackupService().restore(backup, destination=_database_path())
+    except DatabaseBackupError as exc:
+        console.print(f"[red]Database restore failed ({exc.reason_code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+    console.print(
+        f"Restored {result.path}; integrity_check={result.integrity_check}; sha256={result.sha256}"
+    )
+
+
+@state_app.command("migrate")
+def state_migrate(
+    project_id: Annotated[str, typer.Option("--project-id", help="Stable AgentOS project ID.")],
+    repo: Annotated[
+        Path, typer.Option("--repo", help="Repository root containing legacy .agentos/.")
+    ],
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview migration actions without writing files.")
+    ] = False,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="Explicitly overwrite differing destination files."),
+    ] = False,
+) -> None:
+    """Explicitly migrate legacy generated .agentos/ state to external AppPaths storage."""
+    from app.memory.state_migration import ProjectStateMigrationError, ProjectStateMigrationService
+    from app.paths import ProjectStatePathError
+
+    try:
+        result = ProjectStateMigrationService().migrate(
+            project_id=project_id,
+            repo_root=repo,
+            dry_run=dry_run,
+            overwrite=overwrite,
+        )
+    except (ProjectStateMigrationError, ProjectStatePathError) as exc:
+        console.print(f"[red]State migration failed ({exc.reason_code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    table = Table(title="AgentOS Project State Migration")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("project_id", result.project_id)
+    table.add_row("source_dir", result.source_dir)
+    table.add_row("destination_dir", result.destination_dir)
+    table.add_row("dry_run", str(result.dry_run))
+    table.add_row("backup_path", result.backup_path or "none")
+    table.add_row("backup_sha256", result.backup_sha256 or "none")
+    table.add_row("copied_files", str(len(result.copied_files)))
+    table.add_row("skipped_identical", str(len(result.skipped_identical)))
+    table.add_row("conflicts", ", ".join(result.conflicts) if result.conflicts else "none")
+    table.add_row(
+        "preserved_user_files",
+        ", ".join(result.preserved_user_files) if result.preserved_user_files else "none",
+    )
+    console.print(table)
+
+
+@policy_app.command("show")
+def policy_show() -> None:
+    """Display the effective durable AgentOS security policy (fail-closed defaults)."""
+    from app.security.policy_service import PolicyService
+
+    svc = PolicyService()
+    cfg, warn = svc.load_with_status()
+    table = Table(title="AgentOS Security Policy")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("policy_path", str(svc.policy_path))
+    table.add_row("schema_version", str(cfg.schema_version))
+    table.add_row("routing_mode", cfg.routing_mode)
+    table.add_row(
+        "routing_source",
+        "policy.json" if (svc.policy_path.exists() and warn is None) else "default_fail_closed",
+    )
+    table.add_row("allow_paid_api", str(cfg.allow_paid_api))
+    table.add_row("permission_mode", cfg.permission_mode)
+    table.add_row("verification_default_deny", str(cfg.verification_default_deny))
+    table.add_row("require_shell_approval", f"{cfg.require_shell_approval} (immutable Stage 0)")
+    table.add_row(
+        "require_protected_action_approval",
+        f"{cfg.require_protected_action_approval} (immutable Stage 0)",
+    )
+    table.add_row("status", warn or "ok")
+    console.print(table)
+
+
+@policy_app.command("set")
+def policy_set(
+    permission_mode: Annotated[
+        str | None, typer.Option("--permission-mode", help="READ_ONLY, PLAN, ASK, or AUTO_EDIT.")
+    ] = None,
+    routing_mode: Annotated[
+        str | None, typer.Option("--routing-mode", help="FREE_ONLY or LOCAL_ONLY.")
+    ] = None,
+    confirm: Annotated[
+        bool,
+        typer.Option("--confirm", help="Confirm authority-widening policy changes."),
+    ] = False,
+) -> None:
+    """Atomically update durable AgentOS security policy (immutable Stage 0 gates stay locked)."""
+    from pydantic import ValidationError
+
+    from app.security.policy_config import (
+        PolicyConfig,
+        PolicyConfigError,
+        is_authority_widening,
+    )
+    from app.security.policy_service import PolicyService
+    from app.tui.prompt import TerminalPromptDriver
+
+    svc = PolicyService()
+    current, _warn = svc.load_with_status()
+    updates: dict[str, object] = {}
+    if permission_mode is not None:
+        updates["permission_mode"] = permission_mode.upper()
+    if routing_mode is not None:
+        updates["routing_mode"] = routing_mode.upper()
+
+    try:
+        proposed = PolicyConfig.model_validate({**current.model_dump(), **updates})
+    except (PolicyConfigError, ValidationError) as exc:
+        code = getattr(exc, "reason_code", "POLICY_CONFIG_INVALID")
+        console.print(f"[red]Policy update rejected ({code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    confirmed = confirm
+    if is_authority_widening(current, proposed) and not confirmed:
+        confirmed = TerminalPromptDriver().confirm_ask(
+            f"Widen security policy (permission={proposed.permission_mode}, "
+            f"routing={proposed.routing_mode}, shell_approval={proposed.require_shell_approval}, "
+            f"protected_approval={proposed.require_protected_action_approval})?"
+        )
+        if not confirmed:
+            console.print(
+                "[red]POLICY_CHANGE_REQUIRES_CONFIRMATION: "
+                "Authority-widening policy change was not confirmed.[/red]"
+            )
+            raise typer.Exit(code=2)
+
+    try:
+        result = svc.save(proposed, confirmed=confirmed)
+    except PolicyConfigError as exc:
+        console.print(f"[red]Policy update failed ({exc.reason_code}): {exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    _say(
+        f"Policy updated: permission {result.policy.permission_mode}, "
+        f"routing {result.policy.routing_mode}",
+        style="green",
+    )
+
+
+def _terminal() -> AgentOSTerminal:
+    return AgentOSTerminal(db(), console=console, project_root=_project_root())
 
 
 @app.callback(invoke_without_command=True)
-def root_callback(ctx: typer.Context) -> None:
+def root_callback(
+    ctx: typer.Context,
+    project: str | None = typer.Option(
+        None, "--project", "-p", help="Project root path for the workspace"
+    ),
+    database: Annotated[
+        str | None,
+        typer.Option(
+            "--database",
+            help="Explicit SQLite database path or sqlite:/// URL override.",
+        ),
+    ] = None,
+) -> None:
+    global _CLI_DATABASE_OVERRIDE, _CLI_PROJECT
+    _CLI_DATABASE_OVERRIDE = database
+    _CLI_PROJECT = project
+    ctx.call_on_close(_close_cli_resources)
     if ctx.invoked_subcommand is None:
-        AgentOSTerminal(db(), console=console).run_loop()
+        _terminal().run_loop()
+
+
+@tools_app.callback(invoke_without_command=True)
+def tools_list_cb(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is None:
+        tools_list()
+
+
+@tools_app.command("list")
+def tools_list() -> None:
+    """List canonical tools available to MCP clients."""
+    from app.mcp.server import TOOL_REGISTRY
+
+    table = Table(title=f"AgentOS Tool Catalog ({len(TOOL_REGISTRY)} Antigravity MCP tools)")
+    table.add_column("Name")
+    table.add_column("Description")
+    for spec in sorted(TOOL_REGISTRY.values(), key=lambda s: s.name):
+        table.add_row(spec.name, spec.description)
+    console.print(table)
+
+
+@tools_app.command("inspect")
+def tools_inspect(name: str) -> None:
+    """Inspect a single MCP tool schema and description."""
+    from app.mcp.server import TOOL_REGISTRY
+
+    spec = TOOL_REGISTRY.get(name)
+    if spec is None:
+        console.print(f"[red]Unknown tool: {name}[/red]")
+        raise typer.Exit(code=2)
+    console.print(f"[bold]{spec.name}[/bold]: {spec.description}")
+    console.print(spec.schema.model_json_schema())
 
 
 @app.command()
 def run(
-    objective: str = typer.Argument(None, help="One-shot engineering objective"),
+    objective: str = typer.Argument(None, help="What to do, in your own words"),
     interactive: bool = typer.Option(
-        False, "--interactive", "-i", help="Start a persistent prompt"
+        False, "--interactive", "-i", help="Open the interactive terminal"
+    ),
+    agent: str | None = typer.Option(
+        None, "--agent", help="Coding agent for senior steps: antigravity, copilot or codex"
+    ),
+    scope: str | None = typer.Option(
+        None, "--scope", help="Files the task may change, for example src/,tests/"
+    ),
+    workflow: str | None = typer.Option(
+        None, "--workflow", help="Kind of work, if AgentOS picks the wrong one"
+    ),
+    mock: bool = typer.Option(
+        False, "--mock", help="Only show the steps. No agent runs and nothing is saved."
+    ),
+    senior_only: bool = typer.Option(
+        False, "--senior-only", help="Use no other workers, as a baseline for `usage compare`"
     ),
 ) -> None:
-    """Run an objective once, or enter the interactive terminal prompt."""
+    """Plan an objective and work on it until it needs your review."""
+    if objective and mock:
+        try:
+            steps = list(rehearse(objective, workflow))
+        except ValueError as exc:
+            _say(str(exc))
+            raise typer.Exit(code=2) from exc
+        for line in steps:
+            _say(f"[MOCK] {line}")
+        return
     if objective:
-        _run_objective(objective)
+        code = _terminal().run_objective(
+            objective, agent=agent, scope=scope, workflow_id=workflow, senior_only=senior_only
+        )
+        if code:
+            raise typer.Exit(code=code)
         return
     if interactive:
-        _interactive_prompt()
+        _terminal().run_loop()
         return
     typer.echo('Usage: agentos run "<objective>"  OR  agentos run --interactive')
 
 
-def _run_objective(objective: str) -> None:
-    session = db()
-    project = ensure_project(session, objective)
-    ProviderRegistry(session).ensure_mock_providers()
-
-    plan = PlannerService(session).create_plan(objective)
-    tasks = PlannerService(session).persist(project, plan)
-
-    console.print(f"[bold]Plan[/bold]: {len(tasks)} tasks")
-    for planned in plan.tasks:
-        dependencies = ", ".join(planned.dependencies) or "none"
-        console.print(f"  {planned.id} {planned.name} (depends on: {dependencies})")
-
-    results = asyncio.run(
-        DAGScheduler(session, provider_types={"mock-a", "mock-b"}).run(project.id)
-    )
-    for result in results:
-        if result:
-            console.print(f"[green]●[/green] {result}")
-
-
-def _interactive_prompt() -> None:
-    console.print("AgentOS interactive mode. Type 'exit' to quit.")
-    while True:
-        try:
-            objective = console.input("[bold cyan]agentos>[/bold cyan] ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if objective.lower() in {"exit", "quit"}:
-            break
-        if objective:
-            _run_objective(objective)
-
-
 @app.command()
 def status() -> None:
+    """Count what AgentOS has recorded."""
     session = db()
     table = Table(title="AgentOS Status")
     table.add_column("Metric")
@@ -207,6 +729,7 @@ def status() -> None:
 
 @providers_app.command("status")
 def providers_status() -> None:
+    """Show the installed coding agents and save what was found."""
     session = db()
     registry = ProviderRegistry(session)
     discoveries = asyncio.run(discover_providers())
@@ -234,11 +757,12 @@ def providers_status() -> None:
 @providers_app.callback(invoke_without_command=True)
 def providers_list(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand is None:
-        providers_status()
+        providers_list_cmd()
 
 
 @providers_app.command("discover")
 def providers_discover() -> None:
+    """Show where each coding agent is installed and its version."""
     session = db()
     discoveries = asyncio.run(discover_providers())
     registry = ProviderRegistry(session)
@@ -264,6 +788,7 @@ def providers_discover() -> None:
 
 @providers_app.command("usage")
 def providers_usage(provider: str | None = None) -> None:
+    """Explain what is known about remaining quota."""
     if provider:
         console.print(f"[yellow]{provider}: quota information unavailable[/yellow]")
         return
@@ -275,7 +800,8 @@ def providers_usage(provider: str | None = None) -> None:
 
 @providers_app.command("doctor")
 def providers_doctor() -> None:
-    discoveries = asyncio.run(discover_providers())
+    """Check coding agents, including a live Copilot sign-in check on your account."""
+    discoveries = asyncio.run(discover_providers(check_auth=True))
     table = Table(title="Provider Doctor")
     table.add_column("Provider")
     table.add_column("Installed")
@@ -303,6 +829,7 @@ def providers_test(
     real: bool = typer.Option(False, "--real", help="Opt in to a real provider smoke turn"),
     cwd: str = typer.Option(None, "--cwd", help="Disposable repository or worktree path"),
 ) -> None:
+    """Check providers; --real sends one harmless prompt to a coding agent."""
     if real:
         if not provider:
             console.print("[red]Pass a coding-agent provider ID with --real.[/red]")
@@ -328,6 +855,7 @@ def providers_test(
                 {
                     "agentos_session_id": agentos_session_id,
                     "cwd": cwd or str(Path.cwd()),
+                    "permission_mode": "READ_ONLY",
                 }
             )
             result = await provider_adapter.send_message(
@@ -343,7 +871,10 @@ def providers_test(
                 "output": result.output,
             }
 
-        smoke_result = asyncio.run(real_smoke())
+        try:
+            smoke_result = asyncio.run(real_smoke())
+        except Exception as exc:
+            _fail(f"{provider} did not answer: {exc}")
         console.print(f"AgentOS session: {smoke_result['agentos_session_id']}")
         console.print(f"Provider session: {smoke_result['provider_session_id']}")
         console.print(f"Output: {smoke_result['output']}")
@@ -364,38 +895,33 @@ def providers_test(
 
 @app.command()
 def agents() -> None:
+    """List the roles agents can take."""
     session = db()
-    table = Table(title="Agents")
-    table.add_column("ID")
-    table.add_column("Role")
-    table.add_column("Enabled")
+    table = _table("Agents", "Agent", "Role", "Enabled")
     for agent in session.query(Agent).all():
-        table.add_row(agent.id, agent.logical_role, str(agent.enabled))
+        table.add_row(short_id(agent.id), agent.logical_role, "yes" if agent.enabled else "no")
     console.print(table)
 
 
 @sessions_app.callback(invoke_without_command=True)
-def sessions_list(ctx: typer.Context) -> None:
+def sessions_list(ctx: typer.Context, all_projects: bool = _EVERYWHERE) -> None:
     if ctx.invoked_subcommand is not None:
         return
     session = db()
-    table = Table(title="Sessions")
-    table.add_column("AgentOS ID")
-    table.add_column("Provider Session ID")
-    table.add_column("Status")
-    for provider_session in session.query(SessionRow).all():
+    table = _table("Sessions", "Session", "Status", "Task", "Agent's own ID")
+    rows = session.query(SessionRow).order_by(SessionRow.created_at.desc()).all()
+    for row in _only_here(session, rows, all_projects):
         table.add_row(
-            provider_session.id, provider_session.provider_session_id or "", provider_session.status
+            short_id(row.id), row.status, short_id(row.task_id), row.provider_session_id or ""
         )
     console.print(table)
 
 
 @sessions_app.command("inspect")
 def sessions_inspect(session_id: str) -> None:
+    """Show a session and its turns."""
     session = db()
-    provider_session = session.get(SessionRow, session_id)
-    if provider_session is None:
-        raise typer.Exit(code=1)
+    provider_session = _find(session, SessionRow, session_id, "session")
     table = Table(title="Provider Session")
     table.add_column("Field")
     table.add_column("Value")
@@ -425,159 +951,80 @@ def sessions_inspect(session_id: str) -> None:
 
 @sessions_app.command("attach")
 def sessions_attach(session_id: str) -> None:
+    """Not available: agents run inside AgentOS and cannot be joined."""
     console.print(f"[yellow]No live attachment available[/yellow] for {session_id}.")
 
 
 @sessions_app.command("message")
 def sessions_message(from_session_id: str, to_session_id: str, message: str) -> None:
+    """Send a message from one session to another."""
     session = db()
-    sender = session.get(SessionRow, from_session_id)
-    recipient = session.get(SessionRow, to_session_id)
-    if sender is None or recipient is None:
-        raise typer.Exit(code=1)
+    sender = _find(session, SessionRow, from_session_id, "session")
+    recipient = _find(session, SessionRow, to_session_id, "session")
+    task = session.get(Task, recipient.task_id) if recipient.task_id else None
+    if task is None or task.status in {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}:
+        _fail("The task of that session is finished, so no agent would read the message.")
     stored = MessageService(session).send(
         project_id=sender.project_id,
         task_id=sender.task_id,
-        from_session_id=from_session_id,
-        to_session_id=to_session_id,
+        from_session_id=sender.id,
+        to_session_id=recipient.id,
         message_type="dependency_request",
         payload={"requirement": message},
     )
-    try:
-        response = asyncio.run(
-            MessageService(session).deliver(stored.id, provider_manager=ProviderManager())
-        )
-    except Exception as exc:
-        console.print(f"[red]Message delivery failed[/red]: {exc}")
-        raise typer.Exit(code=1) from exc
-    console.print(
-        f"Delivered message {stored.id}; response {response.id if response else 'blocked'}"
+    _say(
+        f"Message {short_id(stored.id)} is saved. The agent of that session gets it with its "
+        "next turn."
     )
-
-
-@sessions_app.command("deliver-pending")
-def sessions_deliver_pending(limit: int = 100) -> None:
-    session = db()
-    summary = asyncio.run(
-        MessageService(session).deliver_pending(
-            provider_manager=ProviderManager(),
-            limit=limit,
-        )
-    )
-    console.print(
-        "Message queue: "
-        f"{len(summary['delivered'])} delivered, "
-        f"{len(summary['blocked'])} blocked, "
-        f"{len(summary['failed'])} failed"
-    )
-    if summary["failed"]:
-        raise typer.Exit(code=1)
 
 
 @tasks_app.callback(invoke_without_command=True)
-def tasks_list(ctx: typer.Context) -> None:
+def tasks_list(ctx: typer.Context, all_projects: bool = _EVERYWHERE) -> None:
     if ctx.invoked_subcommand is not None:
         return
     session = db()
-    table = Table(title="Tasks")
-    table.add_column("Task ID")
-    table.add_column("Name")
-    table.add_column("Status")
-    for task in session.query(Task).all():
-        table.add_row(task.id, task.name, task.status)
+    project = find_project(session, _project_root())
+    rows = session.query(Task).order_by(Task.created_at.asc()).all()
+    here = project.name if project is not None else "none here"
+    table = _table(f"Tasks ({'all projects' if all_projects else here})", "Task", "Status", "Name")
+    for task in _only_here(session, rows, all_projects):
+        table.add_row(short_id(task.id), task.status, Text(task.name))
     console.print(table)
 
 
 @tasks_app.command("plan")
 def tasks_plan(objective: str) -> None:
-    session = db()
-    project = ensure_project(session, objective)
-    ProviderRegistry(session).ensure_mock_providers()
-    plan = PlannerService(session).create_plan(objective)
-    tasks = PlannerService(session).persist(project, plan)
-
-    table = Table(title="Engineering Plan")
-    table.add_column("ID")
-    table.add_column("Task")
-    table.add_column("Role")
-    table.add_column("Depends On")
-    table.add_column("Priority")
-    for planned, _task in zip(plan.tasks, tasks, strict=True):
-        table.add_row(
-            planned.id,
-            planned.name,
-            planned.role,
-            ", ".join(planned.dependencies) or "none",
-            str(planned.priority),
-        )
-    console.print(table)
-    console.print(f"Persisted project {project.id} with {len(tasks)} tasks")
+    """Break an objective into tasks without running any."""
+    _terminal().handle_line(f"/plan {objective}")
 
 
 @tasks_app.command("execute")
 def tasks_execute(
-    task_id: str | None = None,
-    real: bool = typer.Option(False, "--real", help="Use discovered real provider adapters"),
+    task_id: str | None = typer.Argument(None, help="Task to run; the next ready one if omitted"),
     provider: str | None = typer.Option(
-        None, "--provider", help="Provider type, required with --real"
+        None, "--provider", help="Coding agent: antigravity, copilot or codex"
     ),
+    scope: str | None = typer.Option(None, "--scope", help="Files the task may change"),
+    senior: bool = typer.Option(
+        False, "--senior", help="Skip free models; also asks again after a free model answered"
+    ),
+    real: bool = typer.Option(False, "--real", hidden=True, help="Kept for older scripts"),
 ) -> None:
-    session = db()
-    project = session.query(Project).first()
-    if project is None:
-        console.print("[red]No project plan found[/red]")
-        raise typer.Exit(code=1)
-
-    if task_id:
-        task = session.get(Task, task_id)
-        if task is None:
-            console.print("[red]Task not found[/red]")
-            raise typer.Exit(code=1)
-        project_id = task.project_id
-    else:
-        project_id = project.id
-
-    if not real and provider:
-        console.print("[red]--provider requires --real[/red]")
-        raise typer.Exit(code=2)
-
-    if not real:
-        ProviderRegistry(session).ensure_mock_providers()
-        provider_types = {"mock-a", "mock-b"}
-    else:
-        if not provider:
-            console.print(
-                "[red]Choose a provider explicitly with --provider when using --real[/red]"
-            )
-            raise typer.Exit(code=2)
-        discoveries = asyncio.run(discover_providers())
-        registry = ProviderRegistry(session)
-        discovered_types: set[str] = set()
-        for discovery in discoveries:
-            registry.upsert_discovered(discovery)
-            discovered_types.add(discovery.provider_type)
-        session.commit()
-        if provider not in discovered_types:
-            console.print(f"[red]Provider not discovered: {provider}[/red]")
-            raise typer.Exit(code=2)
-        provider_types = {provider}
-    results = asyncio.run(
-        DAGScheduler(
-            session,
-            provider_types=provider_types,
-            permission_approver=approve_workspace_write if real else None,
-        ).run(project_id)
-    )
-    console.print(f"Executed {len(results)} task(s) in project {project_id}")
+    """Run one task: the free model layer first where it suits, else a coding agent."""
+    _ = real
+    terminal = _terminal()
+    if terminal.project is None:
+        _current_project(terminal.db)
+    code = terminal.run_next(agent=provider, task_text=task_id, scope=scope, senior=senior)
+    if code:
+        raise typer.Exit(code=code)
 
 
 @tasks_app.command("inspect")
 def tasks_inspect(task_id: str) -> None:
+    """Show a task and its history."""
     session = db()
-    task = session.get(Task, task_id)
-    if task is None:
-        console.print("[red]Task not found[/red]")
-        raise typer.Exit(code=1)
+    task = _find(session, Task, task_id, "task")
 
     table = Table(title=f"Task {task.id}")
     table.add_column("Field")
@@ -614,8 +1061,9 @@ def tasks_inspect(task_id: str) -> None:
 
 @tasks_app.command("graph")
 def tasks_graph(mermaid: bool = typer.Option(False, "--mermaid")) -> None:
+    """Show tasks and what each one waits for."""
     session = db()
-    project = session.query(Project).first()
+    project = find_project(session, _project_root())
     if project is None:
         console.print("[yellow]No task graph[/yellow]")
         return
@@ -624,20 +1072,11 @@ def tasks_graph(mermaid: bool = typer.Option(False, "--mermaid")) -> None:
     scheduler.validate_project_graph(project.id)
     rows = scheduler.graph_rows(project.id)
 
-    table = Table(title="Task Dependency Graph")
-    table.add_column("Task")
-    table.add_column("Name")
-    table.add_column("Status")
-    table.add_column("Depends On")
+    table = _table("Task Dependency Graph", "Task", "Status", "Name", "Waits for")
     for row in rows:
         task = row["task"]
-        dependencies = row["depends_on"]
-        table.add_row(
-            task.id,
-            task.name,
-            task.status,
-            ", ".join(dependencies) or "none",
-        )
+        waits = ", ".join(short_id(item) for item in row["depends_on"]) or "nothing"
+        table.add_row(short_id(task.id), task.status, Text(task.name), waits)
     console.print(table)
 
     if mermaid:
@@ -653,8 +1092,10 @@ def tasks_graph(mermaid: bool = typer.Option(False, "--mermaid")) -> None:
 
 @tasks_app.command("pause")
 def tasks_pause(task_id: str) -> None:
+    """Pause a running task."""
+    session = db()
     try:
-        task = DAGScheduler(db()).pause(task_id)
+        task = DAGScheduler(session).pause(_find(session, Task, task_id, "task").id)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
@@ -663,8 +1104,10 @@ def tasks_pause(task_id: str) -> None:
 
 @tasks_app.command("resume")
 def tasks_resume(task_id: str) -> None:
+    """Make a paused task ready again."""
+    session = db()
     try:
-        task = DAGScheduler(db()).resume(task_id)
+        task = DAGScheduler(session).resume(_find(session, Task, task_id, "task").id)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
@@ -673,8 +1116,10 @@ def tasks_resume(task_id: str) -> None:
 
 @tasks_app.command("cancel")
 def tasks_cancel(task_id: str) -> None:
+    """Cancel a task, also while it runs in another window."""
+    session = db()
     try:
-        task = DAGScheduler(db()).cancel(task_id)
+        task = DAGScheduler(session).cancel(_find(session, Task, task_id, "task").id)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
@@ -683,9 +1128,13 @@ def tasks_cancel(task_id: str) -> None:
 
 @tasks_app.command("retry")
 def tasks_retry(task_id: str) -> None:
+    """Make a failed task, or one whose change was not accepted, ready again."""
+    session = db()
     try:
-        task = DAGScheduler(db()).retry(task_id)
-    except ValueError as exc:
+        task = _find(session, Task, task_id, "task")
+        if reopen_for_correction(session, task) is None:
+            task = DAGScheduler(session).retry(task.id)
+    except (ValueError, RuntimeError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
     console.print(f"Task {task.id}: {task.status}")
@@ -693,16 +1142,25 @@ def tasks_retry(task_id: str) -> None:
 
 @tasks_app.command("reassign")
 def tasks_reassign(task_id: str, provider_id: str) -> None:
+    """Set the coding agent for a task."""
     session = db()
-    task = session.get(Task, task_id)
-    provider = session.get(Provider, provider_id)
-    if task is None or provider is None:
-        console.print("[red]Task or provider not found[/red]")
-        raise typer.Exit(code=1)
+    task = _find(session, Task, task_id, "task")
+    provider = session.query(Provider).filter(Provider.provider_type == provider_id).first()
+    provider = provider or _find(session, Provider, provider_id, "provider")
     task.assigned_provider_id = provider.id
     session.add(task)
     session.commit()
     console.print(f"Task {task.id} reassigned to {provider.display_name}")
+
+
+def _print_ownership(title: str, records: list) -> None:
+    table = _table(title, "Task", "Access", "Path", "Status")
+    for row in records:
+        status = row.status + (f" until {row.expires_at:%Y-%m-%d %H:%M}" if row.expires_at else "")
+        table.add_row(
+            short_id(row.task_id), row.access_mode, Text(row.normalized_path or "./"), status
+        )
+    console.print(table)
 
 
 @tasks_app.command("ownership")
@@ -710,7 +1168,9 @@ def tasks_ownership(
     task_id: str,
     include_inactive: bool = typer.Option(False, "--all", help="Include released/expired records"),
 ) -> None:
+    """Show which files a task may use."""
     session = db()
+    task_id = _find(session, Task, task_id, "task").id
     try:
         records = FileOwnershipManager(session).inspect_task(
             task_id, include_inactive=include_inactive
@@ -719,50 +1179,40 @@ def tasks_ownership(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
-    table = Table(title=f"File Ownership for Task {task_id}")
-    table.add_column("ID")
-    table.add_column("Workspace")
-    table.add_column("Mode")
-    table.add_column("Kind")
-    table.add_column("Path")
-    table.add_column("Status")
-    table.add_column("Expires")
-    for row in records:
-        table.add_row(
-            row.id,
-            row.workspace_id,
-            row.access_mode,
-            row.entry_kind,
-            row.normalized_path or "./",
-            row.status,
-            row.expires_at.isoformat() if row.expires_at else "",
-        )
-    console.print(table)
+    _print_ownership(f"Files task {short_id(task_id)} may use", records)
 
 
 @workspaces_app.callback(invoke_without_command=True)
-def workspaces_list(ctx: typer.Context) -> None:
+def workspaces_list(ctx: typer.Context, all_projects: bool = _EVERYWHERE) -> None:
     if ctx.invoked_subcommand is not None:
         return
     session = db()
-    table = Table(title="Workspaces")
-    table.add_column("Workspace ID")
-    table.add_column("Project")
-    table.add_column("Task")
-    table.add_column("Branch")
-    table.add_column("Status")
-    for ws in session.query(Workspace).order_by(Workspace.created_at.desc()).all():
-        table.add_row(ws.id, ws.project_id, ws.task_id or "", ws.branch_name, ws.status)
+    table = _table("Workspaces", "Workspace", "Status", "Task", "Branch")
+    rows = session.query(Workspace).order_by(Workspace.created_at.desc()).all()
+    for ws in _only_here(session, rows, all_projects):
+        table.add_row(short_id(ws.id), ws.status, short_id(ws.task_id), Text(ws.branch_name))
+    console.print(table)
+
+
+def _print_locks(title: str, locks: list) -> None:
+    table = _table(title, "Lock", "State", "Task", "Type", "Path", "Expires")
+    for lock in locks:
+        table.add_row(
+            short_id(lock.id),
+            lock.lock_state,
+            short_id(lock.task_id),
+            lock.lock_type,
+            Text(lock.resource_path or "./"),
+            f"{lock.expires_at:%Y-%m-%d %H:%M}",
+        )
     console.print(table)
 
 
 @workspaces_app.command("inspect")
 def workspaces_inspect(workspace_id: str) -> None:
+    """Show a workspace and its locks."""
     session = db()
-    ws = session.get(Workspace, workspace_id)
-    if ws is None:
-        console.print("[red]Workspace not found[/red]")
-        raise typer.Exit(code=1)
+    ws = _find(session, Workspace, workspace_id, "workspace")
 
     table = Table(title=f"Workspace {ws.id}")
     table.add_column("Field")
@@ -777,51 +1227,22 @@ def workspaces_inspect(workspace_id: str) -> None:
     console.print(table)
 
     locks = WorkspaceLockManager(session).inspect_locks(workspace_id=ws.id)
-    lock_table = Table(title="Active Locks")
-    lock_table.add_column("Lock ID")
-    lock_table.add_column("Type")
-    lock_table.add_column("Resource")
-    lock_table.add_column("Expires")
-    for lock in locks:
-        lock_table.add_row(
-            lock.id,
-            lock.lock_type,
-            lock.resource_path or "./",
-            lock.expires_at.isoformat(),
-        )
-    console.print(lock_table)
+    _print_locks("Active Locks", locks)
 
 
 @workspaces_app.command("locks")
 def workspaces_locks(
     project_id: str | None = typer.Option(None, "--project", help="Filter by project ID"),
     include_inactive: bool = typer.Option(False, "--all", help="Include released/reclaimed locks"),
+    all_projects: bool = _EVERYWHERE,
 ) -> None:
+    """List file locks."""
     session = db()
     locks = WorkspaceLockManager(session).inspect_locks(
         project_id=project_id, include_inactive=include_inactive
     )
-    table = Table(title="Workspace Locks")
-    table.add_column("Lock ID")
-    table.add_column("Workspace")
-    table.add_column("Task")
-    table.add_column("Type")
-    table.add_column("Resource")
-    table.add_column("State")
-    table.add_column("PID")
-    table.add_column("Expires")
-    for lock in locks:
-        table.add_row(
-            lock.id,
-            lock.workspace_id,
-            lock.task_id,
-            lock.lock_type,
-            lock.resource_path or "./",
-            lock.lock_state,
-            str(lock.pid or ""),
-            lock.expires_at.isoformat(),
-        )
-    console.print(table)
+    everywhere = all_projects or project_id is not None
+    _print_locks("Workspace Locks", _only_here(session, locks, everywhere))
 
 
 @workspaces_app.command("ownership")
@@ -829,7 +1250,9 @@ def workspaces_ownership(
     workspace_id: str,
     include_inactive: bool = typer.Option(False, "--all", help="Include released/expired records"),
 ) -> None:
+    """Show which files a workspace may use."""
     session = db()
+    workspace_id = _find(session, Workspace, workspace_id, "workspace").id
     try:
         records = FileOwnershipManager(session).inspect_workspace(
             workspace_id, include_inactive=include_inactive
@@ -838,28 +1261,20 @@ def workspaces_ownership(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
-    table = Table(title=f"File Ownership for Workspace {workspace_id}")
-    table.add_column("ID")
-    table.add_column("Task")
-    table.add_column("Mode")
-    table.add_column("Kind")
-    table.add_column("Path")
-    table.add_column("Status")
-    table.add_column("Expires")
-    for row in records:
-        table.add_row(
-            row.id,
-            row.task_id,
-            row.access_mode,
-            row.entry_kind,
-            row.normalized_path or "./",
-            row.status,
-            row.expires_at.isoformat() if row.expires_at else "",
-        )
-    console.print(table)
+    _print_ownership(f"Files workspace {short_id(workspace_id)} may use", records)
 
 
-def _status_badge(status_value: str) -> str:
+@workspaces_app.command("gc")
+def workspaces_gc() -> None:
+    """Remove worktrees of finished tasks. Unmerged branches and unsaved changes are kept."""
+    session = db()
+    result = WorkspaceService(session).gc_worktrees(_current_project(session))
+    _say(f"Removed {len(result['cleaned'])} worktree(s), kept {len(result['skipped'])}.")
+    for branch in result["kept_branches"]:
+        _say(f"Kept branch {branch}: it has commits that are not merged.")
+
+
+def _status_badge(status_value: str) -> Text:
     colors = {
         "READY_FOR_REVIEW": "yellow",
         "APPROVED": "green",
@@ -870,43 +1285,38 @@ def _status_badge(status_value: str) -> str:
         "CANCELLED": "dim",
     }
     color = colors.get(status_value, "cyan")
-    return f"[{color}]{status_value}[/{color}]"
+    return Text(status_value, style=color)
 
 
 @integration_app.command("proposals")
 def integration_proposals(
     project_id: str | None = typer.Option(None, "--project", help="Filter by project ID"),
     status: str | None = typer.Option(None, "--status", help="Filter by proposal status"),
+    all_projects: bool = _EVERYWHERE,
 ) -> None:
+    """List proposals."""
     session = db()
     proposals = IntegrationProposalService(session).list_proposals(
         project_id=project_id, status=status
     )
-    table = Table(title="Integration Proposals")
-    table.add_column("Proposal ID")
-    table.add_column("Task")
-    table.add_column("Source Branch")
-    table.add_column("Target Branch")
-    table.add_column("Version")
-    table.add_column("Diff Hash")
-    table.add_column("Status")
-    for proposal in proposals:
+    table = _table("Integration Proposals", "Proposal", "Status", "Into", "Files")
+    for proposal in _only_here(session, proposals, all_projects or project_id is not None):
+        files = ", ".join((proposal.changed_files_json or [])[:4])
         table.add_row(
-            proposal.id,
-            proposal.task_id,
-            proposal.source_branch,
-            proposal.target_branch,
-            f"v{proposal.version}",
-            proposal.diff_hash[:12],
+            short_id(proposal.id),
             _status_badge(proposal.status),
+            Text(proposal.target_branch),
+            Text(files),
         )
     console.print(table)
 
 
 @integration_app.command("inspect")
 def integration_inspect(proposal_id: str) -> None:
+    """Show everything known about a proposal."""
     session = db()
     service = IntegrationProposalService(session)
+    proposal_id = _find(session, IntegrationProposal, proposal_id, "proposal").id
     try:
         summary = service.get_summary(proposal_id)
     except ValueError as exc:
@@ -953,14 +1363,41 @@ def integration_inspect(proposal_id: str) -> None:
 
 @integration_app.command("diff")
 def integration_diff(proposal_id: str) -> None:
+    """Show a proposal's changes exactly as they are."""
+    proposal = _find(db(), IntegrationProposal, proposal_id, "proposal")
+    print_diff(
+        console,
+        f"Proposal {proposal.id} (diff hash: {proposal.diff_hash})",
+        proposal.diff_text or "",
+        page=TerminalPromptDriver().is_interactive(),
+    )
+
+
+@integration_app.command("verify")
+def integration_verify(proposal_id: str) -> None:
+    """Run a proposal's checks again, for example after approving a command."""
     session = db()
+    proposal = _find(session, IntegrationProposal, proposal_id, "proposal")
+    human = "cli" if TerminalPromptDriver().is_interactive() else None
     try:
-        proposal = IntegrationProposalService(session).get_proposal(proposal_id)
-    except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(code=1) from None
-    console.print(f"[bold]Proposal {proposal.id}[/bold] (diff hash: {proposal.diff_hash})")
-    console.print(proposal.diff_text or "[dim]No diff content[/dim]")
+        proposal = IntegrationProposalService(session).refresh_proposal(
+            proposal.id, human_actor=human
+        )
+    except (ValueError, ProposalError, GitIntegrationError) as exc:
+        _fail(exc)
+    _say(f"Proposal {proposal.id}: {proposal.status}")
+    for check in (proposal.verification_json or {}).get("checks") or []:
+        _say(f"  {check['check_type']}: {check['status']}  {check['command']}")
+    if proposal.error_message:
+        _fail(proposal.error_message)
+    if (proposal.verification_json or {}).get("status") == "NOT_CONFIGURED":
+        _say(NO_CHECKS, style="yellow")
+
+
+def _require_terminal(action: str) -> None:
+    """Without a person at a terminal, silence must never count as a yes."""
+    if not TerminalPromptDriver().is_interactive():
+        _fail(f"Nobody can confirm this without a terminal. Add --yes to {action} it.", code=2)
 
 
 @integration_app.command("approve")
@@ -969,16 +1406,22 @@ def integration_approve(
     actor: str = typer.Option("cli", "--actor", help="Approver identity"),
     note: str = typer.Option("", "--note", help="Optional approval note"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Approve without interactive prompt"),
+    accept_unverified: bool = typer.Option(
+        False, "--accept-unverified", help="Approve even though no checks have passed"
+    ),
 ) -> None:
+    """Approve the exact current changes of a proposal."""
     session = db()
     service = IntegrationProposalService(session)
+    proposal_id = _find(session, IntegrationProposal, proposal_id, "proposal").id
     try:
         summary = service.get_summary(proposal_id)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
-    if not yes and console.is_terminal:
+    if not yes:
+        _require_terminal("approve")
         console.print(
             f"Approve {proposal_id}: {summary['source_branch']} -> {summary['target_branch']} "
             f"(v{summary['version']}, diff={str(summary['diff_hash'])[:12]})"
@@ -988,31 +1431,43 @@ def integration_approve(
             raise typer.Exit(code=1)
 
     try:
-        proposal = service.approve(proposal_id, actor=actor, note=note or None)
+        proposal = service.approve(
+            proposal_id, actor=actor, note=note or None, accept_unverified=accept_unverified
+        )
     except (ValueError, StaleProposalError, InvalidProposalTransitionError, ProposalError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
     console.print(
-        f"Proposal {proposal.id}: {_status_badge(proposal.status)} "
+        f"Proposal {proposal.id}: {proposal.status} "
         f"(bound diff={proposal.approved_diff_hash[:12] if proposal.approved_diff_hash else ''})"
     )
+    notice = review_notice(session, proposal)
+    if notice is not None:
+        text, review = notice
+        again = " --senior" if review.status == TaskStatus.COMPLETED.value else ""
+        _say(f"{text}: agentos tasks execute {review.id[:8]}{again}")
 
 
 @integration_app.command("reject")
 def integration_reject(
     proposal_id: str,
-    reason: str = typer.Option("Rejected by reviewer", "--reason", help="Rejection reason"),
+    what_is_wrong: str = typer.Argument(None, help="What the agent should correct"),
+    reason: str = typer.Option("The reviewer gave no reason", "--reason", help="The same"),
     actor: str = typer.Option("cli", "--actor", help="Reviewer identity"),
 ) -> None:
+    """Reject a proposal."""
     session = db()
     try:
         proposal = IntegrationProposalService(session).reject(
-            proposal_id, actor=actor, reason=reason
+            _find(session, IntegrationProposal, proposal_id, "proposal").id,
+            actor=actor,
+            reason=what_is_wrong or reason,
         )
     except (ValueError, InvalidProposalTransitionError, ProposalError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
-    console.print(f"Proposal {proposal.id}: {_status_badge(proposal.status)} ({reason})")
+    _say(f"Proposal {proposal.id}: {proposal.status} ({what_is_wrong or reason})")
+    _say(f"To have it corrected: agentos tasks execute {proposal.task_id[:8]}")
 
 
 @integration_app.command("apply")
@@ -1024,15 +1479,18 @@ def integration_apply(
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Apply without interactive prompt"),
 ) -> None:
+    """Merge an approved proposal into its target branch. Nothing is pushed."""
     session = db()
     service = IntegrationProposalService(session)
+    proposal_id = _find(session, IntegrationProposal, proposal_id, "proposal").id
     try:
         summary = service.get_summary(proposal_id)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
 
-    if not yes and console.is_terminal:
+    if not yes:
+        _require_terminal("apply")
         console.print(
             f"Apply {proposal_id}: merge {summary['source_branch']} -> {summary['target_branch']}"
         )
@@ -1053,81 +1511,44 @@ def integration_apply(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from None
     console.print(
-        f"Proposal {proposal.id}: {_status_badge(proposal.status)} "
+        f"Proposal {proposal.id}: {proposal.status} "
         f"(merge_commit={proposal.merge_commit})"
     )
 
 
-def _get_persisted_routing_mode(session: Session) -> RoutingMode:
-    latest = (
-        session.query(AuditLog)
-        .filter(AuditLog.action == "routing_mode_changed")
-        .order_by(AuditLog.created_at.desc())
-        .first()
-    )
-    if latest and isinstance(latest.metadata_json, dict):
-        raw = latest.metadata_json.get("mode")
-        if isinstance(raw, str):
-            try:
-                return RoutingMode(raw)
-            except ValueError:
-                pass
-    return InferenceConfig().default_mode
+def _routing_mode() -> RoutingMode:
+    """Read routing from the saved policy, the only source of policy."""
+    return RoutingMode(PolicyService().load().routing_mode.lower())
 
 
 @providers_app.command("configure")
 def providers_configure(provider: str) -> None:
     """Guide secure local configuration without printing or accepting secrets in chat."""
-    key = provider.lower()
-    if key == "groq":
-        console.print("[bold]Configure Groq Inference Provider[/bold]")
-        console.print("1. Install SDK: [cyan]pip install -e '.[inference]'[/cyan]")
-        console.print("2. Export API key in your local shell (do NOT paste keys into chat):")
-        console.print("   [cyan]export GROQ_API_KEY='your-key'[/cyan]")
-        console.print("3. Verify: [cyan]python -m app inference test groq[/cyan]")
-    elif key == "gemini":
-        console.print("[bold]Configure Gemini API Inference Provider[/bold]")
-        console.print("1. Install SDK: [cyan]pip install -e '.[inference]'[/cyan]")
-        console.print("2. Export API key in your local shell (do NOT paste keys into chat):")
-        console.print("   [cyan]export GEMINI_API_KEY='your-key'[/cyan]")
-        console.print(
-            "[yellow]Note:[/yellow] Gemini API billing is separate from consumer Gemini "
-            "subscriptions; paid API usage remains disabled by default."
-        )
-        console.print("3. Verify: [cyan]python -m app inference test gemini[/cyan]")
-    elif key == "ollama":
-        console.print("[bold]Configure Ollama Local Inference Provider[/bold]")
-        console.print("1. Install/start Ollama locally (default: http://127.0.0.1:11434).")
-        console.print(
-            "2. Optional override: [cyan]export OLLAMA_HOST='http://127.0.0.1:11434'[/cyan]"
-        )
-        console.print("3. Discover existing models: [cyan]python -m app models discover[/cyan]")
-        console.print("[dim]AgentOS will never automatically download local models.[/dim]")
-    elif key == "sambanova":
-        console.print("[bold]Configure SambaNova Cloud Inference Provider[/bold]")
-        console.print("1. Export key locally (never paste in chat):")
-        console.print("   [cyan]export SAMBANOVA_API_KEY='your-key'[/cyan]")
-        console.print("2. Verify: [cyan]python -m app inference test sambanova[/cyan]")
-    elif key == "openrouter":
-        console.print("[bold]Configure OpenRouter Inference Provider[/bold]")
-        console.print("1. Export key locally (never paste in chat):")
-        console.print("   [cyan]export OPENROUTER_API_KEY='your-key'[/cyan]")
-        console.print("2. Verify: [cyan]python -m app inference test openrouter[/cyan]")
-        console.print("[dim]FREE_ONLY mode blocks paid endpoints and unverified $0 tiers.[/dim]")
-    elif key == "cloudflare":
-        console.print("[bold]Configure Cloudflare Workers AI Inference Provider[/bold]")
-        console.print("1. Export credentials locally (never paste in chat):")
-        console.print("   [cyan]export CLOUDFLARE_API_TOKEN='your-token'[/cyan]")
-        console.print("   [cyan]export CLOUDFLARE_ACCOUNT_ID='your-account-id'[/cyan]")
-        console.print("2. Verify: [cyan]python -m app inference test cloudflare[/cyan]")
-    elif key in {"nvidia_nim", "nvidia"}:
-        console.print("[bold]Configure NVIDIA NIM Inference Provider[/bold]")
-        console.print("1. Export key locally (never paste in chat):")
-        console.print("   [cyan]export NVIDIA_API_KEY='your-key'[/cyan]")
-        console.print("2. Verify: [cyan]python -m app inference test nvidia_nim[/cyan]")
-    else:
-        console.print(f"[red]Unknown inference provider: {provider}[/red]")
-        raise typer.Exit(code=2)
+    guides = {
+        "groq": "GROQ_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "sambanova": "SAMBANOVA_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "cloudflare": "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID",
+        "nvidia_nim": "NVIDIA_API_KEY",
+    }
+    key = {"nvidia": "nvidia_nim"}.get(provider.lower(), provider.lower())
+    if key == "ollama":
+        _say("Ollama runs models on this Mac.")
+        _say("1. Install and start Ollama from https://ollama.com")
+        _say("2. Get a small model: ollama pull gemma3:1b")
+        _say("3. Let AgentOS find it: agentos models discover")
+        _say("Set OLLAMA_HOST only if Ollama does not run at http://127.0.0.1:11434.")
+        _say("AgentOS never downloads models by itself.")
+        return
+    if key not in guides:
+        _fail(f"Unknown inference provider: {provider}", code=2)
+    _say(f"1. Store the key in your Keychain: agentos connect {key}")
+    _say(f"   (or set {guides[key]} in your own shell)")
+    if key in {"groq", "gemini"}:
+        _say("2. Add the client library to AgentOS's environment: pip install 'agentos[inference]'")
+    _say(f"3. Check it: agentos inference test {key}")
+    _say("Paid models stay blocked: only models confirmed as free are used.")
 
 
 @models_app.callback(invoke_without_command=True)
@@ -1136,32 +1557,24 @@ def models_list(ctx: typer.Context) -> None:
         return
     session = db()
     models = InferenceModelRegistry(session).list_models(enabled_only=False)
-    table = Table(title="Registered Inference Models")
-    table.add_column("Provider")
-    table.add_column("Model ID")
-    table.add_column("Location")
-    table.add_column("Context")
-    table.add_column("Tools")
-    table.add_column("Cost Class")
+    table = _table("Inference Models", "Model", "Provider", "Tools", "Context", "Cost")
     for model in models:
-        tools_text = (
-            "yes"
-            if model.capabilities.tool_calling is True
-            else ("no" if model.capabilities.tool_calling is False else "unknown")
-        )
+        tools = {True: "yes", False: "no", None: "unknown"}[model.capabilities.tool_calling]
         table.add_row(
-            model.provider_type,
             model.model_id,
-            model.execution_location,
+            f"{model.provider_type} ({model.execution_location})",
+            tools,
             str(model.context_limit or "unknown"),
-            tools_text,
             model.cost_classification.value,
         )
     console.print(table)
 
 
 @models_app.command("discover")
-def models_discover() -> None:
+def models_discover(
+    show_all: bool = typer.Option(False, "--all", help="Also list models AgentOS cannot use"),
+) -> None:
+    """Find the models your providers offer. Nothing is downloaded."""
     session = db()
     registry = InferenceModelRegistry(session)
     result = asyncio.run(
@@ -1192,7 +1605,9 @@ def models_discover() -> None:
     models_table.add_column("Context")
     models_table.add_column("Tools")
     models_table.add_column("Cost")
-    for m in result["models"]:
+    registered = registry.list_models()
+    shown = [m for m in registered if show_all or could_be_used(m)]
+    for m in shown:
         tools_text = (
             "yes"
             if m.capabilities.tool_calling is True
@@ -1207,10 +1622,16 @@ def models_discover() -> None:
             m.cost_classification.value,
         )
     console.print(models_table)
+    if left := len(registered) - len(shown):
+        _say(
+            f"{left} more cannot be used: they have a price, are not for text, or do not say how "
+            "much text they accept. `agentos models discover --all` lists them."
+        )
 
 
 @models_app.command("status")
 def models_status() -> None:
+    """Count registered models."""
     session = db()
     models = InferenceModelRegistry(session).list_models(enabled_only=True)
     console.print(f"Enabled inference models: {len(models)}")
@@ -1221,8 +1642,166 @@ def models_status() -> None:
         )
 
 
+@models_app.command("allow")
+def models_allow(
+    provider: str = typer.Argument(..., help="For example groq or openrouter"),
+    names: Annotated[
+        list[str] | None, typer.Argument(help="Models to allow; asked for if left out")
+    ] = None,
+    withdraw: bool = typer.Option(False, "--withdraw", help="Block them again (all, if no name)"),
+) -> None:
+    """Allow hosted models that your free plan covers, one by one, for 30 days.
+
+    AgentOS cannot see what a provider would charge, so every hosted model is blocked at first.
+    """
+    from app.workspaces.verification_approval import _has_interactive_terminal
+
+    name = provider.strip().lower()
+    if name not in HOSTED_PROVIDERS:
+        _fail(f"Choose one of: {', '.join(HOSTED_PROVIDERS)}", code=2)
+    session = db()
+    if withdraw:
+        ended = [
+            model
+            for asked in (names or [None])
+            for model in withdraw_approvals(session, name, asked)
+        ]
+        _say(f"Blocked again: {', '.join(ended)}" if ended else "None of them was allowed.")
+        return
+    known = InferenceModelRegistry(session).list_models(provider_type=name)
+    if not known:
+        _fail(
+            f"No models of {name} are known yet. Connect it with `agentos connect {name}`, then "
+            "run `agentos models discover`.",
+            code=2,
+        )
+    free = {CostClassification.FREE_LOCAL, CostClassification.FREE_TIER_VERIFIED}
+    choices = [model for model in known if could_be_used(model)]
+    if not choices:
+        _fail(
+            f"{name} lists no model that AgentOS can use safely. They have a price, are not for "
+            "text, or the provider does not say how much text they accept."
+        )
+    if not _has_interactive_terminal():
+        _fail("Only a person at a terminal can allow a model.", code=2)
+    terms = ProviderConnectionRegistry().require(name).docs_url
+    if not names:
+        table = _table(f"Models of {name}", "No.", "Model", "Price", "Now")
+        for number, model in enumerate(choices, start=1):
+            unpriced = model.cost_classification == CostClassification.UNKNOWN
+            allowed = model.cost_classification in free
+            table.add_row(
+                str(number),
+                Text(model.model_id),
+                "not published" if unpriced else "listed as free",
+                "allowed" if allowed else "blocked",
+            )
+        console.print(table)
+        _say(f"Look up which of them your free plan includes: {terms}")
+        typed = TerminalPromptDriver().ask_line("Numbers to allow, separated by commas: ") or ""
+        picked = [part.strip() for part in typed.split(",") if part.strip()]
+        if not picked or any(
+            not part.isdecimal() or not 1 <= int(part) <= len(choices) for part in picked
+        ):
+            _fail("Nothing was allowed.")
+        chosen = [choices[int(part) - 1] for part in dict.fromkeys(picked)]
+    else:
+        by_name = {model.model_id: model for model in choices}
+        if unknown := [item for item in names if item not in by_name]:
+            _fail(
+                f"Cannot be allowed: {', '.join(unknown)}. Each has a price, is not for text, "
+                "or is unknown.",
+                code=2,
+            )
+        chosen = [by_name[item] for item in dict.fromkeys(names)]
+    _say(
+        f"You are about to allow: {', '.join(model.model_id for model in chosen)}\n"
+        f"Say yes only if your {name} account has no payment method and its free plan includes "
+        f"exactly these models. AgentOS then sends them questions and parts of your project's "
+        "files. Free plans may keep them or use them for training.\n"
+        f"This holds for {APPROVAL_DAYS} days, until you change the key with AgentOS, or until a "
+        "model reports a cost."
+    )
+    if not TerminalPromptDriver().confirm_ask("Allow these models?"):
+        _fail("Nothing was allowed.")
+    ends = approve_models(session, chosen, terms_url=terms)
+    _say(f"Allowed until {ends:%Y-%m-%d}: {', '.join(model.model_id for model in chosen)}")
+
+
+@models_app.command("allow-search")
+def models_allow_search(
+    provider: str = typer.Argument(..., help="tavily, brave_search or exa"),
+    withdraw: bool = typer.Option(False, "--withdraw", help="Stop using it"),
+) -> None:
+    """Let research steps search the web with a provider's free plan, for 30 days."""
+    from app.workspaces.verification_approval import _has_interactive_terminal
+
+    name = provider.strip().lower()
+    if name not in SEARCH_PROVIDERS:
+        _fail(f"Choose one of: {', '.join(SEARCH_PROVIDERS)}", code=2)
+    session = db()
+    if withdraw:
+        ended = withdraw_approvals(session, name)
+        _say(f"{name} is not used any more." if ended else f"{name} was not allowed.")
+        return
+    if not _has_interactive_terminal():
+        _fail("Only a person at a terminal can allow this.", code=2)
+    terms = ProviderConnectionRegistry().require(name).docs_url
+    _say(
+        f"Look up what the free plan of {name} includes: {terms}\n"
+        f"Say yes only if your account has no payment method. AgentOS then sends {name} the "
+        "questions you ask for research, but nothing from your project.\n"
+        f"This holds for {APPROVAL_DAYS} days, or until you change the key with AgentOS."
+    )
+    if not TerminalPromptDriver().confirm_ask(f"Allow web search with {name}?"):
+        _fail("Nothing was allowed.")
+    ends = approve_search(session, name, terms_url=terms)
+    _say(f"Allowed until {ends:%Y-%m-%d}. If it has no key yet: agentos connect {name}")
+
+
+@models_app.command("probe")
+def models_probe(
+    model: str,
+    capability: str = typer.Option("tool_calling", "--capability", help="Or structured_output"),
+    provider: str | None = typer.Option(None, "--provider"),
+    confirm: bool = typer.Option(False, "--confirm", help="Send one real request to the model"),
+) -> None:
+    """Test once whether a model supports a capability. The answer is kept for 24 hours."""
+    if capability not in PROBE_CAPABILITIES:
+        _fail(f"Unknown capability. Choose: {', '.join(PROBE_CAPABILITIES)}", code=2)
+    session = db()
+    registry = InferenceModelRegistry(session)
+    info = registry.get_model(model, provider_type=provider)
+    if info is None:
+        _fail(f"Unknown model: {model}. Run `agentos models discover` first.")
+    free = {CostClassification.FREE_LOCAL, CostClassification.FREE_TIER_VERIFIED}
+    if info.cost_classification not in free:
+        _fail(
+            f"{model} is not allowed as free, so AgentOS will not send it anything. If your free "
+            f"plan includes it: agentos models allow {info.provider_type} {model}",
+            code=2,
+        )
+    question = f"Send one small request to {info.provider_type}:{info.model_id}?"
+    if not confirm and not TerminalPromptDriver().confirm_ask(question):
+        _fail("Not sent. Add --confirm to allow one real request.", code=2)
+    adapters = build_default_inference_providers(credential_manager=CredentialManager(session))
+
+    async def probe() -> ProbeRecord:
+        try:
+            return await probe_capability(adapters[info.provider_type], info, capability)
+        finally:
+            for adapter in adapters.values():
+                await adapter.close()
+
+    record = asyncio.run(probe())
+    registry.record_probe(info, record)
+    answer = {True: "supported", False: "not supported", None: "still unknown"}[record.supported]
+    _say(f"{info.model_id} {capability}: {answer} ({record.evidence})")
+
+
 @models_app.command("inspect")
 def models_inspect(model: str) -> None:
+    """Show what is known about a model."""
     session = db()
     info = InferenceModelRegistry(session).get_model(model)
     if info is None:
@@ -1255,6 +1834,7 @@ def models_inspect(model: str) -> None:
 
 @inference_app.command("test")
 def inference_test(provider: str) -> None:
+    """Check whether a model provider is reachable and accepts your key."""
     adapters = build_default_inference_providers()
     adapter = adapters.get(provider.lower())
     if adapter is None:
@@ -1287,41 +1867,62 @@ def inference_run(
     max_tokens: int = typer.Option(128, "--max-tokens", help="Maximum output tokens"),
     keep_alive: str | None = typer.Option(None, "--keep-alive", help="Ollama keep_alive (e.g. 0)"),
 ) -> None:
+    """Send one prompt to a model and show its answer. Only free models are asked."""
     session = db()
-    adapters = build_default_inference_providers()
-    adapter = adapters.get(provider.lower())
-    if adapter is None:
+    config = InferenceConfig(default_mode=_routing_mode())
+    if keep_alive is not None:
+        config.ollama.keep_alive = 0 if keep_alive == "0" else keep_alive
+    adapters = build_default_inference_providers(
+        config, credential_manager=CredentialManager(session)
+    )
+    name = provider.lower()
+    if name not in adapters:
         console.print(f"[red]Unknown inference provider: {provider}[/red]")
         raise typer.Exit(code=2)
-    tracker = UsageTracker(session)
-    req = InferenceRequest(
-        model_id=model,
-        messages=[ChatMessage(role="user", content=prompt)],
-        max_output_tokens=max_tokens,
-        keep_alive=0 if keep_alive == "0" else keep_alive,
-    )
+    local_only = config.default_mode in {RoutingMode.LOCAL, RoutingMode.LOCAL_ONLY}
 
-    async def _run():
-        run = tracker.start_run(
-            request_id=req.request_id,
-            provider_type=provider.lower(),
-            model_id=model,
-            routing_mode="manual",
-        )
+    async def _run() -> InferenceResponse:
+        registry = InferenceModelRegistry(session)
         try:
-            resp = await adapter.generate(req)
-            tracker.complete_run(run, resp)
-            return resp
-        except Exception as exc:
-            tracker.fail_run(run, str(exc))
-            raise
+            if name == "ollama":
+                await discover_inference_ecosystem(
+                    registry=registry, providers={name: adapters[name]}, close_after=False
+                )
+            # The same rules as for every other request: cost, privacy, memory and limits.
+            response, _plan = await InferenceWorkerPool(
+                session, adapters, config=config
+            ).execute_routed(
+                requirement=RoutingRequirement(
+                    task_type="general_reasoning",
+                    max_output_tokens=max_tokens,
+                    mode=RoutingMode.MANUAL,
+                    preferred_provider=name,
+                    preferred_model=model,
+                    budget_policy=BudgetPolicy.FREE_ONLY,
+                    privacy=(
+                        PrivacyPolicy.LOCAL_ONLY if local_only else PrivacyPolicy.LOCAL_PREFERRED
+                    ),
+                ),
+                messages=[ChatMessage(role="user", content=prompt)],
+            )
+            return response
         finally:
-            await adapter.close()
+            for adapter in adapters.values():
+                await adapter.close()
 
     try:
         resp = asyncio.run(_run())
+    except NoEligibleModelError as exc:
+        reasons = {
+            item["reason"]
+            for item in (exc.route_plan.excluded if exc.route_plan else [])
+            if (item["provider"], item["model"]) == (name, model)
+        }
+        why = ", ".join(sorted(reasons)) or "it is not known. Run `agentos models discover`"
+        _fail(f"{model} was not asked: {why}", code=2)
     except Exception as exc:
-        console.print(f"[red]Inference failed[/red]: {exc}")
+        said = plain_error(exc.info.message if isinstance(exc, InferenceError) else str(exc))
+        console.print("[red]Inference failed[/red]:", Text(SecretRedactor().redact_text(said)))
         raise typer.Exit(code=1) from None
     console.print(resp.content)
     console.print(
@@ -1332,8 +1933,8 @@ def inference_run(
 
 @routing_app.command("status")
 def routing_status() -> None:
-    session = db()
-    mode = _get_persisted_routing_mode(session)
+    """Show the routing mode and its limits."""
+    mode = _routing_mode()
     cfg = InferenceConfig(default_mode=mode)
     table = Table(title="Inference Routing Status")
     table.add_column("Setting")
@@ -1350,28 +1951,14 @@ def routing_status() -> None:
 
 
 @routing_app.command("mode")
-def routing_mode(mode: str) -> None:
-    normalized = mode.lower().replace("-", "_")
-    try:
-        selected = RoutingMode(normalized)
-    except ValueError:
-        valid = ", ".join(m.value for m in RoutingMode)
-        console.print(f"[red]Invalid routing mode '{mode}'. Choose one of: {valid}[/red]")
-        raise typer.Exit(code=2) from None
-    session = db()
-    session.add(
-        AuditLog(
-            actor_type="user",
-            actor_id="cli",
-            action="routing_mode_changed",
-            resource_type="inference_config",
-            resource_id="default",
-            result=selected.value,
-            metadata_json={"mode": selected.value},
-        )
+def routing_mode(
+    mode: str,
+    confirm: bool = typer.Option(False, "--confirm", help="Confirm a change that allows more"),
+) -> None:
+    """Save the routing mode: free_only or local_only."""
+    policy_set(
+        permission_mode=None, routing_mode=mode.upper().replace("-", "_"), confirm=confirm
     )
-    session.commit()
-    console.print(f"Routing mode set to [bold]{selected.value}[/bold]")
 
 
 @routing_app.command("simulate")
@@ -1382,8 +1969,9 @@ def routing_simulate(
     privacy: str = typer.Option("local_preferred", "--privacy"),
     budget: str = typer.Option("free_first", "--budget"),
 ) -> None:
+    """Show which model would be chosen, without running anything."""
     session = db()
-    mode = _get_persisted_routing_mode(session)
+    mode = _routing_mode()
     router = InferenceRouter(session, config=InferenceConfig(default_mode=mode))
     plan = router.route(
         RoutingRequirement(
@@ -1416,24 +2004,23 @@ def routing_simulate(
 
 @routing_app.command("explain")
 def routing_explain(task_id: str) -> None:
+    """Explain which model was chosen for a task, and why."""
     session = db()
+    task_id = _find(session, Task, task_id, "task").id
     decisions = InferenceRouter(session).explain_task(task_id)
     if not decisions:
         console.print(f"[yellow]No routing decisions recorded for task {task_id}[/yellow]")
         return
-    table = Table(title=f"Routing Decisions for Task {task_id}")
-    table.add_column("Time")
-    table.add_column("Mode")
-    table.add_column("Selected")
-    table.add_column("Reason")
-    for d in decisions:
-        selected = f"{d.selected_provider}:{d.selected_model}" if d.selected_model else "none"
-        table.add_row(d.created_at.isoformat(), d.routing_mode, selected, d.selection_reason)
-    console.print(table)
+    for decision in decisions:
+        when = decision.created_at.isoformat(sep=" ", timespec="seconds")
+        console.print(f"{when} ({decision.routing_mode})", style="bold", markup=False)
+        for line in explained(decision):
+            console.print(f"  {line}", markup=False)
 
 
 @app.command("queue")
-def queue_status() -> None:
+def queue_status(all_projects: bool = _EVERYWHERE) -> None:
+    """Show queued and running model requests."""
     session = db()
     runs = (
         session.query(WorkerRun)
@@ -1447,7 +2034,7 @@ def queue_status() -> None:
     table.add_column("Model")
     table.add_column("Status")
     table.add_column("Retries")
-    for r in runs:
+    for r in _only_here(session, runs, all_projects):
         table.add_row(
             r.request_id, r.provider_type, r.model_id, r.execution_status, str(r.retry_count)
         )
@@ -1459,8 +2046,11 @@ def usage_summary(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand is not None:
         return
     session = db()
+    project = find_project(session, _project_root())
+    if project is not None:
+        _print_performance(measure(session, project), project.name)
     data = UsageTracker(session).summary()
-    table = Table(title="Inference Usage Summary")
+    table = Table(title="Inference models, all projects")
     table.add_column("Metric")
     table.add_column("Value")
     table.add_row("Total Requests", str(data["total_requests"]))
@@ -1471,8 +2061,52 @@ def usage_summary(ctx: typer.Context) -> None:
     console.print(table)
 
 
+def _print_performance(found: Performance, name: str) -> None:
+    table = _table(f"Work in {name}", "What", "Measured")
+    table.add_row("Senior agents", found.senior.text())
+    table.add_row("Inference workers", found.inference.text())
+    table.add_row("Handed to another senior", str(found.handovers))
+    escalated = sum(found.escalations.values())
+    table.add_row("Subtasks given back to a senior", f"{escalated} of {found.delegated}")
+    table.add_row("Changes sent back for correction", f"{found.corrected} of {found.changes}")
+    if found.packets:
+        table.add_row(
+            "Project context given to workers",
+            f"{found.packets} times, {found.packet_tokens:,} tokens (ESTIMATED); all files each "
+            f"time would be {found.full_context_tokens:,}",
+        )
+    console.print(table)
+    if found.rates:
+        rates = _table("Accepted answers", "Worker", "Kind of task", "Accepted")
+        for rate in found.rates:
+            rates.add_row(Text(rate.worker), rate.task_type, f"{rate.accepted} of {rate.judged}")
+        console.print(rates)
+    for reason, count in list(found.escalations.items())[:5]:
+        _say(f"  Given back {count}x: {reason}", style="dim")
+
+
+@usage_app.command("compare")
+def usage_compare(
+    baseline: str = typer.Argument(..., help="Objective done with `agentos run --senior-only`"),
+    shared: str = typer.Argument(..., help="The same objective done normally"),
+) -> None:
+    """Compare senior tokens of two runs of the same objective. IDs are in `agentos tasks`."""
+    session = db()
+    tasks = [_find(session, Task, text, "objective") for text in (baseline, shared)]
+    roots = [session.get(Task, t.parent_task_id) if t.parent_task_id else t for t in tasks]
+    found = compare(session, roots[0], roots[1])  # type: ignore[arg-type]
+    _say(f"Seniors alone: {found.baseline.text()}")
+    _say(f"Shared: {found.shared.text()}")
+    if found.saved is None:
+        _say(f"Saved: UNKNOWN. {found.why_unknown}")
+    else:
+        share = found.saved / found.baseline.tokens if found.baseline.tokens else 0.0
+        _say(f"Saved: {found.saved:,} tokens ({share:.0%}), OBSERVED")
+
+
 @usage_app.command("providers")
 def usage_providers() -> None:
+    """Show model usage by provider."""
     session = db()
     data = UsageTracker(session).summary()
     table = Table(title="Usage by Inference Provider")
@@ -1494,54 +2128,123 @@ def usage_providers() -> None:
 
 @mcp_app.command("serve")
 def mcp_serve() -> None:
-    """Start the local AgentOS MCP JSON-RPC 2.0 server over stdio."""
+    """Run the AgentOS tool server for an MCP client over stdin and stdout.
+
+    AGENTOS_MCP_CREDENTIAL_REF names a Keychain item created by `agentos mcp issue`. Without a
+    valid one the server starts, but every tool call is refused.
+    """
+    import sys
+
+    session: Session | None = None
+    adapters: dict = {}
+    try:
+        session = db()
+        reference = os.environ.get("AGENTOS_MCP_CREDENTIAL_REF", "").strip()
+        context = None
+        if reference:
+            try:
+                context = MCPAuthManager(session).authenticate_launch(reference)
+            except MCPAuthError as exc:
+                # stdout carries the protocol, so problems go to stderr and the log.
+                print(f"agentos mcp: {exc.reason_code}: {exc}", file=sys.stderr)
+                log_event(
+                    "mcp_launch_denied",
+                    level="WARNING",
+                    component="mcp",
+                    fields={"reason": exc.reason_code},
+                )
+        cfg = InferenceConfig(default_mode=_routing_mode(), ollama=OllamaConfig(keep_alive=0))
+        adapters = build_default_inference_providers(
+            cfg, credential_manager=CredentialManager(session)
+        )
+        pool = InferenceWorkerPool(session, adapters, config=cfg)
+
+        async def _run() -> None:
+            server = AgentOSMCPServer(
+                session,
+                worker_pool=pool,
+                auth_context=context,
+                open_session=create_session_factory(session.get_bind()),  # type: ignore[arg-type]
+            )
+            try:
+                await server.serve_stdio_async()
+            finally:
+                try:
+                    server.close()
+                finally:
+                    for adapter in adapters.values():
+                        await adapter.close()
+
+        asyncio.run(_run())
+    finally:
+        _close_cli_resources()
+
+
+@mcp_app.command("issue")
+def mcp_issue(
+    client: str = typer.Argument(..., help="Client name: antigravity, codex or copilot"),
+    days: int = typer.Option(30, "--days", min=1, max=365, help="How long access lasts"),
+) -> None:
+    """Give an MCP client access to this project. The token is kept in your Keychain."""
     session = db()
-    mode = _get_persisted_routing_mode(session)
-    cfg = InferenceConfig(default_mode=mode, ollama=OllamaConfig(keep_alive=0))
-    adapters = build_default_inference_providers(cfg)
-    pool = InferenceWorkerPool(session, adapters, config=cfg)
+    project = ensure_project(session, _project_root())
+    try:
+        snippet = generate_mcp_config(client, database_url=_CLI_DATABASE_OVERRIDE)
+        context = MCPAuthManager(session).issue_capability(
+            client_id=client.lower(),
+            project_id=project.id,
+            scopes=ALL_MCP_SCOPES,
+            ttl_seconds=days * 86400,
+        )
+    except (ValueError, MCPAuthError, SecureBackendError) as exc:
+        _fail(exc, code=2)
+    _ = snippet
+    _say(f"{client} may use AgentOS for {project.name} until {context.expires_at:%Y-%m-%d}.")
+    _say(f"Reference (not a secret): {context.credential_ref}")
+    _say(f"Next: agentos mcp config {client}")
 
-    async def _run() -> None:
-        try:
-            await AgentOSMCPServer(session, worker_pool=pool).serve_stdio_async()
-        finally:
-            for adapter in adapters.values():
-                await adapter.close()
-            session.close()
 
-    asyncio.run(_run())
+@mcp_app.command("revoke")
+def mcp_revoke(client: str = typer.Argument(..., help="Client name")) -> None:
+    """End a client's access to this project."""
+    session = db()
+    project = _current_project(session)
+    manager = MCPAuthManager(session)
+    try:
+        manager.revoke_capability(manager.build_credential_ref(client.lower(), project.id))
+    except MCPAuthError as exc:
+        _fail(exc)
+    _say(f"{client} no longer has access to {project.name}.")
 
 
 @mcp_app.command("config")
 def mcp_config(provider: str) -> None:
-    """Print stdio MCP client configuration for antigravity, codex, or copilot."""
+    """Print the MCP settings to add to antigravity, codex or copilot."""
     import json
 
+    session = db()
+    project = find_project(session, _project_root())
+    reference = None
+    if project is not None:
+        reference = MCPAuthManager(session).active_reference(provider.lower(), project.id)
     try:
-        snippet = generate_mcp_config(provider, backend_cwd=str(Path.cwd()))
+        snippet = generate_mcp_config(
+            provider, credential_ref=reference, database_url=_CLI_DATABASE_OVERRIDE
+        )
     except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(code=2) from None
-    console.print(json.dumps(snippet, indent=2))
+        _fail(exc, code=2)
+    _say(json.dumps(snippet, indent=2))
+    if reference is None:
+        _say(f"No access yet for this project. First run: agentos mcp issue {provider}")
 
 
 def _resolve_active_project(session: Session) -> Project:
-    project = session.query(Project).first()
-    if project is None:
-        project = Project(
-            name=Path.cwd().name or "Local AgentOS Project",
-            root_path=str(Path.cwd()),
-            default_branch="main",
-            project_summary="Auto-registered local project",
-        )
-        session.add(project)
-        session.commit()
-        session.refresh(project)
-    return project
+    return ensure_project(session, _project_root())
 
 
 @graph_app.command("status")
 def graph_status() -> None:
+    """Show what the code graph holds."""
     session = db()
     project = _resolve_active_project(session)
     sync = (
@@ -1564,9 +2267,10 @@ def graph_status() -> None:
 
 @graph_app.command("index")
 def graph_index() -> None:
+    """Read the project's files into the code graph. Only changed files are read again."""
     session = db()
     project = _resolve_active_project(session)
-    store = ProjectGraphStore(project.root_path)
+    store = ProjectGraphStore(project.root_path, project_id=project.id)
     try:
         result = ProjectIndexer(session, store).index_project(project)
     finally:
@@ -1580,9 +2284,10 @@ def graph_index() -> None:
 
 @graph_app.command("query")
 def graph_query(query: str) -> None:
+    """Find files, classes and functions by name."""
     session = db()
     project = _resolve_active_project(session)
-    store = ProjectGraphStore(project.root_path)
+    store = ProjectGraphStore(project.root_path, project_id=project.id)
     try:
         rows = store.query_by_text(project.id, query)
     finally:
@@ -1598,9 +2303,10 @@ def graph_query(query: str) -> None:
 
 @graph_app.command("rebuild")
 def graph_rebuild() -> None:
+    """Empty the code graph and index everything again."""
     session = db()
     project = _resolve_active_project(session)
-    store = ProjectGraphStore(project.root_path)
+    store = ProjectGraphStore(project.root_path, project_id=project.id)
     try:
         result = ProjectIndexer(session, store).index_project(project, full_rebuild=True)
     finally:
@@ -1612,6 +2318,7 @@ def graph_rebuild() -> None:
 
 @memory_app.command("status")
 def memory_status() -> None:
+    """Count memory updates that wait for review or for the graph."""
     session = db()
     project = _resolve_active_project(session)
     pending_props = (
@@ -1619,22 +2326,31 @@ def memory_status() -> None:
         .filter(MemoryProposal.project_id == project.id, MemoryProposal.status == "pending")
         .count()
     )
-    pending_outbox = (
+    waiting = (
         session.query(MemoryOutbox)
-        .filter(MemoryOutbox.project_id == project.id, MemoryOutbox.projection_state == "pending")
-        .count()
+        .filter(
+            MemoryOutbox.project_id == project.id, MemoryOutbox.projection_state != "completed"
+        )
+        .all()
     )
+    manifest = ContextFiles(session, project).manifest()
     console.print(
         f"Project: {project.name} | Pending Proposals: {pending_props} | "
-        f"Pending Outbox: {pending_outbox}"
+        f"Pending Outbox: {len(waiting)} | Context revision: {manifest['revision']} | "
+        f"Graph: {manifest.get('graph', 'not built')} | "
+        f"Shared in the project: {'yes' if manifest.get('shared') else 'no'}"
     )
+    for item in waiting:
+        if item.last_error and item.last_error != "graph_store_unavailable":
+            _say(f"  {item.event_type} failed {item.retry_count} time(s): {item.last_error}")
 
 
 @memory_app.command("inspect")
 def memory_inspect(target: str = typer.Option(".agentos/memory/PROJECT.md", "--file")) -> None:
+    """Show a memory file."""
     session = db()
     project = _resolve_active_project(session)
-    store = MarkdownMemoryStore(project.root_path)
+    store = MarkdownMemoryStore(project.root_path, project_id=project.id)
     store.initialize()
     content, digest = store.read_with_hash(target)
     console.print(f"[bold]{target}[/bold] (sha256={digest[:12] if digest else 'missing'})")
@@ -1643,9 +2359,10 @@ def memory_inspect(target: str = typer.Option(".agentos/memory/PROJECT.md", "--f
 
 @memory_app.command("task")
 def memory_task(task_id: str) -> None:
+    """Show what was remembered about a task."""
     session = db()
     project = _resolve_active_project(session)
-    store = MarkdownMemoryStore(project.root_path)
+    store = MarkdownMemoryStore(project.root_path, project_id=project.id)
     content = store.read_task_memory(task_id)
     if not content:
         console.print(f"[yellow]No task memory recorded for {task_id}[/yellow]")
@@ -1659,36 +2376,101 @@ def memory_propose(
     content: str = typer.Argument(..., help="Proposed Markdown content"),
     evidence: str = typer.Option("cli", "--evidence"),
 ) -> None:
+    """Suggest an addition to the project's memory. `memory merge` accepts it."""
     session = db()
     project = _resolve_active_project(session)
+    store = MarkdownMemoryStore(project.root_path, project_id=project.id)
+    store.initialize()
+    # The version that the person has in mind. If it changes until the merge, that is a conflict.
+    _text, current = store.read_with_hash(target_file)
     row = MemoryCoordinator(session).submit_proposal(
         MemoryUpdateProposalInput(
             project_id=project.id,
             target_file=target_file,
             proposed_content=content,
             evidence=evidence,
+            expected_hash=current,
         )
     )
     console.print(f"Memory proposal {row.id}: {row.status} ({row.proposal_file})")
 
 
+@memory_app.command("merge")
+def memory_merge(proposal_id: str) -> None:
+    """Accept a proposed memory update and add it to the project's memory."""
+    session = db()
+    row = _find(session, MemoryProposal, proposal_id, "memory proposal")
+    if row.project_id != _current_project(session).id:
+        _fail("That proposal belongs to another project.")
+    _say(row.proposed_content)
+    if not TerminalPromptDriver().confirm_ask(f"Add this to {row.target_file}?"):
+        _fail("Not added: it needs a yes at the terminal.", code=2)
+    try:
+        MemoryCoordinator(session).merge_proposal(row.id)
+    except (RuntimeError, ValueError, PermissionError) as exc:
+        _fail(exc)
+    memory_sync()
+
+
 @memory_app.command("sync")
 def memory_sync() -> None:
+    """Copy accepted memory updates into the code graph."""
     session = db()
     project = _resolve_active_project(session)
-    store = ProjectGraphStore(project.root_path)
+    for item in Projector(session, project).waiting():
+        item.retry_count = 0  # Asked for by a person, so everything is tried again.
+    session.commit()
+    report = Projector(session, project).run(index_code=True)
+    console.print(
+        f"Outbox synced: processed={report.processed} failed={report.failed} "
+        f"waiting={report.waiting}; {len(report.files_written)} context file(s) written"
+    )
+
+
+@memory_app.command("show")
+def memory_show(
+    name: str = typer.Argument("INDEX.md", help="For example CURRENT_STATE.md"),
+) -> None:
+    """Show a file of the shared project context."""
+    session = db()
+    project = _resolve_active_project(session)
+    update_memory(session, project)
+    found = ContextFiles(session, project).read(name)
+    if found is None:
+        _fail(f"There is no {name}. See `agentos memory show`.")
+    typer.echo(found[0])
+
+
+@memory_app.command("share")
+def memory_share(
+    state: str = typer.Argument(..., help="on or off"),
+) -> None:
+    """Keep a copy of the project context in `.agentos/context/` of the project, or stop it."""
+    if state not in {"on", "off"}:
+        _fail("Say on or off.", code=2)
+    session = db()
+    project = _resolve_active_project(session)
+    update_memory(session, project)
+    files = ContextFiles(session, project)
     try:
-        res = MemoryCoordinator(session).process_outbox(project.id, graph_store=store)
-    finally:
-        store.close()
-    console.print(f"Outbox synced: processed={res['processed']} failed={res['failed']}")
+        files.set_sharing(state == "on")
+    except (OSError, ValueError) as exc:
+        _fail(exc)
+    if state == "on":
+        _say(
+            f"The context is copied to {files.shared_folder} after each update. Git ignores it "
+            "through .git/info/exclude, so nothing is committed unless you add it yourself."
+        )
+    else:
+        _say("No longer updated. The copy that is there was not deleted.")
 
 
 @memory_app.command("history")
 def memory_history() -> None:
+    """List earlier versions of memory files."""
     session = db()
     project = _resolve_active_project(session)
-    items = MarkdownMemoryStore(project.root_path).list_history()
+    items = MarkdownMemoryStore(project.root_path, project_id=project.id).list_history()
     if not items:
         console.print("[dim]No archived memory revisions yet.[/dim]")
         return
@@ -1698,11 +2480,9 @@ def memory_history() -> None:
 
 @context_app.command("inspect")
 def context_inspect(task_id: str) -> None:
+    """Show how much context a task's agent would get."""
     session = db()
-    task = session.get(Task, task_id)
-    if task is None:
-        console.print("[red]Task not found[/red]")
-        raise typer.Exit(code=1)
+    task = _find(session, Task, task_id, "task")
     bundle = SessionBootstrapEngine(session).build_bundle(
         project_id=task.project_id,
         task_id=task.id,
@@ -1714,16 +2494,95 @@ def context_inspect(task_id: str) -> None:
     )
 
 
+def _log_filter() -> Callable[[str], bool]:
+    """Recognise log lines of other projects by the records they name."""
+    try:
+        session = db()
+    except typer.Exit:
+        # The log must stay readable without a database. Lines that name a record are left out.
+        return lambda line: _RECORD_ID.search(line) is None
+    project = find_project(session, _project_root())
+    here = project.id if project is not None else None
+    known: dict[str, bool] = {}
+
+    def belongs(identifier: str) -> bool:
+        if identifier not in known:
+            for model in (Task, Workspace, SessionRow, IntegrationProposal, Project):
+                row = session.get(model, identifier)
+                if row is not None:
+                    owner = row.id if model is Project else _project_of(session, row)
+                    known[identifier] = owner == here
+                    break
+            else:
+                known[identifier] = False
+        return known[identifier]
+
+    return lambda line: all(belongs(found) for found in _RECORD_ID.findall(line))
+
+
 @app.command("logs")
 def logs(
-    follow: bool = typer.Option(False, "--follow", help="Follow persisted provider events"),
+    follow: bool = typer.Option(False, "--follow", help="Stream structured JSONL logs live"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Maximum historical entries to show"),
+    max_seconds: float | None = typer.Option(
+        None, "--max-seconds", help="Optional maximum duration when using --follow"
+    ),
+    max_events: int | None = typer.Option(
+        None, "--max-events", help="Optional maximum streamed entries when using --follow"
+    ),
+    all_projects: bool = _EVERYWHERE,
 ) -> None:
-    session = db()
-    events = session.query(ProviderEvent).order_by(ProviderEvent.received_at.desc()).all()
-    for event in reversed(events):
-        console.print(f"{event.received_at.isoformat()} {event.event_type} {event.payload_json}")
+    """Show the AgentOS log as JSON lines."""
+    from app.observability.logger import DEFAULT_LOG_FILENAME, follow_jsonl_logs, read_jsonl_logs
+    from app.paths import resolve_app_paths
+    from app.security.redaction import SecretRedactor
+
+    paths = resolve_app_paths()
+    log_path = paths.logs_dir / DEFAULT_LOG_FILENAME
+    redactor = SecretRedactor()
+    shown = (lambda _record: True) if all_projects else _log_filter()
+
     if follow:
-        console.print("[yellow]Follow mode is ready; polling is bounded by this process.[/yellow]")
+        try:
+            for line in follow_jsonl_logs(
+                log_path,
+                start_at_end=False,
+                max_seconds=max_seconds,
+                max_events=max_events,
+            ):
+                if shown(line):
+                    typer.echo(redactor.redact_text(line))
+        except KeyboardInterrupt:
+            return
+        return
+
+    if log_path.is_file():
+        import json
+
+        lines = [
+            json.dumps(record, sort_keys=True)
+            for record in read_jsonl_logs(log_path, limit=limit if all_projects else 100_000)
+        ]
+        for line in [line for line in lines if shown(line)][-limit:]:
+            typer.echo(redactor.redact_text(line))
+        return
+
+    # Fallback: show redacted legacy ProviderEvent rows when no JSONL log file exists yet.
+    session = db()
+    project = find_project(session, _project_root())
+    query = session.query(ProviderEvent)
+    if not all_projects:
+        query = query.join(SessionRow, ProviderEvent.session_id == SessionRow.id).filter(
+            SessionRow.project_id == (project.id if project is not None else None)
+        )
+    events = query.order_by(ProviderEvent.received_at.desc()).limit(limit).all()
+    for event in reversed(events):
+        safe_payload = redactor.redact_value(event.payload_json)
+        console.print(
+            f"{event.received_at.isoformat()} {event.event_type} {safe_payload}",
+            markup=False,
+            soft_wrap=True,
+        )
 
 
 @app.command("approve")
@@ -1731,7 +2590,9 @@ def approve(
     approval_id: str | None = typer.Argument(None, help="Approval request ID"),
     reject: bool = typer.Option(False, "--reject"),
     list_pending: bool = typer.Option(False, "--list"),
+    all_projects: bool = _EVERYWHERE,
 ) -> None:
+    """List or answer requests from agents."""
     session = db()
     service = ApprovalService(session)
     expired = service.expire_pending()
@@ -1739,19 +2600,14 @@ def approve(
     if list_pending:
         if expired:
             console.print(f"Expired {expired} timed-out approval(s)")
-        table = Table(title="Pending Approvals")
-        table.add_column("ID")
-        table.add_column("Session")
-        table.add_column("Action")
-        table.add_column("Risk")
-        table.add_column("Expires")
-        for approval in session.query(Approval).filter(Approval.approval_status == "pending").all():
+        table = _table("Pending Requests", "Request", "Risk", "Action", "Expires")
+        rows = session.query(Approval).filter(Approval.approval_status == "pending").all()
+        for approval in _only_here(session, rows, all_projects):
             table.add_row(
-                approval.id,
-                approval.session_id or "",
-                approval.action_description,
+                short_id(approval.id),
                 approval.risk_classification,
-                approval.expires_at.isoformat() if approval.expires_at else "",
+                Text(approval.action_description),
+                f"{approval.expires_at:%Y-%m-%d %H:%M}" if approval.expires_at else "",
             )
         console.print(table)
         return
@@ -1760,35 +2616,163 @@ def approve(
         console.print("Pass an approval ID or use --list")
         raise typer.Exit(code=2)
 
-    approval = service.resolve(approval_id, approved=not reject)
+    approval = service.resolve(
+        _find(session, Approval, approval_id, "request").id, approved=not reject
+    )
     if approval is None:
         console.print("[red]Approval not found[/red]")
         raise typer.Exit(code=1)
     console.print(f"Approval {approval.id}: {approval.approval_status}")
 
 
-def _render_provider_group_table(title: str, reports: list[ProviderStatusReport]) -> Table:
-    table = Table(title=title)
-    table.add_column("Provider")
-    table.add_column("ID")
-    table.add_column("State")
-    table.add_column("Auth Source")
-    table.add_column("Eligibility")
-    table.add_column("Billing Bucket")
-    table.add_column("Detail")
-    for report in reports:
-        states = [report.connection_state.value]
-        for extra in report.additional_states:
-            if extra.value not in states:
-                states.append(extra.value)
+@verification_approvals_app.command("list")
+def verification_approvals_list(
+    status: str | None = typer.Option(None, "--status", help="Filter by status (e.g. PENDING)"),
+    all_projects: bool = _EVERYWHERE,
+) -> None:
+    """List check commands and whether they may run."""
+    from app.database.models import VerificationCommandApproval
+    from app.workspaces.verification_approval import VerificationApprovalService
+
+    session = db()
+    svc = VerificationApprovalService(session)
+    expired = svc.expire_stale()
+    if expired:
+        console.print(f"Expired {expired} stale verification approval(s)")
+
+    query = session.query(VerificationCommandApproval)
+    if status:
+        query = query.filter(VerificationCommandApproval.status == status.strip().upper())
+    found = query.order_by(VerificationCommandApproval.created_at.desc()).all()
+    rows = _only_here(session, found, all_projects)
+
+    table = _table("Check Commands", "Approval", "Status", "Command", "Folder", "Expires")
+    for row in rows:
         table.add_row(
-            report.display_name,
-            report.provider_type,
-            ", ".join(states[:3]),
-            report.auth_source,
-            report.eligibility_status.value,
-            report.billing_bucket,
+            short_id(row.id),
+            row.status,
+            Text(row.argv_redacted_preview),
+            Text(row.canonical_repo_root),
+            f"{row.expires_at:%Y-%m-%d %H:%M}" if row.expires_at else "",
+        )
+    console.print(table)
+
+
+@verification_approvals_app.command("approve")
+def verification_approvals_approve(
+    approval_id: str = typer.Argument(..., help="Verification approval request ID"),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        help="--yes acknowledges the approval request but does not bypass interactive human "
+        "confirmation.",
+    ),
+    actor: str = typer.Option("cli", "--actor", help="Human actor audit/display label"),
+) -> None:
+    """Allow one exact check command to run, for 15 minutes."""
+    from app.database.models import VerificationCommandApproval
+    from app.workspaces.verification_approval import (
+        REASON_INTERACTIVE_TERMINAL_REQUIRED,
+        VerificationApprovalError,
+        VerificationApprovalService,
+        _has_interactive_terminal,
+        prompt_verification_approval,
+    )
+
+    session = db()
+    svc = VerificationApprovalService(session)
+    record = _find(session, VerificationCommandApproval, approval_id, "check approval")
+
+    if not _has_interactive_terminal():
+        console.print(
+            f"[red]Approval NOT granted ({REASON_INTERACTIVE_TERMINAL_REQUIRED}): interactive "
+            "human confirmation with both stdin and stdout attached to a terminal (TTY) is "
+            "required. Non-interactive approval (including --yes) is not permitted.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    # --yes never bypasses interactive human confirmation or capability issuance.
+    _ = yes
+    confirmation = prompt_verification_approval(record)
+    if confirmation is None:
+        console.print("Approval NOT granted (default No or non-TTY).")
+        raise typer.Exit(code=1)
+
+    try:
+        approved = svc.grant_approval(
+            record.id,
+            approved_by=actor,
+            confirmation=confirmation,
+            actor_type="human_cli",
+        )
+    except VerificationApprovalError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+    console.print(
+        f"Verification approval {approved.id}: {approved.status} "
+        f"(expires {approved.expires_at.isoformat()})"
+    )
+    if record.proposal_id:
+        _say(f"Now run the checks: agentos integration verify {short_id(record.proposal_id)}")
+
+
+@verification_approvals_app.command("revoke")
+def verification_approvals_revoke(
+    approval_id: str = typer.Argument(..., help="Verification approval request ID"),
+    actor: str = typer.Option("cli", "--actor", help="Human actor name"),
+    reason: str | None = typer.Option(None, "--reason", help="Optional revocation reason"),
+) -> None:
+    """Take back permission for a check command."""
+    from app.database.models import VerificationCommandApproval
+    from app.workspaces.verification_approval import (
+        VerificationApprovalError,
+        VerificationApprovalService,
+    )
+
+    session = db()
+    svc = VerificationApprovalService(session)
+    try:
+        record = _find(session, VerificationCommandApproval, approval_id, "check approval")
+        revoked = svc.revoke_approval(record.id, revoked_by=actor, reason=reason)
+    except VerificationApprovalError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from None
+    console.print(f"Verification approval {revoked.id}: {revoked.status}")
+
+
+def _print_found(title: str, reports: list[ProviderStatusReport], none: str) -> None:
+    """Show what is set up, and only name the rest."""
+    missing = ConnectionState.NOT_CONFIGURED
+    found = [report for report in reports if report.connection_state != missing]
+    if found:
+        console.print(_render_provider_group_table(title, found))
+    else:
+        _say(f"{title}: {none}")
+    rest = [report.provider_type for report in reports if report.connection_state == missing]
+    if rest:
+        _say(f"  Not set up: {', '.join(rest)}", style="dim")
+
+
+def _render_provider_group_table(title: str, reports: list[ProviderStatusReport]) -> Table:
+    table = Table(title=title, title_justify="left")
+    table.add_column("ID", no_wrap=True)
+    table.add_column("State", overflow="fold")
+    table.add_column("Details", overflow="fold")
+    for report in reports:
+        states = list(
+            dict.fromkeys(
+                state.value for state in (report.connection_state, *report.additional_states)
+            )
+        )
+        facts = [
             report.detail,
+            f"sign-in: {report.auth_source}" if report.auth_source else "",
+            f"cost: {report.eligibility_status.value}",
+        ]
+        table.add_row(
+            report.provider_type,
+            Text(", ".join(states[:3])),
+            Text("; ".join(fact for fact in facts if fact)),
         )
     return table
 
@@ -1806,7 +2790,7 @@ def providers_list_cmd() -> None:
     console.print(_render_provider_group_table("Inference Providers", report.inference_providers))
     console.print(
         _render_provider_group_table(
-            "Research & Search Providers (Credential Onboarding Only — Execution Phase 3)",
+            "Web search (allow it with `agentos models allow-search <name>`)",
             report.research_providers,
         )
     )
@@ -1844,7 +2828,7 @@ def providers_inspect(provider: str) -> None:
     table.add_row("Auth Source", str(status_info["auth_source"]))
     table.add_row(
         "Execution Implemented",
-        "yes" if status_info["execution_implemented"] else "no (deferred Phase 3)",
+        "yes" if status_info["execution_implemented"] else "not yet",
     )
     table.add_row("Capabilities", str(status_info.get("capabilities_summary", {})))
     table.add_row("Detail", str(status_info.get("detail", "")))
@@ -1904,31 +2888,23 @@ def credentials_status() -> None:
     btable.add_column("Value")
     btable.add_row("Platform", backend.platform)
     btable.add_row("Backend", f"{backend.backend_module}.{backend.backend_name}")
-    btable.add_row("Secure", "[green]yes[/green]" if backend.is_secure else "[red]no[/red]")
+    btable.add_row("Secure", "yes" if backend.is_secure else "no")
     btable.add_row("Available", "yes" if backend.available else "no")
     btable.add_row("Detail", backend.reason)
     console.print(btable)
 
     rows = manager.get_status(env_var_map=registry.env_var_map())
-    table = Table(title="Stored Credential Metadata (No Secrets Stored in SQLite)")
-    table.add_column("Provider")
-    table.add_column("Category")
-    table.add_column("Field")
-    table.add_column("Method")
-    table.add_column("Status")
-    table.add_column("In Keychain")
-    table.add_column("Env Set")
-    table.add_column("Rotations")
+    table = _table("Stored Keys (values are never shown)", "Provider", "Field", "Status", "Source")
     for row in rows:
+        sources = [
+            "Keychain" if row.has_secret_in_store else "",
+            "environment" if row.has_env_fallback else "",
+        ]
         table.add_row(
             row.provider_type,
-            row.category,
             row.credential_name,
-            row.auth_method,
             row.connection_status,
-            "yes" if row.has_secret_in_store else "no",
-            "yes" if row.has_env_fallback else "no",
-            str(row.rotation_count),
+            " and ".join(item for item in sources if item) or "not set",
         )
     console.print(table)
 
@@ -1968,6 +2944,13 @@ def connect_provider(
         console.print(f"[red]Cannot store credentials: {backend.reason}[/red]")
         raise typer.Exit(code=1)
 
+    if not TerminalPromptDriver().is_interactive():
+        _fail(
+            "A key can only be typed at a terminal, where it stays hidden. "
+            f"Run `agentos connect {desc.provider_type}` in one.",
+            code=2,
+        )
+
     secrets: dict[str, str] = {}
     for spec in desc.credential_fields:
         if spec.is_secret:
@@ -1986,6 +2969,10 @@ def connect_provider(
         console.print(f"[red]{service.credentials.redactor.redact(str(exc))}[/red]")
         raise typer.Exit(code=1) from None
     console.print(_render_provider_group_table("Connection Status", [report]))
+    if desc.provider_type in HOSTED_PROVIDERS:
+        _say("AgentOS uses a hosted model only after you allow it:")
+        _say("  agentos models discover")
+        _say(f"  agentos models allow {desc.provider_type}")
 
 
 @app.command("disconnect")
@@ -2003,6 +2990,40 @@ def disconnect_provider_cmd(
     console.print(_render_provider_group_table("Disconnected", [report]))
 
 
+def _legacy_databases() -> list[Path]:
+    """Databases of earlier versions in this folder. They are only ever reported."""
+    current = _database_path().resolve(strict=False)
+    found: list[Path] = []
+    for candidate in (Path.cwd() / "agentos.db", Path.cwd() / "backend" / "agentos.db"):
+        resolved = candidate.resolve(strict=False)
+        if resolved.is_file() and resolved != current and resolved not in found:
+            found.append(resolved)
+    return found
+
+
+def _import_command(path: Path) -> str:
+    return f"agentos db import --source {shlex.quote(str(path))}"
+
+
+def _prepare_database(*, fresh: bool) -> None:
+    """Create or upgrade the database. An older one is never imported without being asked."""
+    path = _database_path()
+    exists = path.is_file() and path.stat().st_size > 0
+    if exists and current_revision(path) == SCHEMA_REVISION:
+        return
+    legacy = _legacy_databases()
+    if not exists and legacy and not fresh:
+        _say("An AgentOS database from an earlier version is in this folder:", style="yellow")
+        for item in legacy:
+            _say(f"  {item}")
+        _say("Nothing was imported or changed. Choose one:")
+        _say(f"  Keep that data:  {_import_command(legacy[0])}")
+        _say("                   then: agentos setup")
+        _say("  Start empty:     agentos setup --fresh")
+        raise typer.Exit(code=0)
+    _upgrade_database()
+
+
 @app.command("setup")
 def setup_cmd(
     non_interactive: bool = typer.Option(
@@ -2010,8 +3031,12 @@ def setup_cmd(
         "--non-interactive",
         help="Run full discovery and report without interactive prompts",
     ),
+    fresh: bool = typer.Option(
+        False, "--fresh", help="Start with an empty database even if an older one was found"
+    ),
 ) -> None:
-    """First-run discovery and optional secure provider onboarding wizard."""
+    """Prepare AgentOS on this Mac: database, Keychain check, and what is installed."""
+    _prepare_database(fresh=fresh)
     session = db()
     service = _get_provider_onboarding(session)
     report = asyncio.run(service.discover_all())
@@ -2023,7 +3048,7 @@ def setup_cmd(
     summary.add_row("Platform", "ok", report.platform)
     summary.add_row(
         "Secure Keychain",
-        "[green]verified[/green]" if report.keychain_status.is_secure else "[red]unavailable[/red]",
+        "verified" if report.keychain_status.is_secure else "unavailable",
         f"{report.keychain_status.backend_module}.{report.keychain_status.backend_name}",
     )
     summary.add_row(
@@ -2039,22 +3064,20 @@ def setup_cmd(
     )
     console.print(summary)
 
-    console.print(_render_provider_group_table("Senior Coding Agents", report.coding_agents))
-    console.print(_render_provider_group_table("Inference Providers", report.inference_providers))
-    console.print(
-        _render_provider_group_table(
-            "Research & Search Providers (Credential Onboarding Only — Execution Phase 3)",
-            report.research_providers,
-        )
-    )
+    legacy = _legacy_databases()
+    if legacy:
+        console.print("\n[yellow]Legacy SQLite database(s) detected (left untouched):[/yellow]")
+        for path in legacy:
+            _say(f"  {path}")
+            _say(f"  To use it instead of the current one: {_import_command(path)} --replace")
 
-    if report.suggestions:
-        console.print("\n[bold]Optional Connection Suggestions[/bold]")
-        for suggestion in report.suggestions:
-            console.print(f"  - {suggestion}")
+    _print_found("Senior Coding Agents", report.coding_agents, "none. Changing code needs one")
+    _print_found("Free models", report.inference_providers, "none (optional)")
+    _print_found("Web search", report.research_providers, "none (optional)")
+    _say("How to set one up: agentos connect <name>", style="dim")
 
     if not non_interactive and console.is_terminal:
-        console.print("\n[dim]All providers are optional; AgentOS works with Ollama alone.[/dim]")
+        _say("\nModel providers are optional. Changing code needs a coding agent.", style="dim")
         if typer.confirm("Connect a provider now?", default=False):
             choice = typer.prompt("Provider ID to connect (or 'skip')", default="skip").strip()
             if choice and choice.lower() != "skip":
@@ -2062,54 +3085,57 @@ def setup_cmd(
 
 
 @app.command()
-def doctor() -> None:
-    session = db()
-    manager = CredentialManager(session)
-    backend = manager.check_backend()
-    cfg = InferenceConfig()
-    mode = _get_persisted_routing_mode(session)
-    service = _get_provider_onboarding(session)
-    report = asyncio.run(service.discover_all())
+def doctor(
+    as_json: bool = typer.Option(False, "--json", help="Print the results as JSON"),
+) -> None:
+    """Check this installation and say how to fix what is wrong. Changes nothing."""
+    checks = asyncio.run(run_checks(cli_database=_CLI_DATABASE_OVERRIDE))
+    problems = sum(check.status == "problem" for check in checks)
+    if as_json:
+        import json
 
-    table = Table(title="AgentOS Doctor")
-    table.add_column("Check")
-    table.add_column("Status")
-    table.add_column("Evidence")
-    table.add_row("Python", "ok", __import__("sys").version.split()[0])
-    table.add_row("SQLite", "ok", str(engine.url))
-    table.add_row(
-        "Secure Keychain",
-        "ok" if backend.is_secure else "unavailable",
-        f"{backend.backend_module}.{backend.backend_name}",
-    )
-    table.add_row(
-        "FREE_ONLY Policy",
-        "enforced" if mode == RoutingMode.FREE_ONLY else mode.value,
-        f"paid_api_usage.enabled={cfg.paid_api_usage.enabled}",
-    )
-    table.add_row(
-        "Git", "available" if shutil.which("git") else "missing", shutil.which("git") or ""
-    )
-    for item in report.coding_agents:
-        table.add_row(
-            f"Coding: {item.display_name}",
-            item.connection_state.value,
-            item.detail,
-        )
-    for item in report.inference_providers:
-        table.add_row(
-            f"Inference: {item.display_name}",
-            item.connection_state.value,
-            f"auth={item.auth_source}, eligibility={item.eligibility_status.value}",
-        )
-    for item in report.research_providers:
-        table.add_row(
-            f"Research: {item.display_name}",
-            item.connection_state.value,
-            "deferred_phase_3",
-        )
-    console.print(table)
+        typer.echo(json.dumps([check.model_dump() for check in checks], indent=2))
+    else:
+        table = Table(title="AgentOS Doctor", title_justify="left")
+        table.add_column("Check", no_wrap=True)
+        table.add_column("Result", no_wrap=True)
+        table.add_column("Details", overflow="fold")
+        styles = {"ok": "green", "warning": "yellow", "problem": "red"}
+        for check in checks:
+            table.add_row(check.name, Text(check.status, styles[check.status]), Text(check.detail))
+        console.print(table)
+        fixes = [check for check in checks if check.fix]
+        if fixes:
+            _say("\nWhat to do:")
+            for check in fixes:
+                _say(f"  {check.name}: {check.fix}")
+        if not problems:
+            _say("\nNo problems found." if not fixes else "\nNo problems; the notes are optional.")
+    if problems:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:
-    app()
+    """Entry point of the ``agentos`` command."""
+    try:
+        app()
+    except (KeyboardInterrupt, EOFError):
+        _say("Stopped.", style="yellow")
+        raise SystemExit(130) from None
+    except Exception as exc:
+        import traceback
+
+        log_event(
+            "command_failed",
+            level="ERROR",
+            component="cli",
+            fields={"error": str(exc), "traceback": traceback.format_exc()[-4000:]},
+        )
+        _say(
+            SecretRedactor().redact_text(f"Something went wrong: {type(exc).__name__}: {exc}"),
+            style="red",
+        )
+        _say("Details are in `agentos logs`. `agentos doctor` checks your installation.")
+        raise SystemExit(1) from None
+    finally:
+        _close_cli_resources()

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-EXPECTED_HEAD = "a7b5c2d4e608"
+EXPECTED_HEAD = "e2b7a9c4d815"
 
 
 def _write_temp_alembic_ini(tmp_path: Path, default_db: Path) -> Path:
@@ -131,6 +131,7 @@ def test_env_override_migrates_only_override_db_and_preserves_default(tmp_path: 
     override_tables = _table_names(override_db)
     assert "alembic_version" in override_tables
     assert "provider_credentials" in override_tables
+    assert "verification_command_approvals" in override_tables
     assert _integrity_check(override_db) == "ok"
 
     # Default DB completely untouched by the override migration.
@@ -163,8 +164,7 @@ def test_offline_sql_uses_env_override_and_never_leaks_password(tmp_path: Path) 
     offline_db = tmp_path / "offline_target.db"
     ini_path = _write_temp_alembic_ini(tmp_path, default_db)
 
-    # Use a historical revision range that does not call `sa.inspect(bind)` in offline mode.
-    # (Later revisions starting at c9d2a730f114 inspect live connections; do not alter history.)
+    # One revision is enough here; test_stage1_paths_db_import_packaging.py runs all of them.
     offline = _run_alembic(
         ini_path,
         ["upgrade", "3b9182ebb27b:4d1713ecb7b2", "--sql"],
@@ -189,15 +189,118 @@ def test_offline_sql_uses_env_override_and_never_leaks_password(tmp_path: Path) 
     assert secret_pw not in combined
     assert "AGENTOS_DATABASE_URL" in combined
 
-    # Valid offline PostgreSQL URL proves offline mode switches dialect from AGENTOS_DATABASE_URL
-    # and never leaks the embedded password in SQL or logs.
+    # Non-SQLite backend must fail closed even in offline mode without leaking embedded password.
     pg_url = f"postgresql://agentos_user:{secret_pw}@localhost:5432/agentos"
     pg_offline = _run_alembic(
         ini_path,
         ["upgrade", "3b9182ebb27b:4d1713ecb7b2", "--sql"],
         env_override_url=pg_url,
     )
-    assert pg_offline.returncode == 0, pg_offline.stderr
-    assert "PostgresqlImpl" in pg_offline.stderr
-    assert "CREATE TABLE provider_turns" in pg_offline.stdout
-    assert secret_pw not in f"{pg_offline.stdout}\n{pg_offline.stderr}"
+    assert pg_offline.returncode != 0
+    pg_combined = f"{pg_offline.stdout}\n{pg_offline.stderr}"
+    assert "UNSUPPORTED_DATABASE_BACKEND" in pg_combined
+    assert secret_pw not in pg_combined
+
+
+def test_alembic_env_url_rejects_non_sqlite_backend(tmp_path: Path) -> None:
+    default_db = tmp_path / "unused.db"
+    ini_path = _write_temp_alembic_ini(tmp_path, default_db)
+    proc = _run_alembic(
+        ini_path,
+        ["current"],
+        env_override_url="postgresql://user:pass@localhost:5432/agentos",
+    )
+    assert proc.returncode != 0
+    assert "UNSUPPORTED_DATABASE_BACKEND" in f"{proc.stdout}\n{proc.stderr}"
+    assert not default_db.exists()
+
+
+def test_alembic_env_url_rejects_relative_sqlite_path(tmp_path: Path) -> None:
+    default_db = tmp_path / "unused.db"
+    ini_path = _write_temp_alembic_ini(tmp_path, default_db)
+    proc = _run_alembic(
+        ini_path,
+        ["current"],
+        env_override_url="sqlite:///./relative_forbidden.db",
+    )
+    assert proc.returncode != 0
+    assert "INVALID_DATABASE_URL" in f"{proc.stdout}\n{proc.stderr}"
+    assert not (BACKEND_DIR / "relative_forbidden.db").exists()
+
+
+def test_alembic_env_url_honors_environment_precedence(tmp_path: Path) -> None:
+    ini_db = tmp_path / "ini_db.db"
+    env_db = tmp_path / "env_db.db"
+    ini_path = _write_temp_alembic_ini(tmp_path, ini_db)
+    proc = _run_alembic(
+        ini_path,
+        ["upgrade", "head"],
+        env_override_url=f"sqlite:///{env_db}",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert env_db.exists()
+    assert not ini_db.exists()
+
+
+def test_alembic_env_url_uses_canonical_default_when_config_blank(tmp_path: Path) -> None:
+    home = tmp_path / "agentos_home"
+    blank_ini = tmp_path / "blank_alembic.ini"
+    blank_ini.write_text(
+        "\n".join(
+            [
+                "[alembic]",
+                f"script_location = {BACKEND_DIR / 'alembic'}",
+                f"prepend_sys_path = {BACKEND_DIR}",
+                "path_separator = os",
+                "sqlalchemy.url =",
+                "",
+                "[loggers]",
+                "keys = root",
+                "[handlers]",
+                "keys = console",
+                "[formatters]",
+                "keys = generic",
+                "[logger_root]",
+                "level = WARN",
+                "handlers = console",
+                "[handler_console]",
+                "class = StreamHandler",
+                "args = (sys.stderr,)",
+                "formatter = generic",
+                "[formatter_generic]",
+                "format = %(levelname)-5.5s %(message)s",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.pop("AGENTOS_DATABASE_URL", None)
+    env["AGENTOS_HOME"] = str(home)
+    home.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(blank_ini), "upgrade", "head"],
+        cwd=str(tmp_path),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (home / "agentos.db").exists()
+    assert not (tmp_path / "agentos.db").exists()
+
+
+def test_alembic_url_error_does_not_expose_credentials(tmp_path: Path) -> None:
+    default_db = tmp_path / "unused.db"
+    ini_path = _write_temp_alembic_ini(tmp_path, default_db)
+    secret = "TOP_SECRET_CRED_VALUE_XYZ_987"
+    for bad_url in (
+        f"postgresql://admin:{secret}@db.internal:5432/prod",
+        f"mysql://root:{secret}@localhost/agentos",
+        f"not-a-url://user:{secret}@host/db",
+    ):
+        proc = _run_alembic(ini_path, ["current"], env_override_url=bad_url)
+        assert proc.returncode != 0
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        assert secret not in combined

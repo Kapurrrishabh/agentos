@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import platform
-import re
 from collections.abc import Iterable
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict
+
+from app.security.redaction import SecretRedactor
 
 # Explicitly allowlisted secure OS keyring backend module+class prefixes.
 _SECURE_BACKEND_PREFIXES: tuple[str, ...] = (
@@ -26,17 +26,15 @@ _INSECURE_MARKERS: tuple[str, ...] = (
     "keyrings.alt",
 )
 
-# Common provider API key shapes redacted defensively even if unregistered.
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgsk_[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"\bsk-or-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bnvapi-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\btvly-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bBSA[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bexa-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-)
+__all__ = [
+    "CredentialValidationError",
+    "KeychainBackendStatus",
+    "SecretRedactor",
+    "SecureBackendError",
+    "assert_no_secret_in_payload",
+    "secure_store",
+    "verify_secure_keyring_backend",
+]
 
 
 class SecureBackendError(RuntimeError):
@@ -60,55 +58,24 @@ class KeychainBackendStatus(BaseModel):
     reason: str
 
 
-class SecretRedactor:
-    """In-memory redactor preventing known secrets and key-shaped tokens from leaking."""
-
-    def __init__(self, initial_secrets: Iterable[str] = ()) -> None:
-        self._secrets: set[str] = set()
-        for value in initial_secrets:
-            self.register(value)
-
-    def register(self, secret: str | None) -> None:
-        if secret and len(secret.strip()) >= 6:
-            self._secrets.add(secret.strip())
-
-    def clear(self) -> None:
-        self._secrets.clear()
-
-    def redact(self, text: str) -> str:
-        if not text:
-            return text
-        result = text
-        # Replace longest secrets first so overlapping substrings cannot leak prefixes.
-        for secret in sorted(self._secrets, key=len, reverse=True):
-            if secret in result:
-                result = result.replace(secret, "[REDACTED]")
-        for pattern in _SECRET_PATTERNS:
-            result = pattern.sub("[REDACTED]", result)
-        return result
-
-    def redact_mapping(self, data: dict[str, Any]) -> dict[str, Any]:
-        redacted: dict[str, Any] = {}
-        for key, value in data.items():
-            if isinstance(value, str):
-                redacted[key] = self.redact(value)
-            elif isinstance(value, dict):
-                redacted[key] = self.redact_mapping(value)
-            elif isinstance(value, list):
-                redacted[key] = [
-                    self.redact(item) if isinstance(item, str) else item for item in value
-                ]
-            else:
-                redacted[key] = value
-        return redacted
-
-
 def assert_no_secret_in_payload(payload: object, secrets: Iterable[str]) -> None:
-    """Raise CredentialValidationError if any supplied secret appears in payload."""
-    serialized = repr(payload)
+    """Raise CredentialValidationError if any non-empty supplied secret appears in payload.
+
+    Follows the same short-secret contract as ``SecretRedactor.register()``:
+    ignores only non-strings, empty strings, and whitespace-only values. Fails
+    closed if ``repr(payload)`` raises without exposing the payload or exception.
+    """
+    try:
+        serialized = repr(payload)
+    except Exception:
+        raise CredentialValidationError(
+            "Unable to serialize payload for secret-leakage verification; operation aborted."
+        ) from None
     for secret in secrets:
+        if not isinstance(secret, str):
+            continue
         clean = secret.strip()
-        if clean and len(clean) >= 6 and clean in serialized:
+        if clean and clean in serialized:
             raise CredentialValidationError(
                 "Secret leakage detected in non-secret payload; operation aborted."
             )
@@ -128,6 +95,16 @@ def _unwrap_chainer_backend(backend: object) -> object | None:
         if any(fqn.startswith(prefix) for prefix in _SECURE_BACKEND_PREFIXES):
             return candidate
     return None
+
+
+def secure_store(backend: object) -> object:
+    """Return the verified store itself, never a chain that may write somewhere else first."""
+    if backend.__class__.__qualname__ != "ChainerBackend":
+        return backend
+    inner = _unwrap_chainer_backend(backend)
+    if inner is None:
+        raise SecureBackendError("The keyring chain contains no verified secure store.")
+    return inner
 
 
 def verify_secure_keyring_backend(

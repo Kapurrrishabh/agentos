@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -106,10 +107,10 @@ class _FakeSeniorBackend(AgentProvider):
         return ProviderUsage(usage_source="fake")
 
 
-def test_aliases_and_all_14_normalized_event_types() -> None:
+def test_aliases_and_all_normalized_event_types() -> None:
     assert SeniorAgentInterface is AgentProvider
     assert CodingAgentBackend is AgentProvider
-    assert len(NormalizedAgentEventType) == 14
+    assert len(NormalizedAgentEventType) == 15
 
     cases = [
         ("codex", "thread/started", {}, NormalizedAgentEventType.SESSION_STARTED),
@@ -141,6 +142,7 @@ def test_aliases_and_all_14_normalized_event_types() -> None:
         ("codex", "turn/completed", {}, NormalizedAgentEventType.TURN_COMPLETED),
         ("codex", "error", {}, NormalizedAgentEventType.ERROR),
         ("acp", "session/cancel", {}, NormalizedAgentEventType.CANCELLATION),
+        ("codex", "new/unrecognized/event", {}, NormalizedAgentEventType.UNKNOWN),
     ]
     seen = set()
     for provider, raw, payload, expected in cases:
@@ -170,10 +172,11 @@ def test_capability_matrix_persisted_separately_from_health(tmp_path: Path) -> N
         matrix = CodingAgentCapabilityMatrix.model_validate(
             prov.capabilities_json["capability_matrix"]
         )
-        assert matrix.file_write == CapabilityState.VERIFIED
+        assert matrix.file_write == CapabilityState.SUPPORTED_UNTESTED
+        assert matrix.authentication == CapabilityState.VERIFIED
         assert matrix.shell_execution == CapabilityState.BLOCKED_BY_POLICY
         assert matrix.session_resume == CapabilityState.UNSUPPORTED
-        assert matrix.usage_reporting == CapabilityState.UNKNOWN
+        assert matrix.usage_reporting == CapabilityState.SUPPORTED_UNTESTED
     finally:
         db.close()
         eng.dispose()
@@ -242,7 +245,13 @@ def test_coding_agent_router_respects_capabilities_context_and_reliability(tmp_p
         )
         db.add(s_agy)
         db.flush()
-        db.add(ProviderTurn(session_id=s_agy.id, status="completed", final_output="ok"))
+        # Long enough ago not to count as recent use of its quota.
+        earlier = datetime.now(UTC) - timedelta(days=3)
+        db.add(
+            ProviderTurn(
+                session_id=s_agy.id, status="completed", final_output="ok", started_at=earlier
+            )
+        )
         db.commit()
 
         router = CodingAgentRouter(db)

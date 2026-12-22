@@ -54,6 +54,14 @@ def _ensure_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
+def _normalize_lock_timestamps(lock: WorkspaceLock) -> None:
+    """Restore UTC-aware values after SQLite strips timezone metadata on reads."""
+    for field in ("heartbeat_at", "expires_at", "released_at"):
+        value = getattr(lock, field)
+        if value is not None:
+            setattr(lock, field, _ensure_utc(value))
+
+
 def _is_pid_alive(pid: int | None) -> bool | None:
     """Return True if process exists, False if confirmed gone, None if unknown."""
     if pid is None or pid <= 0:
@@ -109,8 +117,15 @@ class WorkspaceLockManager:
         bind = self.db.get_bind()
         return bind.dialect.name == "sqlite"
 
-    def _begin_immediate(self) -> None:
-        """Acquire a SQLite write reservation upfront to eliminate TOCTOU acquisition races."""
+    def _begin_immediate(self, *, caller_owned_txn: bool) -> None:
+        """Acquire a SQLite write reservation when not already inside a caller transaction.
+
+        When ``caller_owned_txn`` is ``True``, flushes without committing or issuing
+        ``BEGIN IMMEDIATE`` so caller rollbacks undo lock writes too.
+        """
+        if caller_owned_txn:
+            self.db.flush()
+            return
         if not self._is_sqlite():
             return
         if self.db.in_transaction():
@@ -150,6 +165,8 @@ class WorkspaceLockManager:
     ) -> WorkspaceLock:
         if lock_type not in ("read", "write"):
             raise ValueError(f"Invalid lock_type: {lock_type}")
+        # Capture BEFORE _resolve_context(), which triggers SQLAlchemy 2.0 autobegin.
+        caller_owned_txn = self.db.in_transaction()
         project, _workspace, _task = self._resolve_context(
             project_id=project_id, workspace_id=workspace_id, task_id=task_id
         )
@@ -162,7 +179,7 @@ class WorkspaceLockManager:
 
         while True:
             try:
-                self._begin_immediate()
+                self._begin_immediate(caller_owned_txn=caller_owned_txn)
                 now = datetime.now(UTC)
                 active_locks = (
                     self.db.query(WorkspaceLock)
@@ -186,8 +203,12 @@ class WorkspaceLockManager:
                         existing.session_id = session_id or existing.session_id
                         existing.pid = effective_pid
                         self.db.add(existing)
-                        self.db.commit()
-                        self.db.refresh(existing)
+                        if caller_owned_txn:
+                            self.db.flush()
+                        else:
+                            self.db.commit()
+                            self.db.refresh(existing)
+                            _normalize_lock_timestamps(existing)
                         return existing
 
                     # Shared reads are compatible with other reads
@@ -200,7 +221,8 @@ class WorkspaceLockManager:
                         break
 
                 if conflict is not None:
-                    self.db.rollback()
+                    if not caller_owned_txn:
+                        self.db.rollback()
                     if time.monotonic() < deadline:
                         time.sleep(
                             min(poll_interval_seconds, max(0.01, deadline - time.monotonic()))
@@ -241,15 +263,27 @@ class WorkspaceLockManager:
                         "pid": effective_pid,
                     },
                 )
-                self.db.commit()
-                self.db.refresh(lock)
+                if caller_owned_txn:
+                    self.db.flush()
+                else:
+                    self.db.commit()
+                    self.db.refresh(lock)
+                    _normalize_lock_timestamps(lock)
                 return lock
             except OperationalError as exc:
-                self.db.rollback()
+                if not caller_owned_txn:
+                    self.db.rollback()
                 if "locked" in str(exc).lower() and time.monotonic() < deadline:
                     time.sleep(min(poll_interval_seconds, max(0.01, deadline - time.monotonic())))
                     continue
                 raise LockConflictError(f"Database busy acquiring lock: {exc}") from exc
+
+    def _finish(self, caller_owned_txn: bool) -> None:
+        """Save lock changes without committing work the caller has not finished."""
+        if caller_owned_txn:
+            self.db.flush()
+        else:
+            self.db.commit()
 
     def renew(
         self,
@@ -258,6 +292,7 @@ class WorkspaceLockManager:
         task_id: str | None = None,
         lease_seconds: int | None = None,
     ) -> WorkspaceLock:
+        caller_owned_txn = self.db.in_transaction()
         lock = self.db.get(WorkspaceLock, lock_id)
         if lock is None:
             raise ValueError(f"Lock not found: {lock_id}")
@@ -270,8 +305,9 @@ class WorkspaceLockManager:
         lock.heartbeat_at = now
         lock.expires_at = now + timedelta(seconds=lease)
         self.db.add(lock)
-        self.db.commit()
+        self._finish(caller_owned_txn)
         self.db.refresh(lock)
+        _normalize_lock_timestamps(lock)
         return lock
 
     def release(
@@ -281,6 +317,7 @@ class WorkspaceLockManager:
         task_id: str | None = None,
         actor_id: str | None = None,
     ) -> WorkspaceLock:
+        caller_owned_txn = self.db.in_transaction()
         lock = self.db.get(WorkspaceLock, lock_id)
         if lock is None:
             raise ValueError(f"Lock not found: {lock_id}")
@@ -305,7 +342,7 @@ class WorkspaceLockManager:
                 "resource_path": lock.resource_path or "./",
             },
         )
-        self.db.commit()
+        self._finish(caller_owned_txn)
         self.db.refresh(lock)
         return lock
 
@@ -393,13 +430,14 @@ class WorkspaceLockManager:
         create_checkpoint: bool = True,
     ) -> dict[str, object]:
         """Safely reclaim an expired lock only after passing recovery safety checks."""
+        caller_owned_txn = self.db.in_transaction()
         evidence = self.inspect_recovery_safety(lock_id)
         if not evidence["safe_to_reclaim"]:
             raise LockRecoveryError(
                 f"Refusing to reclaim lock {lock_id}: {', '.join(evidence['reasons'])}"
             )
 
-        self._begin_immediate()
+        self._begin_immediate(caller_owned_txn=caller_owned_txn)
         try:
             lock = self.db.get(WorkspaceLock, lock_id)
             if lock is None:
@@ -436,10 +474,14 @@ class WorkspaceLockManager:
                 actor_id=actor_id,
                 metadata=audit_evidence,
             )
-            self.db.commit()
+            if caller_owned_txn:
+                self.db.flush()
+            else:
+                self.db.commit()
             return audit_evidence
         except Exception:
-            self.db.rollback()
+            if not caller_owned_txn:
+                self.db.rollback()
             raise
 
     def recover_project(self, project_id: str) -> dict[str, list[dict[str, object]]]:

@@ -47,10 +47,12 @@ def map_ollama_capabilities(raw_caps: list[str] | tuple[str, ...] | None) -> Mod
         )
     return ModelCapabilities(
         tool_calling=has_tools,
+        # Ollama itself forces the reply into the requested format, whatever the model.
         structured_output=True if has_completion else None,
         streaming=True,
         reasoning=has_thinking if has_thinking else None,
-        code_generation=True if has_completion else None,
+        # How good a model is at code is not declared, so it is not claimed.
+        code_generation=None,
         vision=has_vision if has_vision else False,
         raw_capabilities=caps,
         supported_profiles=tuple(profiles),

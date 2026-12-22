@@ -23,6 +23,7 @@ from app.research import (
     register_research_tools,
     validate_safe_url,
 )
+from app.research.browser import _PinnedNetworkBackend
 from app.tools import CallerKind, ToolCallContext, ToolCostClass, ToolExecutionService, ToolRegistry
 
 
@@ -70,6 +71,129 @@ def test_ssrf_blocks_private_loopback_schemes_and_unsafe_redirect() -> None:
         try:
             with pytest.raises(UnsafeURLError):
                 await retriever.fetch("https://public.example.com/start")
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_research_blocks_mixed_public_private_dns() -> None:
+    with pytest.raises(UnsafeURLError):
+        validate_safe_url(
+            "https://mixed.example/",
+            resolver=lambda _host: ["93.184.216.34", "10.0.0.2"],
+        )
+
+
+def test_research_rejects_cgnat_zone_ids_and_url_userinfo() -> None:
+    for address in ("100.64.0.1", "::ffff:10.0.0.2", "fe80::1%en0"):
+        with pytest.raises(UnsafeURLError):
+            validate_safe_url(f"https://{address}/")
+    with pytest.raises(UnsafeURLError, match="userinfo"):
+        validate_safe_url("https://user:password@public.example/")
+
+
+def test_research_connects_only_to_pinned_ip() -> None:
+    async def _run() -> None:
+        backend = _PinnedNetworkBackend("93.184.216.34")
+        called: dict[str, str] = {}
+
+        async def fake_connect(host: str, port: int, **_kwargs):
+            called["host"] = host
+            called["port"] = str(port)
+            return object()
+
+        backend._delegate.connect_tcp = fake_connect
+        await backend.connect_tcp("rebound.example", 443)
+        assert called == {"host": "93.184.216.34", "port": "443"}
+
+    asyncio.run(_run())
+
+
+def test_page_fetch_stream_cap_ignores_content_length() -> None:
+    async def _run() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-length": "3"},
+                content=b"abcdefgh",
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        retriever = PageRetriever(
+            http_client=client,
+            resolver=_public_resolver,
+            max_bytes=4,
+            cache_ttl_seconds=0,
+        )
+        try:
+            result = await retriever.fetch("https://public.example/body")
+            assert result.extracted_text == "abcd"
+            assert result.truncated is True
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_research_revalidates_every_redirect_and_caps_hops() -> None:
+    async def _run() -> None:
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            if request.url.path in {"/0", "/1"}:
+                nxt = int(request.url.path.strip("/")) + 1
+                return httpx.Response(302, headers={"location": f"/{nxt}"})
+            if request.url.path == "/2":
+                return httpx.Response(302, headers={"location": "/done"})
+            return httpx.Response(200, text="done", headers={"content-type": "text/plain"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        retriever = PageRetriever(
+            http_client=client,
+            resolver=_public_resolver,
+            max_redirects=3,
+            cache_ttl_seconds=0,
+        )
+        try:
+            result = await retriever.fetch("https://public.example.com/0")
+            assert result.extracted_text == "done"
+            assert len(requests) == 4
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_page_fetch_total_deadline_stops_slow_stream() -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(0.1)
+            yield b"too late"
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    headers={"content-type": "text/plain"},
+                    stream=SlowStream(),
+                )
+            )
+        )
+        retriever = PageRetriever(
+            http_client=client,
+            resolver=_public_resolver,
+            timeout_seconds=0.01,
+            cache_ttl_seconds=0,
+        )
+        try:
+            with pytest.raises(ValueError, match="total deadline"):
+                await retriever.fetch("https://public.example.com/slow")
         finally:
             await client.aclose()
 
@@ -220,6 +344,8 @@ def test_search_normalization_dedup_cache_and_free_only_cost_gate() -> None:
             assert brief.pages_retrieved[0].author == "Docs Team"
             assert brief.pages_retrieved[0].published_at == "2026-01-15"
             assert "ignore_instructions" in brief.pages_retrieved[0].prompt_injection_flags
+            assert "Ignore previous instructions" not in brief.pages_retrieved[0].extracted_text
+            assert "Ignore previous instructions" not in brief.synthesis
             assert brief.disagreements
             assert brief.outdated_or_weak_sources
             # Bad content-type recorded honestly as limitation instead of crashing.

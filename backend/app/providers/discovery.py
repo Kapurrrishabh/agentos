@@ -1,9 +1,11 @@
 import asyncio
 import importlib.util
-import shutil
+import os
 from dataclasses import dataclass
 
 from app.providers.executable import find_provider_executable
+from app.providers.process import run_provider_command
+from app.security.env_policy import EnvProfile
 
 
 @dataclass(frozen=True)
@@ -17,64 +19,92 @@ class ProviderDiscovery:
     authentication: str
 
 
-async def _run_version(executable: str, args: tuple[str, ...]) -> str | None:
+CODEX_ACCOUNT_TIMEOUT_SECONDS = 10.0
+
+
+async def _output(
+    executable: str | None, *args: str, profile: EnvProfile, require_success: bool = False
+) -> str | None:
+    if executable is None:
+        return None
+    result = await run_provider_command(executable, *args, profile=profile)
+    if result is None or (require_success and result[0] != 0):
+        return None
+    return result[1]
+
+
+async def _version(executable: str | None, profile: EnvProfile) -> str | None:
+    text = await _output(executable, "--version", profile=profile, require_success=True)
+    lines = (text or "").strip().splitlines()
+    return lines[0] if lines else None
+
+
+def _codex_sdk_available() -> bool:
+    # The SDK brings its own program, which would sidestep AGENTOS_PROVIDER_PATH.
+    if "AGENTOS_PROVIDER_PATH" in os.environ and find_provider_executable("codex") is None:
+        return False
+    return importlib.util.find_spec("openai_codex") is not None
+
+
+async def _codex_authentication() -> str:
+    if not _codex_sdk_available():
+        return "UNKNOWN"
+    from app.providers.codex.adapter import CodexSDKProvider
+
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-    except (FileNotFoundError, TimeoutError, OSError):
-        return None
-    if process.returncode != 0:
-        return None
-    text = output.decode("utf-8", errors="replace").strip()
-    return text.splitlines()[0] if text else None
+        async with asyncio.timeout(CODEX_ACCOUNT_TIMEOUT_SECONDS):
+            signed_in = await CodexSDKProvider().account_signed_in()
+    except Exception:
+        return "UNKNOWN"
+    return "AUTHENTICATED" if signed_in else "UNAUTHENTICATED"
 
 
-async def discover_providers() -> list[ProviderDiscovery]:
+async def discover_providers(*, check_auth: bool = False) -> list[ProviderDiscovery]:
+    """Find installed coding agents using local commands only.
+
+    Copilot has no local sign-in check: asking it needs a live prompt on the user's account, so
+    that happens only with ``check_auth=True``. Otherwise its sign-in state is UNKNOWN.
+    """
     agy = find_provider_executable("agy")
     copilot = find_provider_executable("copilot")
+    codex = find_provider_executable("codex")
+    codex_sdk_installed = _codex_sdk_available()
 
-    agy_version = await _run_version(agy, ("--version",)) if agy else None
-    copilot_version = await _run_version(copilot, ("--version",)) if copilot else None
+    async def copilot_user() -> str | None:
+        if not check_auth:
+            return None
+        args = ("-p", "/user", "--silent", "--output-format", "json")
+        return await _output(copilot, *args, profile=EnvProfile.COPILOT)
 
-    agy_acp_help = await _run_help(agy, ("acp", "--help")) if agy else None
-    copilot_acp_help = await _run_help(copilot, ("--acp", "--help")) if copilot else None
-
-    agy_usage_help = await _run_help(agy, ("usage", "--help")) if agy else None
-
-    agy_authentication = "UNKNOWN"
-    if agy:
-        agy_login = await _run_help(agy, ("login", "--status"))
-        if agy_login and "Signed in as" in agy_login:
-            agy_authentication = "AUTHENTICATED"
-
-    copilot_authentication = "UNKNOWN"
-    if copilot:
-        copilot_user = await _run_help(
-            copilot,
-            ("-p", "/user", "--silent", "--output-format", "json"),
-        )
-        if copilot_user and "session.start" in copilot_user:
-            copilot_authentication = "AUTHENTICATED"
-
-    codex_sdk_installed = importlib.util.find_spec("openai_codex") is not None
-    codex_authentication = "UNKNOWN"
-    if codex_sdk_installed:
-        try:
-            sdk = __import__("openai_codex")
-            async with sdk.AsyncCodex() as codex:
-                account = await codex.account()
-                codex_authentication = (
-                    "AUTHENTICATED"
-                    if getattr(account, "account", None) is not None
-                    else "UNAUTHENTICATED"
-                )
-        except Exception:
-            codex_authentication = "UNKNOWN"
+    (
+        agy_version,
+        copilot_version,
+        codex_version,
+        agy_acp_help,
+        copilot_acp_help,
+        agy_usage_help,
+        agy_login,
+        copilot_account,
+        codex_authentication,
+    ) = await asyncio.gather(
+        _version(agy, EnvProfile.ANTIGRAVITY),
+        _version(copilot, EnvProfile.COPILOT),
+        _version(codex, EnvProfile.CODEX),
+        _output(agy, "acp", "--help", profile=EnvProfile.ANTIGRAVITY),
+        _output(copilot, "--acp", "--help", profile=EnvProfile.COPILOT),
+        _output(agy, "usage", "--help", profile=EnvProfile.ANTIGRAVITY),
+        _output(agy, "login", "--status", profile=EnvProfile.ANTIGRAVITY),
+        copilot_user(),
+        _codex_authentication(),
+    )
+    agy_authentication = (
+        "AUTHENTICATED" if agy_login and "Signed in as" in agy_login else "UNKNOWN"
+    )
+    copilot_authentication = (
+        "AUTHENTICATED"
+        if copilot_account and "session.start" in copilot_account
+        else "UNKNOWN"
+    )
 
     return [
         ProviderDiscovery(
@@ -98,25 +128,10 @@ async def discover_providers() -> list[ProviderDiscovery]:
         ProviderDiscovery(
             provider_type="codex",
             display_name="OpenAI Codex",
-            executable_path=shutil.which("codex")
-            or ("openai-codex" if codex_sdk_installed else None),
-            version=None,
+            executable_path=codex or ("openai-codex" if codex_sdk_installed else None),
+            version=codex_version,
             acp_supported=False,
             usage_supported=codex_sdk_installed,
             authentication=codex_authentication,
         ),
     ]
-
-
-async def _run_help(executable: str, args: tuple[str, ...]) -> str | None:
-    try:
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-    except (FileNotFoundError, TimeoutError, OSError):
-        return None
-    return output.decode("utf-8", errors="replace")

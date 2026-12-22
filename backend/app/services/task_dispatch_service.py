@@ -18,9 +18,11 @@ from app.database.models import (
     TaskCheckpoint,
 )
 from app.database.models import Session as SessionRow
+from app.models.provider import serialize_provider_usage
 from app.providers.base import AgentProvider
 from app.providers.manager import ProviderManager
 from app.providers.mock_provider import MockProvider
+from app.security.redaction import SecretRedactor
 from app.services.approval_service import ApprovalService
 from app.services.workspace_service import WorkspaceService
 from app.workspaces.ownership import FileOwnershipManager
@@ -486,6 +488,7 @@ class TaskDispatchService:
         turn.provider_turn_id = result.provider_turn_id
         turn.status = "completed"
         turn.final_output = result.output
+        turn.usage_json = SecretRedactor().redact_mapping(serialize_provider_usage(result.usage))
         turn.completed_at = datetime.now(UTC)
         provider_session.status = "completed"
         provider_session.closed_at = datetime.now(UTC)

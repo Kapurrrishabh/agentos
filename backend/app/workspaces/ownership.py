@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import posixpath
 from datetime import UTC, datetime, timedelta
@@ -19,8 +18,10 @@ from app.database.models import (
     Task,
     Workspace,
 )
+from app.security.file_policy import match_segment_glob
 
-GLOB_CHARS = frozenset("*?[]")
+# Brackets are ordinary characters, as in app/blog/[slug]/page.tsx; see _segment_to_regex.
+GLOB_CHARS = frozenset("*?")
 EntryKind = Literal["file", "directory", "glob"]
 AccessMode = Literal["read", "write"]
 
@@ -98,8 +99,11 @@ def normalize_project_path(
     project_root: str | Path,
     *,
     allow_glob: bool = True,
+    literal: bool = False,
 ) -> tuple[str, EntryKind]:
     """Validate and normalize a path or glob relative to the canonical project root.
+
+    ``literal`` is for the name of a file that exists or changed: no character is special in it.
 
     Returns `(normalized_posix_path, entry_kind)`. Directory entries end with `/`.
     Raises `InvalidOwnershipPathError` on traversal, absolute escape, or symlink escape.
@@ -108,13 +112,13 @@ def normalize_project_path(
         raise InvalidOwnershipPathError("Path must be a string")
     if "\x00" in raw_path:
         raise InvalidOwnershipPathError("Path must not contain NUL bytes")
-    stripped = raw_path.strip()
+    stripped = raw_path if literal else raw_path.strip()
     if not stripped:
         raise InvalidOwnershipPathError("Path must not be empty")
 
     root = Path(project_root).resolve()
-    is_dir_hint = stripped.endswith("/") or stripped.endswith("\\")
-    posix_candidate = stripped.replace("\\", "/")
+    is_dir_hint = stripped.endswith("/") or (stripped.endswith("\\") and not literal)
+    posix_candidate = stripped if literal else stripped.replace("\\", "/")
 
     # Reject drive letters or UNC-style prefixes
     if len(posix_candidate) >= 2 and posix_candidate[1] == ":" and posix_candidate[0].isalpha():
@@ -153,7 +157,7 @@ def normalize_project_path(
 
     parts = [] if normalized == "." else normalized.split("/")
 
-    if _is_glob(normalized):
+    if _is_glob(normalized) and not literal:
         if not allow_glob:
             raise InvalidOwnershipPathError(f"Glob pattern not allowed here: {raw_path}")
         static_prefix = _glob_static_prefix(normalized)
@@ -162,6 +166,9 @@ def normalize_project_path(
         return normalized, "glob"
 
     _check_no_symlink_escape(root, parts)
+    if literal:
+        # As a folder it would match every pattern that could match something inside it.
+        return normalized.rstrip("/"), "file"
 
     full_path = root.joinpath(*parts) if parts else root
     if is_dir_hint or (full_path.exists() and full_path.is_dir()):
@@ -180,7 +187,7 @@ def _dir_contains(dir_norm: str, target_norm: str) -> bool:
 
 def _match_glob_against_path(pattern: str, kind: EntryKind, target: str) -> bool:
     target_clean = target.rstrip("/")
-    if fnmatch.fnmatchcase(target_clean, pattern):
+    if target_clean and match_segment_glob(target_clean, pattern, case_sensitive=True):
         return True
     if kind == "directory":
         # Directory ownership overlaps a glob if the glob could match anything under that directory
@@ -191,10 +198,12 @@ def _match_glob_against_path(pattern: str, kind: EntryKind, target: str) -> bool
             return True
         if not static:
             return True
-        # Check if glob matches directory itself
-        if fnmatch.fnmatchcase(target_clean + "/", pattern):
+        # Check if glob matches directory itself or a synthetic child inside it
+        if match_segment_glob(target_clean + "/", pattern, case_sensitive=True):
             return True
-    # Also check pattern with /** style suffix normalized to *
+        if match_segment_glob(target_clean + "/__probe__", pattern, case_sensitive=True):
+            return True
+    # Trailing /** covers everything inside the prefix directory
     if pattern.endswith("/**"):
         dir_prefix = pattern[:-3].rstrip("/")
         if _dir_contains(dir_prefix + "/" if dir_prefix else "", target_clean):
@@ -223,7 +232,9 @@ def paths_overlap(
             return True
         if _dir_contains(prefix_a + "/", prefix_b) or _dir_contains(prefix_b + "/", prefix_a):
             return True
-        return fnmatch.fnmatchcase(path_a, path_b) or fnmatch.fnmatchcase(path_b, path_a)
+        return match_segment_glob(path_a, path_b, case_sensitive=True) or match_segment_glob(
+            path_b, path_a, case_sensitive=True
+        )
 
     if kind_a == "glob":
         return _match_glob_against_path(path_a, kind_b, path_b)  # type: ignore[arg-type]
@@ -681,38 +692,46 @@ class FileOwnershipManager:
         target_path: str,
         project_root: str | Path,
         worktree_root: str | Path | None = None,
+        task_id: str | None = None,
+        project_id: str | None = None,
     ) -> bool:
-        """Check whether writing `target_path` is authorized by active write ownership.
+        """Fail-closed check whether writing ``target_path`` has active write ownership.
 
-        If a workspace has NO active ownership records declared at all, returns True
-        (so callers explicitly decide whether ownership is mandatory). If active ownership
-        records exist, the target must match at least one active `write` claim.
+        Zero active ownership claims always return ``False``. Read-only claims,
+        expired claims, missing workspace/project records, mismatched task/project
+        bindings, path traversal, and symlink escapes all return ``False``.
         """
         workspace = self.db.get(Workspace, workspace_id)
         if workspace is None:
             return False
+        project = self.db.get(Project, workspace.project_id)
+        if project is None:
+            return False
+        if project_id is not None and workspace.project_id != project_id:
+            return False
+        if task_id is not None and workspace.task_id is not None and workspace.task_id != task_id:
+            return False
         self.expire_stale(workspace.project_id)
-        active = (
-            self.db.query(FileOwnership)
-            .filter(
-                FileOwnership.workspace_id == workspace.id,
-                FileOwnership.status == "active",
-            )
-            .all()
+        query = self.db.query(FileOwnership).filter(
+            FileOwnership.workspace_id == workspace.id,
+            FileOwnership.project_id == workspace.project_id,
+            FileOwnership.status == "active",
+            FileOwnership.access_mode == "write",
         )
+        if task_id is not None:
+            query = query.filter(FileOwnership.task_id == task_id)
+        active = query.all()
         if not active:
-            return True
+            return False
 
         check_root = Path(worktree_root or project_root).resolve()
         try:
-            norm, kind = normalize_project_path(target_path, check_root, allow_glob=False)
+            norm, kind = normalize_project_path(target_path, check_root, literal=True)
         except InvalidOwnershipPathError:
             return False
 
         return any(
-            row.access_mode == "write"
-            and paths_overlap(norm, kind, row.normalized_path, row.entry_kind)
-            for row in active
+            paths_overlap(norm, kind, row.normalized_path, row.entry_kind) for row in active
         )
 
     def validate_changed_files(
@@ -720,9 +739,13 @@ class FileOwnershipManager:
         *,
         workspace: Workspace,
         changed_files: list[str],
-        require_declared: bool = False,
+        require_declared: bool = True,
     ) -> dict[str, object]:
-        """Validate changed files against the workspace's active write ownership claims."""
+        """Validate changed files against the workspace's active write ownership claims.
+
+        Fail-closed by default (``require_declared=True``): if no active write
+        ownership claims exist, any changed file is reported as a violation.
+        """
         project = self.db.get(Project, workspace.project_id)
         if project is None:
             raise ValueError(f"Project not found: {workspace.project_id}")
@@ -731,6 +754,7 @@ class FileOwnershipManager:
             self.db.query(FileOwnership)
             .filter(
                 FileOwnership.workspace_id == workspace.id,
+                FileOwnership.project_id == project.id,
                 FileOwnership.status == "active",
                 FileOwnership.access_mode == "write",
             )
@@ -749,7 +773,7 @@ class FileOwnershipManager:
         violations: list[str] = []
         for file_path in changed_files:
             try:
-                norm, kind = normalize_project_path(file_path, base_root, allow_glob=False)
+                norm, kind = normalize_project_path(file_path, base_root, literal=True)
             except InvalidOwnershipPathError:
                 violations.append(file_path)
                 continue

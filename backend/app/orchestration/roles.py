@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.inference.schemas.capability import PrivacyPolicy
+from app.orchestration.contract import READING_WORKERS, Plane, TaskContract
 from app.orchestration.reasoning import ReasoningProfile
 from app.tools.schemas import ToolExecutionPath
 
@@ -30,6 +31,7 @@ class TaskClassification(BaseModel):
     task_type: Literal[
         "simple_research",
         "code_explanation",
+        "general_reasoning",
         "doc_summary",
         "test_generation",
         "implementation",
@@ -216,3 +218,55 @@ class IntelligentTaskAllocator:
                 task.estimated_direct_senior_tokens - task.estimated_delegation_overhead_tokens,
             ),
         )
+
+
+_CLASS_OF = {
+    "architecture": "architecture",
+    "code_review": "code_review",
+    "code_explanation": "code_explanation",
+    "simple_research": "simple_research",
+    "general_reasoning": "general_reasoning",
+}
+
+
+def allocate_plane(contract: TaskContract) -> TaskContract:
+    """Let the allocator decide where a step is worked on, from what the step needs."""
+    decision = IntelligentTaskAllocator().allocate(
+        TaskClassification(
+            task_type=_CLASS_OF.get(contract.task_type, "implementation"),  # type: ignore[arg-type]
+            complexity=contract.complexity,
+            risk=contract.risk,
+            required_capabilities=contract.capabilities,
+            required_tools=contract.tools,
+            acceptance_criteria=contract.acceptance_criteria,
+            requires_file_mutation=contract.writes_files,
+        )
+    )
+    # Reading for a senior who judges it in the next step. Nothing is decided or changed here.
+    prepares = (
+        contract.judged_later
+        and contract.role in READING_WORKERS
+        and contract.complexity != "high"
+    )
+    if contract.risk == "high" and prepares:
+        return contract.model_copy(
+            update={
+                "plane": Plane.INFERENCE,
+                "allocated_because": "It only reads, and a senior agent judges it next.",
+                "cost_ceiling": "free",
+            }
+        )
+    plane, because = Plane.INFERENCE, decision.rationale
+    if contract.task_type == "simple_research":
+        plane = Plane.RESEARCH
+    if decision.tier == "senior_coding_agent":
+        plane = Plane.SENIOR
+    elif contract.risk == "high" or contract.complexity == "high":
+        plane, because = Plane.SENIOR, "High risk or complexity needs a senior agent."
+    return contract.model_copy(
+        update={
+            "plane": plane,
+            "allocated_because": because,
+            "cost_ceiling": "senior_quota" if plane is Plane.SENIOR else "free",
+        }
+    )

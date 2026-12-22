@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,6 +11,7 @@ from app.database.models import Project
 from app.memory.graph_store import ProjectGraphStore
 from app.memory.indexer import ProjectIndexer
 from app.memory.markdown_store import MarkdownMemoryStore
+from app.security.git import run_git
 from app.tools.registry import ToolRegistry
 from app.tools.schemas import (
     DataSensitivity,
@@ -116,13 +116,7 @@ class CodeIntelligenceService:
         return {"stats": self.graph.stats(), "architecture_memory": arch_text}
 
     def analyze_changed_files(self) -> dict[str, object]:
-        proc = subprocess.run(
-            ["git", "diff", "--name-only"],
-            cwd=str(self.project_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = run_git(self.project_root, "diff", "--name-only", check=False)
         changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         safe_changed = [
             f for f in changed if _is_safe_project_file(self.project_root / f, self.project_root)

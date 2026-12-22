@@ -2,31 +2,34 @@ import os
 from logging.config import fileConfig
 
 from sqlalchemy import create_engine, pool
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
 
 from alembic import context
 from app.database.models import Base
-
-DEFAULT_DATABASE_URL = "sqlite:///./agentos.db"
+from app.paths import DatabaseConfigError, resolve_app_paths, validate_sqlite_database_url
 
 config = context.config
-if config.config_file_name:
+# `agentos db upgrade` reports in its own words; Alembic's log is for developers.
+if config.config_file_name and "agentos_database_url" not in config.attributes:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
 
 
 def resolve_database_url(alembic_config) -> str:
-    """Resolve the authoritative Alembic database URL without exposing credentials.
+    """Resolve the authoritative Alembic SQLite URL without exposing credentials.
 
     Precedence:
-      1. `AGENTOS_DATABASE_URL` environment variable (authoritative runtime override).
-      2. Configured `sqlalchemy.url` option from `alembic.ini` / programmatic `Config`.
-      3. Default fallback `sqlite:///./agentos.db`.
+      0. A URL passed by AgentOS itself, which has already chosen and backed up the database.
+      1. ``AGENTOS_DATABASE_URL`` environment variable (authoritative runtime override).
+      2. Configured ``sqlalchemy.url`` option from ``alembic.ini`` / programmatic ``Config``.
+      3. Canonical ``AppPaths.database_path`` (no implicit CWD-relative fallback).
     """
+    explicit_url = getattr(alembic_config, "attributes", {}).get("agentos_database_url")
     env_url = os.environ.get("AGENTOS_DATABASE_URL", "").strip()
-    if env_url:
+    if explicit_url:
+        raw_url = explicit_url
+        source = "agentos db upgrade"
+    elif env_url:
         raw_url = env_url
         source = "AGENTOS_DATABASE_URL"
     else:
@@ -35,17 +38,15 @@ def resolve_database_url(alembic_config) -> str:
             raw_url = configured
             source = "sqlalchemy.url"
         else:
-            raw_url = DEFAULT_DATABASE_URL
-            source = "default"
+            raw_url = f"sqlite:///{resolve_app_paths().database_path}"
+            source = "AppPaths"
 
     try:
-        make_url(raw_url)
-    except ArgumentError as exc:
-        raise ValueError(
-            f"Invalid SQLAlchemy database URL supplied via {source}."
-        ) from exc.__class__("Invalid database URL")
+        normalized_url, _path = validate_sqlite_database_url(raw_url, source=source)
+    except DatabaseConfigError as exc:
+        raise ValueError(f"{exc.reason_code}: {exc}") from None
 
-    return raw_url
+    return normalized_url
 
 
 def run_migrations_offline() -> None:

@@ -175,6 +175,7 @@ def test_three_execution_paths_cache_truncation_policy_and_audit(tmp_path: Path)
     broker = ToolBroker(reg, executor=executor)
 
     tool_model = ModelProfileInfo(
+        context_limit=32768,
         provider_type="groq",
         model_id="tool-capable",
         display_name="Tool Model",
@@ -183,6 +184,8 @@ def test_three_execution_paths_cache_truncation_policy_and_audit(tmp_path: Path)
         capabilities=ModelCapabilities(tool_calling=True, structured_output=True),
     )
     small_model = ModelProfileInfo(
+        size_bytes=815_000_000,
+        context_limit=32768,
         provider_type="ollama",
         model_id="gemma3:1b",
         display_name="Small Model",

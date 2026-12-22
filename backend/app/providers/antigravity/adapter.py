@@ -5,7 +5,6 @@ from typing import Any
 
 from app.models.provider import (
     AccountAuthInfo,
-    CapabilityState,
     CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
@@ -14,19 +13,56 @@ from app.models.provider import (
     ProviderSession,
     ProviderUsage,
     QuotaConfidence,
+    observed_provider_usage,
 )
 from app.providers.acp_client import (
     ACPError,
     ACPTransport,
-    acp_event_text,
+    acp_allow_once,
+    acp_turn_status,
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
-from app.providers.events import normalize_provider_event
+from app.providers.capabilities import declared_capabilities
 from app.providers.executable import find_provider_executable
+from app.providers.process import run_provider_command
+from app.security.env_policy import EnvProfile
+
+
+def _build_acp_permission_resolver(
+    mode: Any,
+    *,
+    allowed_write_root: str,
+    owned_paths: list[str] | None,
+    upstream_resolver: Any | None,
+    read_root: str,
+):
+    from app.workforce.permissions import PermissionGuard
+
+    guard = PermissionGuard(mode)
+
+    async def _resolver(params: dict[str, Any]) -> dict[str, Any]:
+        check = guard.evaluate_acp_permission(
+            params,
+            allowed_write_root=allowed_write_root,
+            owned_paths=owned_paths,
+            read_root=read_root,
+        )
+        if check.allowed:
+            return acp_allow_once(params)
+        if check.requires_confirmation and upstream_resolver is not None:
+            return await upstream_resolver(params)
+        return {"outcome": "cancelled"}
+
+    return _resolver
 
 
 class AntigravityACPProvider(AgentProvider):
+    # A run can bring the AgentOS server, with which the agent hands jobs to free models.
+    accepts_mcp_servers = True
+    # It cannot be told to trust that server, so it may ask for each call. Then a person answers.
+    asks_before_mcp = True
+
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or find_provider_executable("agy")
         self._transports: dict[str, tuple[ACPTransport, str]] = {}
@@ -35,31 +71,32 @@ class AntigravityACPProvider(AgentProvider):
     async def health_check(self) -> ProviderHealth:
         if self.executable is None:
             return ProviderHealth(status="OFFLINE", message="agy executable not found")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.executable,
-                "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-        except (FileNotFoundError, TimeoutError, OSError) as exc:
-            return ProviderHealth(
-                status="OFFLINE", executable_path=self.executable, message=str(exc)
-            )
-        version = (
-            output.decode("utf-8", errors="replace").strip().splitlines()[0] if output else None
+        result = await run_provider_command(
+            self.executable, "--version", profile=EnvProfile.ANTIGRAVITY
         )
+        if result is None:
+            return ProviderHealth(
+                status="OFFLINE",
+                executable_path=self.executable,
+                message=f"{self.executable} did not answer --version",
+            )
+        code, output = result
+        lines = output.strip().splitlines()
         return ProviderHealth(
-            status="HEALTHY" if process.returncode == 0 else "DEGRADED",
+            status="HEALTHY" if code == 0 else "DEGRADED",
             executable_path=self.executable,
-            version=version,
+            version=lines[0] if lines else None,
         )
 
     async def authenticate_status(self) -> bool:
         if self.executable is None:
             return False
-        transport = ACPTransport(self.executable, ("acp",), cwd=str(Path.cwd()))
+        transport = ACPTransport(
+            self.executable,
+            ("acp",),
+            cwd=str(Path.cwd()),
+            env_profile=EnvProfile.ANTIGRAVITY,
+        )
         try:
             await asyncio.wait_for(transport.initialize(), timeout=15)
             return True
@@ -72,15 +109,10 @@ class AntigravityACPProvider(AgentProvider):
         if self.executable is None:
             return AccountAuthInfo(authenticated=False, auth_type="missing_executable")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self.executable,
-                "login",
-                "--status",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            result = await run_provider_command(
+                self.executable, "login", "--status", profile=EnvProfile.ANTIGRAVITY
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-            text = out.decode("utf-8", errors="replace").strip()
+            text = result[1].strip() if result is not None else ""
             signed_in = "Signed in as" in text
             return AccountAuthInfo(
                 authenticated=signed_in,
@@ -92,37 +124,13 @@ class AntigravityACPProvider(AgentProvider):
             return AccountAuthInfo(authenticated=False, auth_type="unknown")
 
     async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
-        avail = (
-            CapabilityState.VERIFIED if self.executable is not None else CapabilityState.UNSUPPORTED
-        )
-        return CodingAgentCapabilityMatrix(
-            authentication=avail,
-            session_creation=avail,
-            streaming=avail,
-            file_read=avail,
-            file_write=avail,
-            tool_calling=avail,
-            shell_execution=avail,
-            permission_requests=avail,
-            structured_output=CapabilityState.SUPPORTED_UNTESTED,
-            usage_reporting=CapabilityState.SUPPORTED_UNTESTED,
-            cancellation=CapabilityState.SUPPORTED_UNTESTED
-            if self.executable
-            else CapabilityState.UNSUPPORTED,
-            session_resume=CapabilityState.UNSUPPORTED,
-            context_capacity=CapabilityState.UNKNOWN,
-            model_availability=CapabilityState.SUPPORTED_UNTESTED
-            if self.executable
-            else CapabilityState.UNSUPPORTED,
-            workspace_support=avail,
-            sandbox_controls=avail,
-        )
+        return declared_capabilities("antigravity", available=self.executable is not None)
 
     async def get_capabilities(self) -> ProviderCapabilities:
         matrix = await self.get_capability_matrix()
         return ProviderCapabilities(
             supports_sessions=self.executable is not None,
-            supports_resume=True,
+            supports_resume=False,  # Only while the same process stays attached.
             supports_streaming=True,
             supports_cancellation=True,
             supports_usage=False,
@@ -148,19 +156,59 @@ class AntigravityACPProvider(AgentProvider):
         )
 
     async def create_session(self, config: dict[str, Any]) -> ProviderSession:
+        from app.workforce.permissions import PermissionMode, validate_write_root_and_scope
+
         if self.executable is None:
             raise ACPError("agy executable not found")
-        cwd = str(config.get("cwd") or Path.cwd())
+        raw_mode = config.get("permission_mode", PermissionMode.ASK.value)
+        try:
+            permission_mode = (
+                raw_mode
+                if isinstance(raw_mode, PermissionMode)
+                else PermissionMode(str(raw_mode).strip().upper())
+            )
+        except ValueError as exc:
+            raise ValueError(f"Unsupported Antigravity permission_mode: {raw_mode!r}") from exc
+
+        cwd = str(Path(config.get("cwd") or Path.cwd()).resolve())
+        raw_write_root = config.get("allowed_write_root")
+        raw_owned_paths = config.get("owned_paths")
+        if permission_mode in {PermissionMode.ASK, PermissionMode.AUTO_EDIT}:
+            allowed_write_root, validated_owned, err_code, err_msg = validate_write_root_and_scope(
+                raw_write_root,
+                raw_owned_paths,
+            )
+            if err_code is not None or allowed_write_root is None:
+                raise ValueError(f"{err_code}: {err_msg}")
+            owned_list: list[str] | None = list(validated_owned)
+        else:
+            allowed_write_root = str(Path(raw_write_root).resolve()) if raw_write_root else ""
+            owned_list = None
+
+        resolver = _build_acp_permission_resolver(
+            permission_mode,
+            allowed_write_root=allowed_write_root,
+            owned_paths=owned_list,
+            upstream_resolver=config.get("approval_resolver"),
+            read_root=cwd,
+        )
         agentos_session_id = str(config["agentos_session_id"])
         transport = ACPTransport(
             self.executable,
             ("acp",),
             cwd=cwd,
-            approval_resolver=config.get("approval_resolver"),
+            approval_resolver=resolver,
             request_timeout_seconds=float(config.get("request_timeout_seconds", 120)),
+            env_profile=EnvProfile.ANTIGRAVITY,
+            on_event=config.get("on_event"),
+            provider_type="antigravity",
         )
-        await transport.initialize()
-        result = await transport.new_session(cwd)
+        try:
+            await transport.initialize()
+            result = await transport.new_session(cwd, config.get("mcp_servers"))
+        except BaseException:
+            await transport.close()
+            raise
         provider_session_id = str(result["sessionId"])
         self._transports[provider_session_id] = (transport, agentos_session_id)
         return ProviderSession(
@@ -184,24 +232,11 @@ class AntigravityACPProvider(AgentProvider):
             raise ACPError("Provider session not found")
         transport, _ = self._transports[provider_session_id]
         result = await transport.prompt(provider_session_id, message)
-        events = []
-        text_chunks: list[str] = []
-        while True:
-            try:
-                message_event = transport.events.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            normalized = normalize_acp_event(message_event)
-            normalized["payload"]["normalized_type"] = normalize_provider_event(
-                "antigravity", normalized["event_type"], normalized["payload"]
-            ).value
-            events.append(normalized)
-            text_chunks.append(acp_event_text(message_event))
-        from app.models.provider import ProviderEvent
-
         return ProviderExecutionResult(
-            output=str(result.get("response", result.get("output", ""))) or "".join(text_chunks),
-            events=tuple(ProviderEvent.model_validate(event) for event in events),
+            output=str(result.get("response", result.get("output", ""))) or transport.turn_text(),
+            events=transport.turn_events(),
+            usage=observed_provider_usage("acp-prompt-result", result.get("usage")),
+            turn_status=acp_turn_status(result),
             exit_code=transport.process.returncode if transport.process is not None else None,
         )
 
@@ -231,82 +266,40 @@ class AntigravityACPProvider(AgentProvider):
         return self._last_exit_codes.get(provider_session_id)
 
     async def get_usage(self) -> ProviderUsage:
+        """Report ``agy usage`` text or JSON. It describes the account, not one turn."""
         if self.executable is None:
-            return ProviderUsage(
-                usage_source="agy-not-installed",
-                quota_confidence=QuotaConfidence.UNKNOWN,
-                quota_status="UNKNOWN",
+            return ProviderUsage(usage_source="agy-not-installed")
+
+        async def run(*args: str, timeout: float = 30.0) -> str | None:
+            result = await run_provider_command(
+                self.executable, *args, profile=EnvProfile.ANTIGRAVITY, timeout=timeout
             )
-        try:
-            help_process = await asyncio.create_subprocess_exec(
-                self.executable,
-                "usage",
-                "--help",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            help_output, _ = await asyncio.wait_for(help_process.communicate(), timeout=15)
-            if help_process.returncode != 0 or b"--json" not in help_output:
-                return ProviderUsage(
-                    usage_source="agy usage --json",
-                    quota_confidence=QuotaConfidence.UNKNOWN,
-                    quota_status="UNSUPPORTED_BY_INSTALLED_VERSION",
-                )
-            process = await asyncio.create_subprocess_exec(
-                self.executable,
-                "usage",
-                "--json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
-            if process.returncode != 0:
-                return ProviderUsage(
-                    usage_source="agy usage --json",
-                    quota_confidence=QuotaConfidence.UNKNOWN,
-                    quota_status="UNKNOWN",
-                )
-            text_output = output.decode("utf-8").strip()
-            if text_output:
-                try:
-                    payload = json.loads(text_output)
-                except json.JSONDecodeError:
-                    return ProviderUsage(
-                        usage_source="agy usage --json",
-                        usage_value=text_output,
-                        quota_confidence=QuotaConfidence.OBSERVED,
-                        quota_status="OBSERVED_TEXT_FALLBACK_NOT_JSON",
-                    )
-            else:
-                text_process = await asyncio.create_subprocess_exec(
-                    self.executable,
-                    "usage",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                text_output, _ = await asyncio.wait_for(text_process.communicate(), timeout=30)
-                raw_text = text_output.decode("utf-8").strip()
-                if text_process.returncode != 0 or not raw_text:
-                    return ProviderUsage(
-                        usage_source="agy usage",
-                        quota_confidence=QuotaConfidence.UNKNOWN,
-                        quota_status="UNKNOWN",
-                    )
-                return ProviderUsage(
-                    usage_source="agy usage",
-                    usage_value=raw_text,
-                    quota_confidence=QuotaConfidence.OBSERVED,
-                    quota_status="OBSERVED_TEXT_FALLBACK",
-                )
+            return result[1].strip() if result is not None and result[0] == 0 else None
+
+        help_text = await run("usage", "--help", timeout=15.0)
+        if help_text is None or "--json" not in help_text:
             return ProviderUsage(
                 usage_source="agy usage --json",
-                usage_value=json.dumps(payload, sort_keys=True),
-                quota_confidence=QuotaConfidence.OBSERVED,
-                quota_status="OBSERVED",
+                quota_status="UNSUPPORTED_BY_INSTALLED_VERSION",
             )
-        except (FileNotFoundError, TimeoutError, OSError, json.JSONDecodeError):
-            return ProviderUsage(
-                usage_source="agy usage --json",
-                quota_confidence=QuotaConfidence.UNKNOWN,
-                quota_status="UNKNOWN",
-            )
+        source = "agy usage --json"
+        text = await run("usage", "--json")
+        if text is None:
+            return ProviderUsage(usage_source=source)
+        status = "OBSERVED"
+        if text:
+            try:
+                text = json.dumps(json.loads(text), sort_keys=True)
+            except json.JSONDecodeError:
+                status = "OBSERVED_TEXT_FALLBACK_NOT_JSON"
+        else:
+            source, status = "agy usage", "OBSERVED_TEXT_FALLBACK"
+            text = await run("usage")
+            if not text:
+                return ProviderUsage(usage_source=source)
+        return ProviderUsage(
+            usage_source=source,
+            usage_value=text,
+            quota_confidence=QuotaConfidence.OBSERVED,
+            quota_status=status,
+        )

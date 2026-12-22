@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -15,6 +18,7 @@ from app.database.models import (
     TaskDependency,
     Workspace,
 )
+from app.security.git import changed_paths, diff_bytes, run_git, run_git_bytes, status_entries
 from app.services.workspace_service import WorkspaceService
 
 DEFAULT_PROTECTED_BRANCHES = frozenset({"main", "master"})
@@ -32,18 +36,14 @@ class MainBranchProtectionError(PermissionError):
     """Raised when an operation attempts to modify a protected branch without explicit approval."""
 
 
-def compute_diff_hash(diff_text: str) -> str:
-    return hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+def compute_diff_hash(diff: str | bytes) -> str:
+    """Hash the exact bytes, so that files in any encoding can be reviewed and approved."""
+    raw = diff if isinstance(diff, bytes) else diff.encode("utf-8", errors="surrogateescape")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        check=check,
-        capture_output=True,
-        text=True,
-    )
+    return run_git(cwd, *args, check=check)
 
 
 class GitIntegrationManager:
@@ -119,31 +119,16 @@ class GitIntegrationManager:
 
         branch = _run_git(path, "branch", "--show-current", check=False).stdout.strip()
         head_commit = self.resolve_branch_commit(path, "HEAD")
-        porcelain = _run_git(path, "status", "--porcelain=v1", check=False).stdout
 
         staged: list[str] = []
         unstaged: list[str] = []
         untracked: list[str] = []
         conflicted: list[str] = []
-
-        ignored_untracked_prefixes = (
-            "__pycache__/",
-            ".pytest_cache/",
-            ".ruff_cache/",
-            ".mypy_cache/",
-        )
-        for line in porcelain.splitlines():
-            if len(line) < 4:
-                continue
-            x, y = line[0], line[1]
-            entry = line[3:]
-            if " -> " in entry:
-                entry = entry.split(" -> ", 1)[1]
-            if x == "?" and y == "?":
-                if entry.startswith(ignored_untracked_prefixes) or entry.endswith(".pyc"):
-                    continue
+        for code, entry in status_entries(path):
+            x, y = code[0], code[1]
+            if code == "??":
                 untracked.append(entry)
-            elif "U" in (x, y) or (x == "A" and y == "A") or (x == "D" and y == "D"):
+            elif "U" in code or code in {"AA", "DD"}:
                 conflicted.append(entry)
             else:
                 if x != " ":
@@ -187,11 +172,9 @@ class GitIntegrationManager:
                 f"Task branch '{workspace.branch_name}' does not exist in {repo}"
             )
 
-        recorded_base = (workspace.file_ownership_json or {}).get("base_commit")
+        # Compare with what a merge would really change. A base recorded earlier may already
+        # contain commits that nobody has reviewed.
         effective_base = base_commit
-        if effective_base is None and isinstance(recorded_base, str) and recorded_base:
-            if self.resolve_branch_commit(repo, recorded_base):
-                effective_base = recorded_base
         if effective_base is None:
             merge_base = _run_git(
                 repo, "merge-base", baseline["base_commit"], head_commit, check=False
@@ -200,14 +183,8 @@ class GitIntegrationManager:
                 merge_base.stdout.strip() if merge_base.returncode == 0 else baseline["base_commit"]
             )
 
-        diff_files_proc = _run_git(
-            repo, "diff", "--name-only", f"{effective_base}..{head_commit}", check=False
-        )
-        committed_files = [
-            line.strip() for line in diff_files_proc.stdout.splitlines() if line.strip()
-        ]
-        diff_proc = _run_git(repo, "diff", f"{effective_base}..{head_commit}", check=False)
-        diff_text = diff_proc.stdout
+        committed_files = changed_paths(repo, effective_base, head_commit)
+        diff = diff_bytes(repo, f"{effective_base}..{head_commit}")
 
         worktree_status = self.inspect_worktree_status(workspace)
         dirty_files = (
@@ -219,9 +196,9 @@ class GitIntegrationManager:
 
         # Include uncommitted worktree diff if present so diff_hash reflects all work
         if not worktree_status["clean"] and Path(workspace.worktree_path).is_dir():
-            wt_diff = _run_git(Path(workspace.worktree_path), "diff", "HEAD", check=False).stdout
-            if wt_diff:
-                diff_text = (diff_text + "\n" + wt_diff).strip() + "\n"
+            uncommitted = diff_bytes(workspace.worktree_path, "HEAD")
+            if uncommitted:
+                diff = (diff + b"\n" + uncommitted).strip() + b"\n"
 
         # Find parent dependency task ids
         deps = (
@@ -245,8 +222,8 @@ class GitIntegrationManager:
             "changed_files": changed_files,
             "committed_files": sorted(set(committed_files)),
             "worktree_status": worktree_status,
-            "diff_text": diff_text,
-            "diff_hash": compute_diff_hash(diff_text),
+            "diff_text": diff.decode("utf-8", errors="replace"),
+            "diff_hash": compute_diff_hash(diff),
         }
 
     def validate_dependency_branches(self, project: Project, task: Task) -> dict[str, object]:
@@ -268,6 +245,8 @@ class GitIntegrationManager:
                 if parent and parent.workspace_id
                 else None
             )
+            if parent is not None and not parent.workspace_id:
+                continue  # Its result was text, so there is no branch that could be missing.
             if parent is None or parent_ws is None:
                 valid = False
                 results.append(
@@ -332,12 +311,7 @@ class GitIntegrationManager:
                 and self.resolve_branch_commit(repo, base)
                 and self.resolve_branch_commit(repo, sibling.branch_name)
             ):
-                proc = _run_git(
-                    repo, "diff", "--name-only", f"{base}..{sibling.branch_name}", check=False
-                )
-                sibling_files.update(
-                    line.strip() for line in proc.stdout.splitlines() if line.strip()
-                )
+                sibling_files.update(changed_paths(repo, base, sibling.branch_name))
             if isinstance((sibling.file_ownership_json or {}).get("files"), list):
                 sibling_files.update(str(f) for f in sibling.file_ownership_json["files"])
             shared = sorted(target_set & sibling_files)
@@ -376,25 +350,20 @@ class GitIntegrationManager:
                 "output": modern.stdout.strip(),
             }
         if "unknown option" not in modern.stderr.lower() and "usage:" not in modern.stderr.lower():
-            conflicts = [
-                line.split("\t", 1)[1].strip()
-                if "\t" in line
-                else line.replace("CONFLICT", "").strip()
-                for line in modern.stdout.splitlines()
-                if "CONFLICT" in line or "\t" in line
-            ]
-            # Extract clean file paths from CONFLICT lines when possible
-            clean_files: list[str] = []
-            for line in modern.stdout.splitlines():
-                if line.startswith("CONFLICT"):
-                    marker = " in "
-                    if marker in line:
-                        clean_files.append(line.split(marker, 1)[1].strip())
-                    else:
-                        clean_files.append(line.strip())
+            named = _run_git(
+                repo,
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                target_branch,
+                source_branch,
+                check=False,
+            ).stdout.split("\0")
             return {
                 "has_conflicts": True,
-                "conflicting_files": sorted(set(clean_files or conflicts)),
+                "conflicting_files": sorted({name for name in named[1:] if name}),
                 "output": modern.stdout.strip(),
             }
 
@@ -416,6 +385,203 @@ class GitIntegrationManager:
             "output": legacy.stdout[:4096],
         }
 
+    def preflight_problem(self, project: Project, target_branch: str) -> str | None:
+        """Return why a merge cannot start now, or ``None``. All of these are fixable."""
+        repo = Path(project.root_path).resolve()
+        current_branch = _run_git(repo, "branch", "--show-current", check=False).stdout.strip()
+        if current_branch != target_branch:
+            return (
+                f"The repository is on '{current_branch or 'detached HEAD'}', not "
+                f"'{target_branch}'. Run `git switch {target_branch}` and apply again."
+            )
+        if self.open_merge(project) is not None:
+            return (
+                "A merge is already open in this project. Finish it with `git commit` or drop it "
+                "with `git merge --abort`, then apply again."
+            )
+        dirty = [path for _code, path in status_entries(repo)]
+        if dirty:
+            shown = ", ".join(dirty[:3]) + (" ..." if len(dirty) > 3 else "")
+            return (
+                f"The target repository has uncommitted changes ({shown}). "
+                "Commit or stash them and apply again."
+            )
+        return None
+
+    def finish_interrupted_merge(
+        self, project: Project, proposal: IntegrationProposal
+    ) -> str | None:
+        """Return the merge commit if Git had made it; else clear up and return ``None``."""
+        repo = Path(project.root_path).resolve()
+        target = f"refs/heads/{proposal.target_branch}"
+        merges = _run_git(
+            repo, "log", "--merges", "--format=%H %P", "-n", "200", target, check=False
+        ).stdout.splitlines()
+        for line in merges:
+            commit, *parents = line.split()
+            if proposal.head_commit in parents[1:]:
+                return commit
+        if self.open_merge(project) == proposal.head_commit and self._untouched_own_merge(
+            repo, proposal
+        ):
+            _run_git(repo, "merge", "--abort", check=False)
+        return None
+
+    def open_merge(self, project: Project) -> str | None:
+        """The commit that is being merged in the project right now, by anyone."""
+        repo = Path(project.root_path).resolve()
+        pending = _run_git(repo, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", check=False)
+        return pending.stdout.strip() or None
+
+    def _untouched_own_merge(self, repo: Path, proposal: IntegrationProposal) -> bool:
+        """Whether the open merge is ours and holds nothing that a person added since.
+
+        A person may merge the same commit, resolve conflicts, or have staged other work. Then
+        aborting would lose it, so the merge is left for them to finish.
+        """
+        place = _run_git(repo, "rev-parse", "--git-path", "MERGE_MSG", check=False).stdout.strip()
+        try:
+            message = (repo / place).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        if not message.startswith(f"AgentOS integrate proposal {proposal.id[:8]} "):
+            return False
+        made = _run_git(
+            repo, "merge-tree", "--write-tree", "HEAD", proposal.head_commit, check=False
+        )
+        staged = _run_git(repo, "write-tree", check=False)
+        edited = _run_git(repo, "diff", "--quiet", check=False)
+        return (
+            made.returncode == staged.returncode == edited.returncode == 0
+            and made.stdout.strip() == staged.stdout.strip()
+        )
+
+    def undone_by(self, project: Project, target: str, merge_commits: list[str]) -> dict[str, str]:
+        """Find merges that a later ``git revert`` took back, with the commit that did it."""
+        repo = Path(project.root_path).resolve()
+        log = _run_git(
+            repo,
+            "log",
+            "-n",
+            "1000",
+            "--grep=This reverts commit",
+            "--format=%H %b%x00",
+            f"refs/heads/{target}",
+            check=False,
+        ).stdout.split("\0")
+        undoing: dict[str, str] = {}
+        for entry in reversed(log):  # Oldest first, because a revert can be reverted too.
+            commit, _, body = entry.strip().partition(" ")
+            for undone in re.findall(r"This reverts commit ([0-9a-f]{40})", body):
+                first = next((key for key, by in undoing.items() if by == undone), None)
+                if first is not None:
+                    del undoing[first]
+                else:
+                    undoing[undone] = commit
+        return {commit: undoing[commit] for commit in merge_commits if commit in undoing}
+
+    def brings_nothing_new(self, project: Project, head_commit: str, target: str) -> bool:
+        """Whether merging would leave ``target`` as it is, such as after a cherry-pick."""
+        repo = Path(project.root_path).resolve()
+        merged = _run_git(repo, "merge-tree", "--write-tree", target, head_commit, check=False)
+        now = _run_git(repo, "rev-parse", f"{target}^{{tree}}", check=False).stdout.strip()
+        return merged.returncode == 0 and bool(now) and merged.stdout.strip() == now
+
+    def contains_change(self, project: Project, base: str, head: str, target: str) -> bool:
+        """Whether every edit between ``base`` and ``head`` is really in the files of ``target``.
+
+        History alone does not tell: a merge may have been undone since. The edits are there if
+        they could be taken out again.
+        """
+        repo = Path(project.root_path).resolve()
+        change = run_git_bytes(
+            repo, "diff", "--binary", "--full-index", "--no-renames", f"{base}..{head}", check=False
+        )
+        if change.returncode != 0 or not change.stdout:
+            return False
+        # A file that is as it was before the change cannot contain it.
+        before, now = (
+            set(run_git(repo, "ls-tree", "-r", "-z", "--full-tree", tree).stdout.split("\0"))
+            for tree in (base, target)
+        )
+        after = set(run_git(repo, "ls-tree", "-r", "-z", "--full-tree", head).stdout.split("\0"))
+        if (before - after) & now:
+            return False
+        with tempfile.TemporaryDirectory(prefix="agentos-index-") as folder:
+            index = Path(folder) / "index"
+            loaded = run_git_bytes(repo, "read-tree", target, check=False, index=index)
+            removable = run_git_bytes(
+                repo,
+                "apply",
+                "--cached",
+                "--check",
+                "--reverse",
+                "--whitespace=nowarn",
+                "-C1",  # Lines right next to the change may have been edited since.
+                "-",
+                check=False,
+                stdin=change.stdout,
+                index=index,
+            )
+        return loaded.returncode == 0 and removable.returncode == 0
+
+    @staticmethod
+    def _same_content(repo: Path, path: Path, commit: str, name: str) -> bool:
+        if path.is_symlink() or not path.is_file():
+            return False
+        mine = _run_git(repo, "hash-object", "--", str(path), check=False).stdout.strip()
+        theirs = _run_git(repo, "rev-parse", f"{commit}:{name}", check=False).stdout.strip()
+        return bool(mine) and mine == theirs
+
+    def files_in_the_way(self, project: Project, head_commit: str) -> str | None:
+        """Name files that Git does not know and that a merge would silently replace.
+
+        Git protects untracked files, but not ignored ones, such as a private settings file that
+        the change now adds under the same name.
+        """
+        repo = Path(project.root_path).resolve()
+        added = _run_git(
+            repo,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            f"HEAD...{head_commit}",
+        ).stdout.split("\0")
+        tracked = set(_run_git(repo, "ls-files", "-z").stdout.split("\0"))
+        found: list[str] = []
+        for name in filter(None, added):
+            if name in tracked:
+                continue
+            path = repo / name
+            blocking = [
+                parent
+                for parent in path.parents
+                if parent.is_relative_to(repo)
+                and os.path.lexists(parent)
+                and (parent.is_symlink() or not parent.is_dir())
+                and parent != repo
+            ]
+            if path.is_dir() and not path.is_symlink():
+                # A folder makes room for a file. Only what Git does not know in it is at risk.
+                inside = _run_git(repo, "ls-files", "--others", "-z", "--", name).stdout
+                found.extend(item for item in inside.split("\0") if item and item not in found)
+                continue
+            if os.path.lexists(path) and not self._same_content(repo, path, head_commit, name):
+                blocking.append(path)
+            for place in blocking:
+                relative = place.relative_to(repo).as_posix()
+                if relative not in tracked and relative not in found:
+                    found.append(relative)
+        if not found:
+            return None
+        shown = ", ".join(found[:5]) + (" ..." if len(found) > 5 else "")
+        return (
+            f"These are in your folder but not in Git, and the merge would replace them: {shown}. "
+            "Move or rename them, then apply again."
+        )
+
     def apply_merge(
         self,
         project: Project,
@@ -430,20 +596,16 @@ class GitIntegrationManager:
                 "explicit approval flag required."
             )
         repo = Path(project.root_path).resolve()
-        current_branch = _run_git(repo, "branch", "--show-current", check=False).stdout.strip()
-        if current_branch != proposal.target_branch:
-            raise GitIntegrationError(
-                f"Repository is currently on '{current_branch or 'detached HEAD'}', "
-                f"not target branch '{proposal.target_branch}'. "
-                "Switch branches explicitly before applying merge."
-            )
-
-        status = _run_git(repo, "status", "--porcelain", check=False).stdout.strip()
-        if status:
-            raise GitIntegrationError(
-                "Target repository has uncommitted changes; "
-                "refusing to merge onto dirty working tree."
-            )
+        problem = self.preflight_problem(
+            project, proposal.target_branch
+        ) or self.files_in_the_way(project, proposal.head_commit)
+        if problem is not None:
+            raise GitIntegrationError(problem)
+        nothing_new = _run_git(
+            repo, "merge-base", "--is-ancestor", proposal.head_commit, "HEAD", check=False
+        )
+        if nothing_new.returncode == 0:
+            raise GitIntegrationError("There is nothing to merge: the branch already has this.")
 
         merge_proc = _run_git(
             repo,
@@ -453,12 +615,15 @@ class GitIntegrationManager:
             "-m",
             f"AgentOS integrate proposal {proposal.id[:8]} "
             f"({proposal.source_branch} -> {proposal.target_branch})",
-            proposal.source_branch,
+            # The reviewed commit, not the branch: a branch can move after approval.
+            proposal.head_commit,
             check=False,
         )
         if merge_proc.returncode != 0:
-            _run_git(repo, "merge", "--abort", check=False)
             detail = (merge_proc.stderr or merge_proc.stdout).strip()
+            if self.open_merge(project) != proposal.head_commit:
+                raise GitIntegrationError(f"Git did not start the merge: {detail}")
+            _run_git(repo, "merge", "--abort", check=False)
             raise GitIntegrationError(f"Merge failed and was aborted cleanly: {detail}")
 
         merge_commit = _run_git(repo, "rev-parse", "HEAD").stdout.strip()

@@ -1,0 +1,222 @@
+# ruff: noqa: F811 - fixtures of other test files are used by name
+"""No single senior agent may hold up the work while another one can do it."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.database.models import IntegrationProposal, Provider, RoutingDecision, Task
+from app.database.models import Session as SessionRow
+from app.routing.senior_pool import SeniorPool, available_again
+from app.services.agent_notices import stopped_by_limit
+from app.tests.fake_agent import install_fake_agent, read_log
+from app.tests.test_live_findings import QUOTA
+from app.tests.test_ordinary_projects import EDIT
+from app.tests.test_workflow_end_to_end import FIXED, Terminal, agents, git, repo  # noqa: F401
+
+ANSWER = {"say": "It adds both numbers."}
+
+
+def said(term: Terminal, line: str) -> str:
+    return " ".join(term.type(line).split())
+
+
+def used(db: Session) -> list[str]:
+    rows = db.query(SessionRow).order_by(SessionRow.created_at)
+    return [db.get(Provider, row.provider_id).provider_type for row in rows]
+
+
+@pytest.mark.parametrize("command", ["/run", "/run antigravity"])
+def test_a_used_up_quota_passes_the_task_on(
+    command: str, repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "agy", [{"say": QUOTA}])
+    install_fake_agent(agents, "copilot", [ANSWER, ANSWER])
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    out = said(term, command)
+    assert "copilot takes over" in out and "It adds both numbers." in out, out
+    assert used(production_db) == ["antigravity", "copilot"]
+    until = SeniorPool(production_db).unavailable_until("antigravity")
+    assert until and timedelta(hours=100) < until - datetime.now(UTC) < timedelta(hours=101)
+    # Another session still knows it, and wastes no turn on asking again.
+    later = Terminal(production_db, repo)
+    assert "antigravity (again" in said(later, "/status")
+    later.type("/plan --new How does calc.py add two numbers?")
+    assert "It adds both numbers." in said(later, "/run")
+    assert used(production_db)[2:] == ["copilot"]
+
+
+def test_the_step_waits_only_if_every_agent_is_used_up(
+    repo: Path, agents: Path, production_db: Session
+) -> None:
+    log = install_fake_agent(agents, "agy", [{"say": QUOTA}, ANSWER])
+    install_fake_agent(agents, "copilot", [{"say": "You've hit your usage limit. Resets in 2h"}])
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    out = said(term, "/run")
+    assert "No senior agent can do this now" in out, out
+    assert "antigravity (again" in out and "copilot (again" in out and "/run" in out
+    task = production_db.query(Task).filter_by(role_required="code_analysis_worker").one()
+    assert task.status in {"READY", "QUEUED"}, "nothing is wrong with the step"
+    asked = len(read_log(log, "prompt"))
+    assert "ALL_AGENTS_UNAVAILABLE" in said(term, "/run")
+    assert len(read_log(log, "prompt")) == asked, "no turn is spent on an agent that cannot work"
+    # A person may know better, for example after buying more quota.
+    assert "It adds both numbers." in said(term, "/run antigravity")
+    assert SeniorPool(production_db).unavailable_until("antigravity") is None
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        {"say": "I began.\n\nYou've hit your usage limit. Resets in 3h"},
+        {"say": "Error: usage limit reached", "stop": "refusal"},
+    ],
+)
+def test_half_finished_work_goes_to_the_next_agent(
+    stop: dict, repo: Path, agents: Path, production_db: Session
+) -> None:
+    half = "def add(a, b):\n    return a + b\n\n\n# sub is still missing\n"
+    install_fake_agent(agents, "copilot", [{"say": "Cause."}])
+    first = install_fake_agent(agents, "agy", [{"write": {"src/calc.py": half}, **stop}])
+    term = Terminal(production_db, repo)
+    term.type("Fix the crash in subtraction in calc.py")
+    term.type("/permission AUTO_EDIT")
+    term.type("/run copilot")
+    second = install_fake_agent(agents, "copilot", [EDIT])
+    out = said(term, "/run --scope src/")
+    assert "copilot takes over" in out and "Proposal" in out, out
+    assert len(read_log(first, "prompt")) == 1
+    prompt = read_log(second, "prompt")[-1]
+    assert prompt.startswith("Another agent began this task")
+    proposal = production_db.query(IntegrationProposal).one()
+    assert "+def sub" in proposal.diff_text and proposal.changed_files_json == ["src/calc.py"]
+    short = proposal.id[:8]
+    term.type(f"/approve {short} --accept-unverified --yes")
+    assert "Merged into main" in said(term, f"/apply {short} --allow-protected --yes")
+    assert (repo / "src" / "calc.py").read_text() == FIXED
+
+
+def test_a_task_that_changes_files_never_goes_to_codex(
+    repo: Path, agents: Path, production_db: Session, monkeypatch
+) -> None:
+    term = Terminal(production_db, repo)
+    monkeypatch.setattr(term.shell, "_installed", lambda _agent: True)
+    assert term.shell._capable_agents(read_only=False) == ["antigravity", "copilot"]
+    assert term.shell._capable_agents(read_only=True) == ["antigravity", "copilot", "codex"]
+
+
+def test_work_is_shared_and_reviews_go_to_another_agent(
+    repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "agy", [ANSWER] * 3)
+    install_fake_agent(agents, "copilot", [ANSWER] * 3)
+    term = Terminal(production_db, repo)
+    for number in range(4):
+        term.type(f"/plan --new How does calc.py add {number} numbers?")
+        term.type("/run")
+    assert used(production_db) == ["antigravity", "copilot"] * 2
+
+    install_fake_agent(agents, "copilot", [{"say": "Cause."}, EDIT, ANSWER])
+    install_fake_agent(agents, "agy", [{"say": "Fine.\nSECURITY: none"}])
+    term.type("/plan --new Add a subtraction function")
+    term.type("/permission AUTO_EDIT")
+    term.type("/run copilot")
+    term.type("/run copilot --scope src/")
+    review = production_db.query(Task).filter_by(role_required="code_reviewer").one()
+    plan = term.shell.orchestrator.choose_senior(review, ["antigravity", "copilot"])
+    assert [item.provider_type for item in plan.ranked] == ["antigravity", "copilot"]
+    assert plan.ranked[1].wrote_what_is_reviewed
+    decision = production_db.get(RoutingDecision, plan.decision_id)
+    assert decision.outcome_json["policy"]["budget"] == "senior_quota"
+
+
+def test_looking_for_agents_again_does_not_forget_a_used_up_quota(production_db: Session) -> None:
+    from app.core.provider_registry import ProviderRegistry, db_get_or_create_provider
+    from app.providers.discovery import ProviderDiscovery
+
+    db_get_or_create_provider(production_db, provider_type="copilot", display_name="Copilot")
+    production_db.commit()
+    pool = SeniorPool(production_db)
+    pool.mark_unavailable("copilot", "Resets in 5h")
+    ProviderRegistry(production_db).upsert_discovered(
+        ProviderDiscovery("copilot", "Copilot", None, None, False, False, "UNKNOWN")
+    )
+    production_db.commit()
+    assert pool.unavailable_until("copilot") is not None
+
+
+@pytest.mark.parametrize(
+    ("notice", "wait"),
+    [
+        ("Resets in 100h42m4s.", timedelta(hours=100, minutes=42, seconds=4)),
+        ("Try again in 45 minutes", timedelta(minutes=45)),
+        ("available in 2 days and 3 hours", timedelta(days=2, hours=3)),
+        ("Resets in 900 days", timedelta(days=32)),
+        ("Please sign in", timedelta(hours=1)),
+        ("Network error: could not reach the server", timedelta(minutes=1)),
+        ("resets in 1 month", timedelta(days=30)),
+        ("Resets in 99999999999d", timedelta(days=32)),
+        ("", timedelta(hours=1)),
+    ],
+)
+def test_the_time_an_agent_names_is_used(notice: str, wait: timedelta) -> None:
+    now = datetime.now(UTC)
+    assert available_again(notice, now) - now == wait
+
+
+@pytest.mark.parametrize("notice", ["Resets 3pm", "resets at 14:30", "Resets 12am"])
+def test_a_time_of_day_is_the_next_one(notice: str) -> None:
+    now = datetime.now(UTC)
+    assert timedelta(0) < available_again(notice, now) - now <= timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    ("text", "stopped"),
+    [
+        ("Done half.\n\nYou've hit your usage limit.", True),
+        ("5-hour limit reached. Resets 3pm", True),
+        (QUOTA, True),
+        ("The limiter raises an error once the usage limit is reached.", False),
+        ("You've hit your usage limit.\n\nSECURITY: none", False),
+        ("It shows 'Please sign in' to visitors without a session.", False),
+        ("Usage limit reached is now shown in red.", False),
+        ("I added a test for the case that the daily limit is used up.", False),
+    ],
+)
+def test_only_last_words_about_the_own_limit_stop_the_work(text: str, stopped: bool) -> None:
+    assert bool(stopped_by_limit(text)) is stopped
+
+
+def test_each_agent_is_asked_once_per_run(
+    repo: Path, agents: Path, production_db: Session, monkeypatch
+) -> None:
+    now = {"say": "You've hit your usage limit. Resets in 0m"}
+    logs = [install_fake_agent(agents, name, [now] * 5) for name in ("agy", "copilot")]
+    monkeypatch.setattr(SeniorPool, "unavailable_until", lambda *_args: None)
+    term = Terminal(production_db, repo)
+    term.type("How does calc.py add numbers?")
+    term.type("/run")
+    assert [len(read_log(log, "prompt")) for log in logs] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("detail", "worked", "code"),
+    [
+        ("Real failure in login.py: the form is broken", True, "AGENT_FAILED"),
+        ("You've hit your usage limit", True, "AGENT_UNAVAILABLE"),
+        ("Authentication required", False, "AGENT_UNAVAILABLE"),
+        ("The process ended with a stack trace", False, "AGENT_FAILED"),
+    ],
+)
+def test_a_failure_after_real_work_is_not_a_used_up_quota(
+    detail: str, worked: bool, code: str
+) -> None:
+    from app.services.coding_run_service import _failure_code
+
+    assert _failure_code(detail, "AGENT_FAILED", used_tools=worked, used_tokens=worked) == code

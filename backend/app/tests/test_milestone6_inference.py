@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 from typer.testing import CliRunner
 
+import app.inference.worker_pool as worker_pool_module
 from alembic import command
 from app import cli
 from app.database.models import (
@@ -89,6 +91,7 @@ def _model_info(
         display_name=model_id,
         context_limit=context_limit,
         max_output=2048,
+        size_bytes=size_bytes or (500_000_000 if location == "local" else None),
         capabilities=ModelCapabilities(
             tool_calling=tool_calling,
             structured_output=structured_output,
@@ -103,7 +106,6 @@ def _model_info(
         execution_location=location,  # type: ignore[arg-type]
         cost_classification=cost,
         privacy_tier=location,  # type: ignore[arg-type]
-        size_bytes=size_bytes,
         quality_score=quality_score,
         billing=BillingStatus(
             api_access_configured=True,
@@ -117,6 +119,8 @@ def _model_info(
 
 @pytest.mark.asyncio
 async def test_ollama_adapter_discovery_capabilities_streaming_and_tool_guard():
+    sent_chat_bodies: list[dict] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": "0.40.19"})
@@ -144,6 +148,7 @@ async def test_ollama_adapter_discovery_capabilities_streaming_and_tool_guard():
             )
         if request.url.path == "/api/chat":
             body = json.loads(request.content.decode())
+            sent_chat_bodies.append(body)
             if body.get("stream"):
                 lines = [
                     json.dumps({"message": {"content": '{"ok": '}, "done": False}),
@@ -170,10 +175,15 @@ async def test_ollama_adapter_discovery_capabilities_streaming_and_tool_guard():
             )
         return httpx.Response(404)
 
+    async def _plenty() -> float:
+        return 4096.0
+
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:11434"
     ) as client:
-        adapter = OllamaInferenceProvider(config=OllamaConfig(max_prompt_chars=2000), client=client)
+        adapter = OllamaInferenceProvider(
+            config=OllamaConfig(max_prompt_chars=2000), client=client, memory_probe=_plenty
+        )
         health = await adapter.health_check()
         assert health.status == "HEALTHY"
         models = await adapter.discover_models()
@@ -181,16 +191,15 @@ async def test_ollama_adapter_discovery_capabilities_streaming_and_tool_guard():
         assert models[0].capabilities.tool_calling is False
         assert models[0].context_limit == 32768
 
-        # Rejects unsupported tool calling honestly
-        with pytest.raises(InferenceError) as exc:
-            await adapter.generate(
-                InferenceRequest(
-                    model_id="gemma3:1b",
-                    messages=[ChatMessage(role="user", content="hi")],
-                    tools=[ToolDefinition(name="read_file", description="read")],
-                )
+        # Unverified/unsupported tool schema is omitted from provider request.
+        await adapter.generate(
+            InferenceRequest(
+                model_id="gemma3:1b",
+                messages=[ChatMessage(role="user", content="hi")],
+                tools=[ToolDefinition(name="read_file", description="read")],
             )
-        assert exc.value.info.code == "unsupported_capability"
+        )
+        assert "tools" not in sent_chat_bodies[-1]
 
         # Structured output works
         resp = await adapter.generate(
@@ -405,6 +414,48 @@ def test_router_modes_budget_memory_privacy_and_explanations(tmp_path: Path):
     eng.dispose()
 
 
+def test_context_budget_uses_conservative_utf8_estimate_and_denies_unknown_window(
+    tmp_path: Path,
+):
+    manager = ContextManager()
+    assert manager.estimate_tokens("é") == 3  # two UTF-8 bytes plus 10% rounded up
+
+    eng, db = make_db(tmp_path / "context-window.db")
+    router = InferenceRouter(db, config=InferenceConfig())
+    unknown = _model_info(
+        "ollama",
+        "unknown-window",
+        location="local",
+        cost=CostClassification.FREE_LOCAL,
+        context_limit=None,  # type: ignore[arg-type]
+        size_bytes=500_000_000,
+    )
+    plan_unknown = router.route(
+        RoutingRequirement(input_tokens_estimate=1, max_output_tokens=1), models=[unknown]
+    )
+    assert plan_unknown.selected is None
+    assert any(item["reason"] == "CONTEXT_LIMIT_UNKNOWN" for item in plan_unknown.excluded)
+
+    bounded = _model_info(
+        "ollama",
+        "bounded-window",
+        location="local",
+        cost=CostClassification.FREE_LOCAL,
+        context_limit=1024,
+        size_bytes=500_000_000,
+    )
+    at_boundary = router.route(
+        RoutingRequirement(input_tokens_estimate=512, max_output_tokens=1), models=[bounded]
+    )
+    over_boundary = router.route(
+        RoutingRequirement(input_tokens_estimate=513, max_output_tokens=1), models=[bounded]
+    )
+    assert at_boundary.selected is not None
+    assert over_boundary.selected is None
+    db.close()
+    eng.dispose()
+
+
 @pytest.mark.asyncio
 async def test_worker_pool_rate_limit_cooldown_fallback_and_restart_recovery(tmp_path: Path):
     db_path = tmp_path / "pool.db"
@@ -440,7 +491,7 @@ async def test_worker_pool_rate_limit_cooldown_fallback_and_restart_recovery(tmp
             status_code=429,
             retryable=True,
             rate_limited=True,
-            retry_after_seconds=60.0,
+            retry_after_seconds=0.01,
         ),
     )
     fallback_adapter = MockInferenceProvider(
@@ -464,7 +515,7 @@ async def test_worker_pool_rate_limit_cooldown_fallback_and_restart_recovery(tmp
     )
     assert resp.content == "fallback succeeded"
     assert resp.provider_type == "ollama"
-    assert len(rate_limited_adapter.calls) == 1  # No blind retry on 429!
+    assert len(rate_limited_adapter.calls) == 3  # Typed transient 429: 3 attempts total.
     assert limiter.is_available("groq", "primary")[0] is False
     assert db.query(RateLimitEvent).count() == 1
     assert db.query(ModelUsageSnapshot).count() == 1
@@ -506,6 +557,64 @@ async def test_worker_pool_rate_limit_cooldown_fallback_and_restart_recovery(tmp
     assert re_db.query(RoutingDecision).count() >= 2
     re_db.close()
     re_eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_pool_releases_semaphore_before_retry_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    eng, db = make_db(tmp_path / "retry-locks.db")
+    model = _model_info(
+        "groq", "retry-model", cost=CostClassification.FREE_TIER_VERIFIED
+    )
+
+    class FailOnceProvider(MockInferenceProvider):
+        def __init__(self) -> None:
+            super().__init__(provider_type="groq", models=[model], response_text="recovered")
+            self.failed_once = False
+
+        async def generate(self, request: InferenceRequest):
+            if not self.failed_once:
+                self.failed_once = True
+                raise InferenceError(
+                    InferenceErrorInfo(
+                        provider_type="groq",
+                        code="temporary_unavailable",
+                        message="transient transport failure",
+                        status_code=503,
+                        retryable=True,
+                    )
+                )
+            return await super().generate(request)
+
+    adapter = FailOnceProvider()
+    pool = InferenceWorkerPool(
+        db,
+        adapters={"groq": adapter},
+        config=InferenceConfig(retries={"max_attempts": 2, "base_delay_seconds": 0.25}),
+    )
+    acquired_during_sleep = False
+
+    async def inspect_available_capacity(_delay: float) -> None:
+        nonlocal acquired_during_sleep
+        provider_sem = pool._provider_semaphore("groq")
+        await asyncio.wait_for(provider_sem.acquire(), timeout=0.1)
+        acquired_during_sleep = True
+        provider_sem.release()
+
+    monkeypatch.setattr(worker_pool_module.asyncio, "sleep", inspect_available_capacity)
+    response = await pool._execute_single(
+        adapter=adapter,
+        request=InferenceRequest(
+            model_id="retry-model", messages=[ChatMessage(role="user", content="retry")]
+        ),
+        routing_mode="free_first",
+    )
+    assert response.content == "recovered"
+    assert acquired_during_sleep is True
+    assert pool._active_counts["groq"] == 0
+    db.close()
+    eng.dispose()
 
 
 def test_context_manager_cache_invalidation_and_tool_executor_ownership(tmp_path: Path):
@@ -621,7 +730,6 @@ async def test_m6_cli_and_alembic_upgrade_downgrade(monkeypatch, tmp_path: Path)
     command.upgrade(cfg, "head")
 
     SessionFactory = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
-    monkeypatch.setattr(cli, "engine", eng)
     monkeypatch.setattr(cli, "SessionLocal", SessionFactory)
 
     db = SessionFactory()
@@ -638,7 +746,7 @@ async def test_m6_cli_and_alembic_upgrade_downgrade(monkeypatch, tmp_path: Path)
         ["models", "status"],
         ["models", "inspect", "ollama-small"],
         ["routing", "status"],
-        ["routing", "mode", "economy"],
+        ["routing", "mode", "local_only"],
         ["routing", "simulate", "--task-type", "test_generation"],
         ["queue"],
         ["usage"],
@@ -691,3 +799,36 @@ async def test_real_ollama_gemma3_1b_smoke(tmp_path: Path):
         await adapter.close()
         db.close()
         eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_pool_omits_tools_when_capability_is_unknown(tmp_path: Path) -> None:
+    db_path = tmp_path / "tools-unknown.db"
+    engine, db = make_db(db_path)
+    model = _model_info(
+        "mock",
+        "unknown-tools",
+        location="local",
+        cost=CostClassification.FREE_LOCAL,
+        tool_calling=None,
+    )
+    registry = InferenceModelRegistry(db)
+    registry.upsert_model(model)
+    adapter = MockInferenceProvider(provider_type="mock", models=[model], response_text="ok")
+    pool = InferenceWorkerPool(
+        db,
+        adapters={"mock": adapter},
+        registry=registry,
+        config=InferenceConfig(default_mode=RoutingMode.FREE_ONLY),
+    )
+    try:
+        await pool.execute_routed(
+            requirement=RoutingRequirement(mode=RoutingMode.FREE_ONLY),
+            messages=[ChatMessage(role="user", content="run")],
+            tools=[ToolDefinition(name="danger", description="must be omitted")],
+        )
+        assert len(adapter.calls) == 1
+        assert adapter.calls[0].tools == []
+    finally:
+        db.close()
+        engine.dispose()

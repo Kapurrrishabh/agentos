@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 
@@ -46,6 +47,10 @@ class CloudflareWorkersAIProvider(InferenceProvider):
         self._account_id = (
             account_id if account_id is not None else os.environ.get("CLOUDFLARE_ACCOUNT_ID")
         )
+        if self._account_id is not None and not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", self._account_id
+        ):
+            raise ValueError("Cloudflare account_id must be a safe URL path segment.")
         self._client = client
         self._owns_client = client is None
         self._paid_usage_authorized = paid_usage_authorized
@@ -131,6 +136,9 @@ class CloudflareWorkersAIProvider(InferenceProvider):
         for entry in result:
             if not isinstance(entry, dict):
                 continue
+            kind = entry.get("task")
+            if isinstance(kind, dict) and kind.get("name", "Text Generation") != "Text Generation":
+                continue  # Speech, pictures, translation and so on.
             profile, elig = map_cloudflare_model(
                 entry,
                 configured=bool(self._api_token and self._account_id),
@@ -154,6 +162,7 @@ class CloudflareWorkersAIProvider(InferenceProvider):
         return await super().get_free_eligibility(model_id)
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
+        request = await self._gate_tool_definitions(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=False)
         started = time.monotonic()
@@ -225,6 +234,7 @@ class CloudflareWorkersAIProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
+        request = await self._gate_tool_definitions(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=True)
         async with self._get_client(timeout=request.timeout_seconds).stream(

@@ -209,7 +209,44 @@ async def test_mcp_server_stdio_handshake_tools_and_ownership_guards(tmp_path: P
     for m in await mock_inf.discover_models():
         registry.upsert_model(m)
     pool = InferenceWorkerPool(db, adapters={"ollama": mock_inf}, registry=registry)
-    server = AgentOSMCPServer(db, worker_pool=pool)
+    from datetime import UTC, datetime, timedelta
+
+    from app.database.models import ProviderCredential
+    from app.mcp.auth import ALL_MCP_SCOPES, MCPClientContext
+
+    _exp = datetime.now(UTC) + timedelta(hours=1)
+    _ref = "keychain://mcp_client/m7-test-client"
+    db.add(
+        ProviderCredential(
+            provider_type="mcp_client",
+            category="mcp",
+            credential_name=f"m7-test-client:{project.id}",
+            credential_ref=_ref,
+            auth_method="capability_token",
+            connection_status="CONNECTED",
+            expires_at=_exp,
+            metadata_json={
+                "client_id": "m7-test-client",
+                "project_id": project.id,
+                "scopes": sorted(ALL_MCP_SCOPES),
+                "token_sha256": "a" * 64,
+                "expires_at": _exp.isoformat(),
+                "revoked": False,
+            },
+        )
+    )
+    db.commit()
+    server = AgentOSMCPServer(
+        db,
+        worker_pool=pool,
+        auth_context=MCPClientContext(
+            client_id="m7-test-client",
+            project_id=project.id,
+            scopes=ALL_MCP_SCOPES,
+            credential_ref=_ref,
+            expires_at=_exp,
+        ),
+    )
 
     # Full stdio JSON-RPC round-trip
     requests = [

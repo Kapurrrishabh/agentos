@@ -71,7 +71,7 @@ class SessionBootstrapEngine:
         if project is None:
             raise ValueError(f"Project not found: {project_id}")
 
-        store = MarkdownMemoryStore(project.root_path)
+        store = MarkdownMemoryStore(project.root_path, project_id=project.id)
         if persist_artifacts:
             store.initialize()
 
@@ -105,11 +105,12 @@ class SessionBootstrapEngine:
                         ]
                 if graph_store is not None:
                     graph_context = graph_store.query_neighborhood(
-                        f"task:{task.id}", hops=2, limit=20
+                        project.id, f"task:{task.id}", hops=2, limit=20
                     )
 
         # Relevant file excerpts under remaining character budget
-        char_budget = max(800, max_input_tokens * 4)
+        # The estimator counts UTF-8 bytes plus 10%, so a token budget is worth this many bytes.
+        char_budget = max(800, max_input_tokens * 10 // 11)
         used = (
             len(global_rules)
             + len(security_rules)
@@ -131,7 +132,10 @@ class SessionBootstrapEngine:
             candidate = (root / rel).resolve()
             if not candidate.is_relative_to(root) or not candidate.is_file():
                 continue
-            excerpt_info = self.context_manager.get_file_excerpt(candidate)
+            try:
+                excerpt_info = self.context_manager.get_file_excerpt(candidate, project_root=root)
+            except PermissionError:
+                continue  # A file that no model may see, such as one with keys.
             remaining = char_budget - used
             excerpt = excerpt_info["excerpt"][:remaining]
             used += len(excerpt)
@@ -164,7 +168,7 @@ class SessionBootstrapEngine:
             relevant_files=files_payload,
             decisions_excerpt=decisions,
             api_contracts=contracts,
-            estimated_tokens=max(1, used // 4),
+            estimated_tokens=max(1, (used * 11 + 9) // 10),
         )
         checksum = sha256_text(
             json.dumps(bundle.model_dump(exclude={"bundle_checksum", "created_at"}), sort_keys=True)

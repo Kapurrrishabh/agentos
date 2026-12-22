@@ -14,6 +14,7 @@ from app.credentials.security import (
     KeychainBackendStatus,
     SecretRedactor,
     SecureBackendError,
+    secure_store,
     verify_secure_keyring_backend,
 )
 from app.database.models import AuditLog, ProviderCredential
@@ -98,10 +99,10 @@ class CredentialManager:
         if not status.is_secure or not status.available:
             raise SecureBackendError(status.reason)
         if self._keyring_backend is not None:
-            return self._keyring_backend
+            return secure_store(self._keyring_backend)
         import keyring
 
-        return keyring.get_keyring()
+        return secure_store(keyring.get_keyring())
 
     @staticmethod
     def credential_ref(provider_type: str, credential_name: str = "api_key") -> str:

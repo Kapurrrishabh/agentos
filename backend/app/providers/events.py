@@ -84,4 +84,4 @@ def normalize_provider_event(
     if "tool_call" in raw or raw in {"item/started", "item/completed", "tool_requested"}:
         return NormalizedAgentEventType.TOOL_REQUESTED
 
-    return NormalizedAgentEventType.TEXT_DELTA
+    return NormalizedAgentEventType.UNKNOWN

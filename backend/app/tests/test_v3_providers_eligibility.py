@@ -181,6 +181,7 @@ def test_strict_free_only_eligibility_and_l4_guard(tmp_path: Path):
         provider_type="ollama",
         model_id="gemma3:1b",
         display_name="gemma3:1b",
+        context_limit=8192,
         capabilities=caps,
         execution_location="local",
         cost_classification=CostClassification.FREE_LOCAL,
@@ -189,6 +190,7 @@ def test_strict_free_only_eligibility_and_l4_guard(tmp_path: Path):
         verified_at=datetime.now(UTC),
     )
     unknown_hosted = ModelProfileInfo(
+        context_limit=32768,
         provider_type="sambanova",
         model_id="sn-unknown",
         display_name="sn-unknown",
@@ -198,6 +200,7 @@ def test_strict_free_only_eligibility_and_l4_guard(tmp_path: Path):
         privacy_tier="hosted",
     )
     paid_hosted = ModelProfileInfo(
+        context_limit=32768,
         provider_type="openrouter",
         model_id="paid",
         display_name="paid",
@@ -256,3 +259,10 @@ def test_strict_free_only_eligibility_and_l4_guard(tmp_path: Path):
 
     db.close()
     eng.dispose()
+
+
+def test_cloudflare_account_id_rejects_unsafe_url_segments() -> None:
+    with pytest.raises(ValueError, match="safe URL path segment"):
+        CloudflareWorkersAIProvider(api_token="test", account_id="../attacker")
+    with pytest.raises(ValueError, match="safe URL path segment"):
+        CloudflareWorkersAIProvider(api_token="test", account_id="abc%2fdef")

@@ -25,6 +25,7 @@ from app.inference.schemas.response import (
     InferenceStreamChunk,
 )
 from app.inference.schemas.usage import ModelUsage
+from app.security.plain_error import plain_error
 
 
 def _groq_sdk_installed() -> bool:
@@ -56,7 +57,8 @@ class GroqInferenceProvider(InferenceProvider):
                     provider_type=self.provider_type,
                     code="sdk_missing",
                     message=(
-                        "Install optional package `groq` (e.g. `pip install -e '.[inference]'`)."
+                        "The `groq` package is missing. Install AgentOS with "
+                        "backend/requirements-extras.lock, as README.md shows."
                     ),
                     retryable=False,
                 )
@@ -122,7 +124,7 @@ class GroqInferenceProvider(InferenceProvider):
                 status="DEGRADED",
                 authenticated=False,
                 sdk_installed=True,
-                message=f"Groq health check failed: {exc}",
+                message=f"Groq health check failed: {plain_error(str(exc))}",
                 billing=self._billing_status(model_available=False),
             )
 
@@ -227,6 +229,7 @@ class GroqInferenceProvider(InferenceProvider):
         return kwargs
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
+        request = await self._gate_tool_definitions(request)
         client = self._ensure_client()
         kwargs = self._request_kwargs(request, stream=False)
         started = time.monotonic()
@@ -291,6 +294,7 @@ class GroqInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
+        request = await self._gate_tool_definitions(request)
         client = self._ensure_client()
         kwargs = self._request_kwargs(request, stream=True)
         try:

@@ -24,6 +24,7 @@ class ReasoningProfileSpec(BaseModel):
     max_delegation_depth: int = Field(ge=0)
     max_research_queries: int = Field(ge=0)
     max_research_sources: int = Field(ge=0)
+    # Counted conservatively as UTF-8 bytes plus 10%, about four times the real token count.
     context_token_budget: int = Field(ge=256)
     max_coding_workers: int = Field(default=1, ge=1, le=2)
     max_inference_workers: int = Field(default=1, ge=1, le=2)
@@ -42,7 +43,7 @@ PROFILE_SPECS: dict[ReasoningProfile, ReasoningProfileSpec] = {
         max_delegation_depth=1,
         max_research_queries=1,
         max_research_sources=3,
-        context_token_budget=1200,
+        context_token_budget=4800,
         max_coding_workers=1,
         max_inference_workers=1,
         review_policy="light_self_check",
@@ -56,7 +57,7 @@ PROFILE_SPECS: dict[ReasoningProfile, ReasoningProfileSpec] = {
         max_delegation_depth=2,
         max_research_queries=3,
         max_research_sources=6,
-        context_token_budget=2500,
+        context_token_budget=10000,
         max_coding_workers=1,
         max_inference_workers=1,
         review_policy="tests_and_targeted_review",
@@ -70,7 +71,7 @@ PROFILE_SPECS: dict[ReasoningProfile, ReasoningProfileSpec] = {
         max_delegation_depth=3,
         max_research_queries=5,
         max_research_sources=12,
-        context_token_budget=4000,
+        context_token_budget=16000,
         max_coding_workers=1,
         max_inference_workers=1,
         review_policy="independent_senior_review_and_full_tests",
@@ -84,7 +85,7 @@ PROFILE_SPECS: dict[ReasoningProfile, ReasoningProfileSpec] = {
         max_delegation_depth=3,
         max_research_queries=8,
         max_research_sources=20,
-        context_token_budget=6000,
+        context_token_budget=24000,
         max_coding_workers=1,
         max_inference_workers=1,
         review_policy="multi_pass_independent_senior_review_and_extra_verification",

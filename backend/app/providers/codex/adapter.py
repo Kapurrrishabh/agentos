@@ -1,23 +1,72 @@
 import importlib
-import shutil
+import json
+import os
 from typing import Any
 
 from app.models.provider import (
     AccountAuthInfo,
-    CapabilityState,
     CodingAgentCapabilityMatrix,
     ProviderAvailability,
     ProviderCapabilities,
+    ProviderEvent,
     ProviderExecutionResult,
     ProviderHealth,
     ProviderSession,
     ProviderUsage,
     QuotaConfidence,
+    TurnStatus,
+    observed_provider_usage,
 )
 from app.providers.base import AgentProvider
+from app.providers.capabilities import declared_capabilities
 from app.providers.events import normalize_provider_event
+from app.providers.executable import find_provider_executable
+from app.security.env_policy import EnvProfile, SubprocessEnvSanitizer
 
-MAX_CAPTURED_TURN_EVENTS = 128
+
+def _codex_binary(config: Any) -> str | None:
+    """Prefer the runtime bundled with the SDK, which matches its protocol version."""
+    try:
+        from openai_codex.client import _resolve_codex_bin
+
+        return str(_resolve_codex_bin(config))
+    except Exception:
+        return find_provider_executable("codex")
+
+
+MAX_EVENT_PAYLOAD_CHARS = 65_536
+
+
+def _event_payload(payload: Any) -> dict[str, Any]:
+    """Keep the whole provider payload; an oversized one is cut and says so."""
+    if hasattr(payload, "model_dump"):
+        data: Any = payload.model_dump(mode="json", by_alias=True)
+    elif isinstance(payload, dict):
+        data = payload
+    elif hasattr(payload, "__dict__"):
+        data = vars(payload)
+    else:
+        data = {} if payload is None else {"value": payload}
+    encoded = json.dumps(data, default=str)
+    if len(encoded) > MAX_EVENT_PAYLOAD_CHARS:
+        return {
+            "truncated": True,
+            "original_chars": len(encoded),
+            "preview": encoded[:MAX_EVENT_PAYLOAD_CHARS],
+        }
+    return json.loads(encoded)
+
+
+def _codex_turn_status(raw: Any, method: str) -> TurnStatus:
+    value = str(getattr(raw, "value", raw) or "")
+    known: dict[str, TurnStatus] = {
+        "completed": "completed",
+        "interrupted": "cancelled",
+        "failed": "failed",
+    }
+    if value in known:
+        return known[value]
+    return "completed" if not value and method == "turn/completed" else "unknown"
 
 
 class CodexSDKProvider(AgentProvider):
@@ -26,6 +75,8 @@ class CodexSDKProvider(AgentProvider):
         self._codex = None
         self._threads: dict[str, Any] = {}
         self._turns: dict[str, Any] = {}
+        self._events: dict[str, list[Any]] = {}
+        self._on_event: Any | None = None
 
     def _load_sdk(self) -> Any:
         if self._sdk is not None:
@@ -36,25 +87,45 @@ class CodexSDKProvider(AgentProvider):
             return None
         return self._sdk
 
+    def _client_config(self, sdk: Any, cwd: str | None = None) -> Any:
+        """Build a launch configuration that keeps other providers' keys from Codex.
+
+        ``CodexConfig.env`` only adds to a copy of the full parent environment, so the launch
+        goes through ``env -u`` to remove every variable outside the Codex allowlist.
+        """
+        allowed = SubprocessEnvSanitizer().sanitize(EnvProfile.CODEX)
+        config = sdk.CodexConfig(cwd=cwd, env=allowed)
+        binary = _codex_binary(config)
+        if binary is None:
+            raise RuntimeError("Codex executable not found")
+        launch = ["/usr/bin/env"]
+        for name in sorted(set(os.environ) - set(allowed)):
+            launch.extend(["-u", name])
+        launch.extend([binary, "app-server", "--listen", "stdio://"])
+        return sdk.CodexConfig(cwd=cwd, env=allowed, launch_args_override=tuple(launch))
+
+    async def account_signed_in(self) -> bool:
+        sdk = self._load_sdk()
+        if sdk is None:
+            return False
+        async with sdk.AsyncCodex(self._client_config(sdk)) as codex:
+            account = await codex.account()
+            return getattr(account, "account", None) is not None
+
     async def health_check(self) -> ProviderHealth:
         sdk = self._load_sdk()
         if sdk is None:
             return ProviderHealth(status="OFFLINE", message="openai-codex SDK not installed")
         return ProviderHealth(
             status="HEALTHY",
-            executable_path=shutil.which("codex"),
+            executable_path=find_provider_executable("codex"),
             version=getattr(sdk, "__version__", None),
             message="SDK import available",
         )
 
     async def authenticate_status(self) -> bool:
-        sdk = self._load_sdk()
-        if sdk is None:
-            return False
         try:
-            async with sdk.AsyncCodex() as codex:
-                account = await codex.account()
-                return bool(account and getattr(account, "account", None) is not None)
+            return await self.account_signed_in()
         except Exception:
             return False
 
@@ -63,7 +134,7 @@ class CodexSDKProvider(AgentProvider):
         if sdk is None:
             return AccountAuthInfo(authenticated=False, auth_type="sdk_missing")
         try:
-            async with sdk.AsyncCodex() as codex:
+            async with sdk.AsyncCodex(self._client_config(sdk)) as codex:
                 account = await codex.account()
                 acct_obj = getattr(account, "account", None)
                 root = getattr(acct_obj, "root", None)
@@ -80,37 +151,7 @@ class CodexSDKProvider(AgentProvider):
             return AccountAuthInfo(authenticated=False, auth_type="unknown")
 
     async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
-        sdk_ok = self._load_sdk() is not None
-        v = CapabilityState.VERIFIED if sdk_ok else CapabilityState.UNSUPPORTED
-        return CodingAgentCapabilityMatrix(
-            authentication=v,
-            session_creation=v,
-            streaming=v,
-            file_read=v,
-            file_write=v,
-            tool_calling=v,
-            shell_execution=CapabilityState.SUPPORTED_UNTESTED
-            if sdk_ok
-            else CapabilityState.UNSUPPORTED,
-            permission_requests=CapabilityState.SUPPORTED_UNTESTED
-            if sdk_ok
-            else CapabilityState.UNSUPPORTED,
-            structured_output=CapabilityState.SUPPORTED_UNTESTED
-            if sdk_ok
-            else CapabilityState.UNSUPPORTED,
-            usage_reporting=v,
-            cancellation=CapabilityState.SUPPORTED_UNTESTED
-            if sdk_ok
-            else CapabilityState.UNSUPPORTED,
-            session_resume=v,
-            context_capacity=v,
-            model_availability=CapabilityState.SUPPORTED_UNTESTED
-            if sdk_ok
-            else CapabilityState.UNSUPPORTED,
-            workspace_support=v,
-            sandbox_controls=v,
-            context_window_tokens=258400 if sdk_ok else None,
-        )
+        return declared_capabilities("codex", available=self._load_sdk() is not None)
 
     async def get_capabilities(self) -> ProviderCapabilities:
         sdk = self._load_sdk()
@@ -122,10 +163,12 @@ class CodexSDKProvider(AgentProvider):
             supports_cancellation=sdk is not None,
             supports_usage=sdk is not None,
             transport="codex_sdk",
-            supports_file_edits=sdk is not None,
-            supports_command_execution=None,
+            supports_file_edits=False,
+            supports_command_execution=False,
             supports_cold_resume=sdk is not None,
             known_limitations=(
+                "read-only: this SDK cannot limit writes to task-owned paths or ask a person "
+                "before each change, so AgentOS refuses ASK and AUTO_EDIT sessions",
                 "command execution timed out at 60s under workspace_write sandbox probe",
                 "historical exit 137 did not reproduce (cause remains unexplained)",
                 "external verification mandatory (missed import in no-shell coding probe)",
@@ -144,21 +187,63 @@ class CodexSDKProvider(AgentProvider):
         )
 
     async def create_session(self, config: dict[str, Any]) -> ProviderSession:
+        from app.workforce.permissions import PermissionMode, validate_write_root_and_scope
+
         sdk = self._load_sdk()
         if sdk is None:
             raise RuntimeError("openai-codex SDK is not installed")
+        raw_mode = config.get("permission_mode", PermissionMode.ASK.value)
+        try:
+            permission_mode = (
+                raw_mode
+                if isinstance(raw_mode, PermissionMode)
+                else PermissionMode(str(raw_mode).strip().upper())
+            )
+        except ValueError as exc:
+            raise ValueError(f"Unsupported Codex permission_mode: {raw_mode!r}") from exc
+
+        if not hasattr(sdk, "Sandbox") or not hasattr(sdk, "ApprovalMode"):
+            raise RuntimeError("Installed openai-codex SDK lacks required Sandbox/ApprovalMode")
+
+        cwd = config.get("cwd")
+        if permission_mode in {PermissionMode.READ_ONLY, PermissionMode.PLAN}:
+            sandbox = sdk.Sandbox.read_only
+            approval_mode = sdk.ApprovalMode.deny_all
+        elif permission_mode == PermissionMode.ASK:
+            # Stage 0R2 (F2): openai_codex 0.179.0 exposes only deny_all and auto_review.
+            # Model/auto_review is NOT genuine human approval; fail closed before session start.
+            raise ValueError(
+                "UNSUPPORTED_CODEX_ASK_MODE: installed openai-codex SDK lacks an enforceable "
+                "per-mutation human approval channel (auto_review is not human approval)."
+            )
+        elif permission_mode == PermissionMode.AUTO_EDIT:
+            # Stage 0R2 (F1/F2): Require explicit write root and non-empty validated scope,
+            # and fail closed because openai_codex Sandbox.workspace_write cannot enforce
+            # task-level file ownership inside cwd during execution.
+            canonical_root, _validated, err_code, err_msg = validate_write_root_and_scope(
+                config.get("allowed_write_root"),
+                config.get("owned_paths"),
+            )
+            if err_code is not None or canonical_root is None:
+                raise ValueError(f"{err_code}: {err_msg}")
+            raise ValueError(
+                "UNENFORCEABLE_WRITE_SCOPE: installed openai-codex SDK Sandbox.workspace_write "
+                "cannot enforce task-level owned_paths inside the workspace during execution."
+            )
+        else:
+            raise ValueError(f"Unsupported Codex permission_mode: {permission_mode!r}")
+
         if self._codex is None:
-            codex_config = sdk.CodexConfig(cwd=config.get("cwd"))
-            self._codex = sdk.AsyncCodex(codex_config)
+            self._codex = sdk.AsyncCodex(self._client_config(sdk, cwd))
             await self._codex.__aenter__()
         thread = await self._codex.thread_start(
-            cwd=config.get("cwd"),
-            sandbox=getattr(sdk, "Sandbox", None).workspace_write
-            if hasattr(sdk, "Sandbox")
-            else None,
+            cwd=cwd,
+            sandbox=sandbox,
+            approval_mode=approval_mode,
             thread_source="ci",
         )
         provider_session_id = str(thread.id)
+        self._on_event = config.get("on_event")
         self._threads[provider_session_id] = thread
         return ProviderSession(
             agentos_session_id=str(config["agentos_session_id"]),
@@ -168,9 +253,17 @@ class CodexSDKProvider(AgentProvider):
 
     async def resume_session(self, provider_session_id: str) -> ProviderSession:
         sdk = self._load_sdk()
-        if sdk is None or self._codex is None:
-            raise RuntimeError("Codex SDK is not available")
-        thread = await self._codex.thread_resume(provider_session_id)
+        if sdk is None:
+            raise RuntimeError("openai-codex SDK is not installed")
+        if self._codex is None:
+            self._codex = sdk.AsyncCodex(self._client_config(sdk))
+            await self._codex.__aenter__()
+        # A resumed thread keeps no earlier permissions: read-only, nothing approved.
+        thread = await self._codex.thread_resume(
+            provider_session_id,
+            sandbox=sdk.Sandbox.read_only,
+            approval_mode=sdk.ApprovalMode.deny_all,
+        )
         self._threads[provider_session_id] = thread
         return ProviderSession(
             agentos_session_id=provider_session_id,
@@ -184,75 +277,72 @@ class CodexSDKProvider(AgentProvider):
             raise RuntimeError("Codex thread not found")
         handle = await thread.turn(message, source="ci")
         self._turns[handle.id] = handle
-        events = []
+        events: list[ProviderEvent] = []
         final_output = ""
         delta_chunks: list[str] = []
         item_message_text = ""
         usage_payload: Any | None = None
+        turn_status: TurnStatus = "unknown"
+        error: str | None = None
         async for notification in handle.stream():
             method = str(getattr(notification, "method", "codex.event"))
             payload = getattr(notification, "payload", None)
-            if len(events) < MAX_CAPTURED_TURN_EVENTS:
-                payload_summary = str(payload)[:512]
-                norm_type = normalize_provider_event(
-                    "codex", method, {"summary": payload_summary}
-                ).value
-                events.append(
-                    {
-                        "event_id": str(handle.id),
-                        "event_type": method,
-                        "payload": {"summary": payload_summary, "normalized_type": norm_type},
-                    }
+            summary = str(payload)
+            norm_type = normalize_provider_event("codex", method, {"summary": summary}).value
+            events.append(
+                ProviderEvent(
+                    event_id=str(handle.id),
+                    event_type=method,
+                    payload={**_event_payload(payload), "normalized_type": norm_type},
                 )
+            )
+            if self._on_event is not None:
+                self._on_event(events[-1])
             if method == "item/agentMessage/delta":
                 delta = getattr(payload, "delta", None)
                 if isinstance(delta, str):
                     delta_chunks.append(delta)
             elif method == "item/completed":
                 item = getattr(payload, "item", None)
+                item = getattr(item, "root", item)
                 item_text = getattr(item, "text", None)
-                if isinstance(item_text, str) and item_text.strip():
+                item_type = getattr(item, "type", "agentMessage")
+                if (
+                    item_type == "agentMessage"
+                    and isinstance(item_text, str)
+                    and item_text.strip()
+                ):
                     item_message_text = item_text
             elif method == "thread/tokenUsage/updated":
-                token_usage = getattr(payload, "token_usage", None) or getattr(
-                    payload, "usage", None
+                usage_payload = (
+                    getattr(payload, "token_usage", None)
+                    or getattr(payload, "usage", None)
+                    or usage_payload
                 )
-                if token_usage is not None:
-                    usage_payload = token_usage
             turn_result = getattr(payload, "turn", None)
             if turn_result is not None:
                 final_output = str(getattr(turn_result, "final_response", "") or final_output)
                 usage_payload = getattr(turn_result, "usage", None) or usage_payload
+                turn_status = _codex_turn_status(getattr(turn_result, "status", None), method)
+                turn_error = getattr(turn_result, "error", None)
+                if turn_error is not None:
+                    error = str(getattr(turn_error, "message", None) or turn_error)
+        self._turns.pop(handle.id, None)
         if not final_output:
-            final_output = "".join(delta_chunks) or item_message_text
-        usage_value = (
-            usage_payload.model_dump(by_alias=True)
-            if hasattr(usage_payload, "model_dump")
-            else usage_payload
-            if isinstance(usage_payload, dict)
-            else vars(usage_payload)
-            if hasattr(usage_payload, "__dict__")
-            else None
-        )
-        usage = ProviderUsage(
-            usage_source="codex-turn-result",
-            usage_value=str(usage_value) if usage_value is not None else None,
-            quota_confidence=QuotaConfidence.OBSERVED,
-            quota_status="TOKEN_USAGE_OBSERVED_NOT_REMAINING_QUOTA",
-        )
-        from app.models.provider import ProviderEvent
-
+            # The completed item is authoritative; deltas cover a stream that ended early.
+            final_output = item_message_text or "".join(delta_chunks)
+        self._events.setdefault(provider_session_id, []).extend(events)
         return ProviderExecutionResult(
             output=final_output,
             provider_turn_id=str(handle.id),
-            events=tuple(ProviderEvent.model_validate(event) for event in events),
-            usage=usage,
+            events=tuple(events),
+            usage=observed_provider_usage("codex-turn-result", usage_payload),
+            turn_status=turn_status,
+            error=error,
         )
 
     async def get_events(self, provider_session_id: str):
-        if provider_session_id not in self._threads:
-            return
-        return
+        return tuple(self._events.get(provider_session_id, ()))
 
     async def cancel_session(self, provider_session_id: str) -> None:
         for turn_id, handle in tuple(self._turns.items()):
@@ -262,6 +352,7 @@ class CodexSDKProvider(AgentProvider):
 
     async def close_session(self, provider_session_id: str) -> None:
         self._threads.pop(provider_session_id, None)
+        self._events.pop(provider_session_id, None)
         if not self._threads and self._codex is not None:
             await self._codex.close()
             self._codex = None
