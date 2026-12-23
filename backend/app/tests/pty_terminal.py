@@ -49,6 +49,7 @@ class PtyTerminal:
         self._mark = 0
 
     def resize(self, columns: int, rows: int, *, signal_child: bool = True) -> None:
+        self.rows = rows
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         if signal_child:
             os.killpg(self.process.pid, signal.SIGWINCH)
@@ -64,7 +65,8 @@ class PtyTerminal:
         text = data.decode("utf-8", errors="replace")
         self.raw += text
         if "\x1b[6n" in text:
-            os.write(self.master, b"\x1b[30;1R")  # "Where is the cursor?" On the last line.
+            # "Where is the cursor?" On the last line.
+            os.write(self.master, f"\x1b[{self.rows};1R".encode())
         return bool(data)
 
     @property
@@ -81,12 +83,29 @@ class PtyTerminal:
                 raise AssertionError(f"exited before {text!r}:\n{self.recent[-3000:]}")
         return self.recent
 
+    def choose(self, question: str, key: str, timeout: float = 20) -> str:
+        """Wait for a menu about ``question`` and press ``key``. Earlier keys would be dropped."""
+        deadline = time.monotonic() + timeout
+        while "Esc not now" not in self.recent.rpartition(question)[2] or question not in (
+            self.recent
+        ):
+            if time.monotonic() > deadline or self.process.poll() is not None:
+                raise AssertionError(f"no menu for {question!r} in:\n{self.recent[-3000:]}")
+            self._read(0.2)
+        shown = self.recent
+        time.sleep(0.35)  # A menu ignores what arrives before anybody could have read it.
+        self.type(key)
+        return shown
+
     def ready(self, timeout: float = 20) -> str:
         """Wait until the prompt is shown and nothing more is being printed."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             quiet = not self._read(0.25)
-            if quiet and self.recent.rstrip().endswith(("agentos>", "...")):
+            # The status line is drawn once, below a new input box.
+            if quiet and (
+                "(Shift+Tab)" in self.recent or self.recent.rstrip().endswith("...")
+            ):
                 return self.recent
         raise AssertionError(f"no prompt after:\n{self.recent[-3000:]}")
 

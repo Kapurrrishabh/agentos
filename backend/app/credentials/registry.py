@@ -53,6 +53,7 @@ class ProviderDescriptor(BaseModel):
     billing_bucket: str
     native_login_command: str | None = None
     docs_url: str = ""
+    key_url: str = ""  # Where a person creates a key.
     execution_implemented: bool = True
     notes: str = ""
     missing_suggestion: str = ""
@@ -193,6 +194,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="groq_api",
                 docs_url="https://console.groq.com/docs",
+                key_url="https://console.groq.com/keys",
                 execution_implemented=True,
                 notes="Hosted inference; FREE_ONLY gates eligibility on verified limits/pricing.",
                 missing_suggestion=(
@@ -215,6 +217,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="gemini_api",
                 docs_url="https://ai.google.dev/gemini-api/docs",
+                key_url="https://aistudio.google.com/apikey",
                 execution_implemented=True,
                 notes=(
                     "Gemini API billing is separate from consumer Gemini subscriptions; "
@@ -238,6 +241,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="openrouter_api",
                 docs_url="https://openrouter.ai/docs",
+                key_url="https://openrouter.ai/settings/keys",
                 execution_implemented=True,
                 notes="FREE_ONLY permits only verified zero-cost eligible endpoints.",
                 missing_suggestion=(
@@ -258,6 +262,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="sambanova_api",
                 docs_url="https://docs.sambanova.ai/",
+                key_url="https://cloud.sambanova.ai/apis",
                 execution_implemented=True,
                 notes="Hosted inference; account-level free tier is not assumed.",
                 missing_suggestion=(
@@ -284,6 +289,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="cloudflare_api",
                 docs_url="https://developers.cloudflare.com/workers-ai/",
+                key_url="https://dash.cloudflare.com/?to=/:account/ai/workers-ai",
                 execution_implemented=True,
                 notes="Requires both API token and Account ID stored securely.",
                 missing_suggestion=(
@@ -304,6 +310,7 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="nvidia_nim_api",
                 docs_url="https://build.nvidia.com/",
+                key_url="https://build.nvidia.com/",
                 execution_implemented=True,
                 notes="Hosted inference; unknown pricing is excluded from FREE_ONLY.",
                 missing_suggestion=(
@@ -325,10 +332,10 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="research_api",
                 docs_url="https://docs.tavily.com/",
+                key_url="https://app.tavily.com",
                 execution_implemented=False,
                 notes=(
-                    "Credential onboarding ready. Full shared research-tool execution "
-                    "is not available yet; saving a key does not turn search on."
+                    "Saving a key does not turn search on. `agentos models allow-search` does."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -350,10 +357,10 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="research_api",
                 docs_url="https://brave.com/search/api/",
+                key_url="https://api-dashboard.search.brave.com/register",
                 execution_implemented=False,
                 notes=(
-                    "Credential onboarding ready. Full shared research-tool execution "
-                    "is not available yet; saving a key does not turn search on."
+                    "Saving a key does not turn search on. `agentos models allow-search` does."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -375,10 +382,10 @@ class ProviderConnectionRegistry:
                 ),
                 billing_bucket="research_api",
                 docs_url="https://docs.exa.ai/",
+                key_url="https://dashboard.exa.ai/api-keys",
                 execution_implemented=False,
                 notes=(
-                    "Credential onboarding ready. Full shared research-tool execution "
-                    "is not available yet; saving a key does not turn search on."
+                    "Saving a key does not turn search on. `agentos models allow-search` does."
                 ),
                 missing_suggestion=(
                     "Multi-source web research requires a configured search provider. "
@@ -432,8 +439,7 @@ class ResearchCredentialVerifier:
                 verified=False,
                 status="CONNECTED",
                 detail=(
-                    "Credential stored securely in Keychain. Live search-tool execution "
-                    "and credit-free probe are not available yet."
+                    "Key saved in your Keychain. The first search checks it."
                 ),
             )
 
@@ -455,8 +461,7 @@ class ResearchCredentialVerifier:
                     verified=True,
                     status="AUTHENTICATED",
                     detail=(
-                        "Credential accepted; full shared research-tool execution is "
-                        "not available yet."
+                        "Key accepted."
                     ),
                 )
             if resp.status_code in {401, 403}:

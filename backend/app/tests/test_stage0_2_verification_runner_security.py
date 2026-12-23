@@ -1490,14 +1490,15 @@ def test_verification_output_limit_still_terminates_process_group(tmp_path: Path
         "    f'Path({str(pf)!r}).write_text(str(os.getpid())); time.sleep(10)'\n"
         ")\n"
         "subprocess.Popen([sys.executable, '-c', child_code])\n"
-        "deadline = time.monotonic() + 0.8\n"
+        # Only as long as the child needs to start, which takes a while on a busy computer.
+        "deadline = time.monotonic() + 8\n"
         "while time.monotonic() < deadline and not pf.exists():\n"
         "    time.sleep(0.02)\n"
         "sys.stdout.write('X' * 65536)\n"
         "sys.stdout.flush()\n"
         "time.sleep(10)\n"
     )
-    cmd = _py_cmd(parent_code, timeout_seconds=5)
+    cmd = _py_cmd(parent_code, timeout_seconds=20)
     approval = _approve_cmd(db, repo, cmd)
     res = VerificationRunner(db, max_output_bytes=4096).run_for_proposal(
         prop, working_dir=repo, commands=[cmd], approval_id=approval.id

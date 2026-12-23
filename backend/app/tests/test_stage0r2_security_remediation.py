@@ -307,7 +307,7 @@ async def test_copilot_auto_edit_does_not_allow_entire_workspace(
     denied = await resolver(
         {"toolCall": {"title": "write file", "rawInput": {"path": "src/other.py"}}}
     )
-    assert ok["outcome"] == "selected"
+    assert ok["outcome"] == "selected" and "reject" not in str(ok) and "stop" not in str(ok)
     assert denied["outcome"] == "cancelled"
 
 

@@ -231,7 +231,7 @@ def extract_json_object(
 ) -> dict[str, object] | None:
     """Return parsed JSON dict from structured output, raw text, or markdown JSON fence."""
     if isinstance(existing, dict):
-        return existing
+        return _without_label(existing)
     stripped = content.strip()
     if not stripped:
         return None
@@ -251,8 +251,17 @@ def extract_json_object(
         except (ValueError, TypeError):
             continue
         if isinstance(parsed, dict):
-            return parsed
+            return _without_label(parsed)
     return None
+
+
+# How the instructions name the example of a reply. Some models copy the name as well.
+REPLY_LABEL = "reply_with_json_like"
+
+
+def _without_label(reply: dict[str, object]) -> dict[str, object]:
+    inner = reply.get(REPLY_LABEL)
+    return inner if len(reply) == 1 and isinstance(inner, dict) else reply
 
 
 _SOURCE_PATH = re.compile(
@@ -346,9 +355,15 @@ class Grounding(BaseModel):
     identifiers: frozenset[str] = frozenset()
     # Every word of the files it was shown, in lower case.
     words: frozenset[str] = frozenset()
+    # File names that the text of these files mentions, such as one that a test creates.
+    mentioned_files: frozenset[str] = frozenset()
+    # The answer is about something outside of the project, with web pages as sources.
+    outside: bool = False
 
     @classmethod
-    def from_files(cls, files: list[dict[str, str]], project_files: list[str]) -> Grounding:
+    def from_files(
+        cls, files: list[dict[str, str]], project_files: list[str], *, outside: bool = False
+    ) -> Grounding:
         names: set[str] = set()
         identifiers: set[str] = set()
         for item in files:
@@ -365,7 +380,13 @@ class Grounding(BaseModel):
         return cls(
             names=frozenset(name for name in names | identifiers if name),
             identifiers=frozenset(identifiers),
+            outside=outside,
             project_files=frozenset(project_files),
+            mentioned_files=frozenset(
+                name.lstrip("./")
+                for item in files
+                for name in _paths_in(item.get("excerpt", ""))
+            ),
             words=frozenset(
                 word.lower()
                 for item in files
@@ -412,7 +433,9 @@ def grounding_issues(answer: str, objective: str, grounding: Grounding) -> list[
             part for part in sentences if not (_DENIES.search(part) or _SUGGESTS.search(part))
         ]
         certain = [part for part in claims if not _GUESSES.search(part)]
-        issues.extend(_unknown_files(" ".join(claims), grounding.project_files))
+        known_files = grounding.project_files | grounding.mentioned_files
+        if not grounding.outside:
+            issues.extend(_unknown_files(" ".join(claims), known_files))
         issues.extend(_unknown_names(" ".join(certain), objective, grounding.words))
     # Pointing to a file is not an answer. Naming a function in it says a little more.
     known = _topic_words(objective) | _EMPTY_WORDS | _topic_words(" ".join(_paths_in(sure)))

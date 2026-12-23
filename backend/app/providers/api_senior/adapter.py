@@ -33,7 +33,7 @@ from app.inference.schemas.capability import BudgetPolicy, RoutingMode
 from app.inference.schemas.model import ModelProfileInfo
 from app.inference.schemas.request import ChatMessage, RoutingRequirement
 from app.inference.schemas.response import InferenceErrorInfo, InferenceResponse
-from app.inference.worker_pool import InferenceWorkerPool, NoEligibleModelError
+from app.inference.worker_pool import InferenceWorkerPool, NoEligibleModelError, is_overloaded
 from app.models.provider import (
     AccountAuthInfo,
     ProviderAvailability,
@@ -68,6 +68,8 @@ MAX_PAUSES = 6
 # If a provider does not say when it can go on, waiting is a guess.
 MAX_VAGUE_PAUSES = 2
 SLOWEST_PACE = 60.0
+# A long answer with thoughts takes its time. Without any answer after that, another one works.
+LONGEST_ANSWER = 180.0
 # Results of earlier actions are sent again with every request, so only the newest are kept.
 HISTORY_TOKENS = 10_000
 # Some plans count the room for an answer as if it were used. An action needs little of it.
@@ -479,6 +481,9 @@ class ApiSeniorProvider(AgentProvider):
                         task_type=TASK_TYPE,
                         complexity="medium",
                         max_output_tokens=answer,
+                        timeout_seconds=min(
+                            LONGEST_ANSWER, max(10.0, turn.deadline - time.monotonic())
+                        ),
                         budget_policy=BudgetPolicy.FREE_ONLY,
                         mode=self._mode,
                     ),
@@ -499,6 +504,12 @@ class ApiSeniorProvider(AgentProvider):
                         if turn.vague_pauses > MAX_VAGUE_PAUSES:
                             raise _LimitError(self._limit_text(3600.0)) from exc
                     await self._pause(pool, turn, info)
+                    continue
+                if is_overloaded(exc.info):
+                    turn.vague_pauses += 1
+                    if exc.info.code == "timeout" or turn.vague_pauses > MAX_VAGUE_PAUSES:
+                        raise _LimitError(f"{self.name} is overloaded. Resets in 600s") from exc
+                    await self._pause(pool, turn, info, overloaded=True)
                     continue
                 if exc.info.status_code in {401, 403} or exc.info.code == "missing_api_key":
                     raise _LimitError(f"{self.name} does not accept the key") from exc
@@ -581,7 +592,12 @@ class ApiSeniorProvider(AgentProvider):
             raise _LimitError(self._limit_text(wait))
 
     async def _pause(
-        self, pool: InferenceWorkerPool, turn: _Turn, info: ModelProfileInfo
+        self,
+        pool: InferenceWorkerPool,
+        turn: _Turn,
+        info: ModelProfileInfo,
+        *,
+        overloaded: bool = False,
     ) -> None:
         until = pool.rate_limiter.cooldown_until(info.provider_type, info.model_id)
         wait = (until - datetime.now(UTC)).total_seconds() + 0.5 if until else 30.0
@@ -590,10 +606,11 @@ class ApiSeniorProvider(AgentProvider):
         self._leave_if_too_late(turn, wait)
         turn.pauses += 1
         last_minute = [at for at in turn.sent_at if at > time.monotonic() - 60]
-        if last_minute:
+        if last_minute and not overloaded:
             turn.pace = max(turn.pace, min(SLOWEST_PACE, 66 / len(last_minute)))
             _PACE[self.name] = (turn.pace, time.monotonic())  # The next step starts with it.
-        self._event(turn, "wait", f"{max(1, round(wait))} s for the free limit")
+        why = "because it is overloaded" if overloaded else "for the free limit"
+        self._event(turn, "wait", f"{max(1, round(wait))} s {why}")
         await asyncio.sleep(max(0.5, wait))
 
     def _limit_text(self, seconds: float) -> str:

@@ -2981,6 +2981,8 @@ def connect_provider(
             code=2,
         )
 
+    if desc.key_url:
+        _say(f"Create a key here: {desc.key_url}")
     secrets: dict[str, str] = {}
     for spec in desc.credential_fields:
         if spec.is_secret:
@@ -2999,7 +3001,13 @@ def connect_provider(
         console.print(f"[red]{service.credentials.redactor.redact(str(exc))}[/red]")
         raise typer.Exit(code=1) from None
     console.print(_render_provider_group_table("Connection Status", [report]))
-    if desc.provider_type in HOSTED_PROVIDERS:
+    if desc.provider_type in SEARCH_PROVIDERS:
+        _say("AgentOS searches with it only after you allow it:")
+        _say(f"  agentos models allow-search {desc.provider_type}")
+    elif desc.provider_type in HOSTED_PROVIDERS and not report.healthy:
+        _say("The key is saved, but it does not work yet. The table says why. To try again:")
+        _say(f"  agentos connect {desc.provider_type}")
+    elif desc.provider_type in HOSTED_PROVIDERS:
         _say("AgentOS uses a hosted model only after you allow it:")
         _say("  agentos models discover")
         _say(f"  agentos models allow {desc.provider_type}")

@@ -316,3 +316,32 @@ def test_a_sentence_about_limits_is_an_answer() -> None:
     assert account_notice(text, used_tools=False, used_tokens=True) is None
     for notice in ("You hit your usage limit.", "You've reached your weekly quota."):
         assert account_notice(notice, used_tools=False, used_tokens=True)
+
+
+def test_the_date_that_codex_names_is_understood() -> None:
+    """Found with the real Codex, which was asked again after an hour."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.routing.senior_pool import available_again
+
+    now = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+    said = "You\u2019ve hit your usage limit. Upgrade, or try again at Jan 18th, 2027 4:07 PM."
+    assert available_again(said, now) == datetime(2027, 1, 18, 16, 7).astimezone(UTC)
+    assert available_again("Resets on Jan 3 at 9:30 am", now) == (
+        datetime(2027, 1, 3, 9, 30).astimezone(UTC)
+    )
+    today = now.astimezone().strftime("resets %b %d")
+    for unclear in (today, "try again on Feb 31, 2027", "try again at Jan 18th, 2020 4:07 PM"):
+        assert available_again(unclear, now) == now + timedelta(hours=1)
+    assert available_again("try again on Dec 1, 2027", now) == now + timedelta(days=32)
+
+
+def test_another_agent_answers_if_one_says_nothing(
+    repo: Path, agents: Path, production_db: Session
+) -> None:
+    install_fake_agent(agents, "copilot", [{"say": ""}])
+    install_fake_agent(agents, "agy", [{"say": "The function add returns a + b."}])
+    term = Terminal(production_db, repo)
+    term.type("Explain how the add function in src/calc.py works")
+    out = term.type("/run copilot --senior")
+    assert "takes over" in out, out

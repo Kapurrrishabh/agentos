@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as Fake
@@ -223,8 +224,9 @@ def test_allowing_models_at_a_real_terminal(
         assert "whisper" not in listed and "not published" in listed
         term.type(typed + "\n")
     if answer is not None:
-        asked = " ".join(term.expect("[y/N]").split())
+        asked = " ".join(term.expect("Esc not now").split())
         assert "no payment method" in asked and "use them for training" in asked, asked
+        time.sleep(0.35)  # As long as a person needs at least.
         term.type(answer + "\n")
     code = term.wait()
     db.expire_all()

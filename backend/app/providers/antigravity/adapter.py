@@ -19,6 +19,7 @@ from app.providers.acp_client import (
     ACPError,
     ACPTransport,
     acp_allow_once,
+    acp_refuse,
     acp_turn_status,
     normalize_acp_event,
 )
@@ -52,7 +53,7 @@ def _build_acp_permission_resolver(
             return acp_allow_once(params)
         if check.requires_confirmation and upstream_resolver is not None:
             return await upstream_resolver(params)
-        return {"outcome": "cancelled"}
+        return acp_refuse(params)
 
     return _resolver
 

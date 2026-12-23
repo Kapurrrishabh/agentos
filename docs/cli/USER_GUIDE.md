@@ -9,57 +9,59 @@ cd ~/code/my-project
 agentos
 ```
 
-**1. Say what you want.** Type it as you would tell a colleague:
+**1. Say what you want.** Type it as you would tell a colleague and press Enter:
 
 ```
-agentos> Add a subtraction function with tests
+> Add a subtraction function to @src/calc.py with tests
 ```
 
-AgentOS picks a workflow and lists its steps. Each step waits for the ones before it. If it picked the wrong kind of work, choose another one: `/plan --workflow bug_investigation_repair <objective>`. `/workflow` lists them.
+AgentOS picks a kind of work, lists the steps and starts. While it works you see each step, which agent or model does it, and the answer as a senior agent writes it. Press Ctrl+C to stop; `/resume <task>` goes on from there.
 
-**2. Run the first step.**
+**2. Say which files may change.** Reading and planning need no permission. Before the first change AgentOS suggests files and folders. Edit the list or press Enter. Changes outside of it are refused and never saved. In `ASK` mode, the default, you also confirm each agent before it starts. It works in a separate copy of your repository, so your own files stay as they are.
 
-```
-agentos> /run copilot
-```
-
-The first steps only read: they map the code, list edge cases and make a plan. So they need no permission to change files. Free models do the reading if you allowed any. Naming an agent chooses the senior agent for the rest. Leave the name out and AgentOS picks one.
-
-**3. Run the next step and say which files it may change.**
+**3. Decide about the change.** You see it with line numbers, and one question:
 
 ```
-agentos> /run copilot --scope src/,tests/
+No checks are set up. What should happen with this change?
+   1. Merge it into main without passed checks
+ ❯ 2. Have another agent review it first
+   3. Say what should be different
+   4. Decide later
 ```
 
-Changes outside those paths are refused and never saved. The agent works in a separate copy of your repository, so your own files stay as they are. In `ASK` mode, the default, you confirm each change. `/permission AUTO_EDIT` allows edits inside the paths you named without asking.
+Use the arrow keys and Enter, or type the number. Merging takes the number and Enter, so a single key never merges, and keys that you press before a question appears are ignored. If you say what should be different, the agent corrects its own work, which costs far less than starting again. A change that you leave for later waits under `/diff`, and AgentOS asks about it before it starts new work. AgentOS merges locally and never pushes.
 
-Press Ctrl+C to stop. The step can be continued later with `/resume`.
+After that AgentOS goes on with the next step until everything is done.
 
-**4. Review.** When the step is done you get a proposal:
+### Keys
+
+| Key | What it does |
+|---|---|
+| `/` | Commands. The first letters are enough if only one command begins with them |
+| `@` | Name a file. Files that usually hold secrets are not offered |
+| Shift+Tab | Change what agents may do, for this window: ask first, edit the files you name, or plan only |
+| Alt+Enter | New line |
+| Up, Ctrl+R | Earlier input, and search in it |
+| Ctrl+C | Stop a run or discard input. Twice leaves AgentOS |
+| `?` | Show these keys |
+
+The line at the bottom shows the mode, the project and its branch, changes that wait for you, and how many tokens models used today.
+
+### Single commands
+
+Every step can also be run by hand, for example in a script or to choose the agent yourself:
 
 ```
-agentos> /diff 3fa9c1d2        (a long diff opens in a pager; press q to leave it)
-agentos> /approve 3fa9c1d2
-agentos> /apply 3fa9c1d2 --allow-protected
+/plan <objective>            only list the steps
+/run copilot --scope src/    run the next step with this agent
+/diff 3fa9c1d2               show a change
+/approve 3fa9c1d2            accept it, then /apply 3fa9c1d2 --allow-protected to merge
+/deny 3fa9c1d2 <reason>      reject it, then /resume <task> to have it corrected
 ```
 
-If no checks have passed, because none are set up or their program is missing, approving needs one more word: `/approve 3fa9c1d2 --accept-unverified`. [Checks](#checks) explains how to set them up.
+If no checks have passed, because none are set up or their program is missing, `/approve` needs one more word: `--accept-unverified`. [Checks](#checks) explains how to set them up. `--allow-protected` is needed for `main`, `master` and your default branch.
 
-The change goes back to the branch you were on when you started it. `--allow-protected` is needed for `main`, `master` and your default branch. AgentOS merges locally and never pushes.
-
-Not right yet? Say what is wrong and send it back. The agent keeps its work and corrects it, which costs far less than starting again:
-
-```
-agentos> /deny 3fa9c1d2 It must also accept negative numbers
-agentos> /resume 7b0e44aa
-agentos> /run 7b0e44aa
-```
-
-A change whose checks failed goes back the same way with `/resume`; the agent gets the output of the checks.
-
-Before you decide, `/run` lets a second senior agent review the waiting change, if the workflow has a review step.
-
-Then run the next step with `/run`.
+If AgentOS picked the wrong kind of work: `/plan --workflow bug_investigation_repair <objective>`. `/workflow` lists them.
 
 ## Who does the work
 

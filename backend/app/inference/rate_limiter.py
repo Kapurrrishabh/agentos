@@ -123,18 +123,23 @@ class RateLimiter:
         )
         ends: dict[str | None, datetime] = {}
         seen: dict[str | None, int] = {}
+        at_limit: set[str | None] = set()
         for row in rows:
             # A limit that comes back after a time without one is a new one, not a repeated one.
             last = ends.get(row.model_id)
             fresh = last is None or (_ensure_utc(row.observed_at) or now) > last + _QUIET
             seen[row.model_id] = 1 if fresh else seen[row.model_id] + 1
-            again = min(seen[row.model_id] - 1, 6) if self.double_repeats else 0
+            limited = row.limit_type == "429"
+            again = min(seen[row.model_id] - 1, 6) if self.double_repeats and limited else 0
             wait = (row.retry_after_seconds or 0.0) * 2**again
             observed = _ensure_utc(row.observed_at) or now
             ends[row.model_id] = observed + timedelta(seconds=min(wait, 3600.0))
+            (at_limit.add if limited else at_limit.discard)(row.model_id)
         active = {model: end for model, end in ends.items() if end > now}
-        if None in active or len(active) > 1:
-            return max(active.values())
+        # Two slow models say nothing about the account. Two models at their limit do.
+        account = [end for model, end in active.items() if model is None or model in at_limit]
+        if None in active or len(account) > 1:
+            return max(account)
         return active.get(model_id)
 
     def cooldown_until(self, provider_type: str, model_id: str | None = None) -> datetime | None:

@@ -1,10 +1,10 @@
 # AgentOS: current state
 
-**22 December 2026, night.** This describes the state that is committed together with this file.
+**23 December 2026, night.** This describes the working tree. The last commit on GitHub is `5506613`.
 
-**AgentOS is live testing ready.** The live test (Gate 7) has not started.
+**The new terminal is installed and waits for your trial.** Free models have answered real questions. No real agent has changed a file yet.
 
-**In short:** the corrected architecture (Phases 0 to 9b of `PLAN_OF_ACTIONS.md`) is built, connected to the commands you use, and tested as an installed package: 2,047 tests passed, 2 skipped, 0 failed. Both internal reviewers accept it. API models such as Gemini can now work at senior level, so that no single source stops the work. **No real free or API model has worked in AgentOS yet.** Almost every test used stand-ins for agents and models. That is what the live test is for.
+**In short:** the corrected architecture (Phases 0 to 9b of `PLAN_OF_ACTIONS.md`) and a terminal in the style of Claude Code (Phase 9c) are built and tested as an installed package: 2,159 tests passed, 2 skipped, 0 failed. Security and architecture were accepted by the internal reviewers. The UX reviewer asked for two last repairs before your trial; both are done.
 
 ## 1. Architecture
 
@@ -48,7 +48,7 @@
 
 ## 2. Connecting free models
 
-You allow single models, never a whole provider. Example for Groq:
+You allow single models, never a whole provider. Inside AgentOS: `/connect` and `/allow`. In the normal terminal, for example for Groq:
 
 ```bash
 agentos connect groq
@@ -64,11 +64,15 @@ agentos models allow groq
 
 An approval covers one model for 30 days. It ends earlier if the key changes or the model reports a cost. AgentOS cannot see whether your account has billing, so check that first. Models with a price stay blocked.
 
-| Provider | State |
+| Provider | State after the first real use |
 |---|---|
-| Groq | Path tested furthest, with a stand-in for its service. Suggested first |
-| OpenRouter, Gemini, SambaNova, Cloudflare | Built, not tried with a real account |
-| NVIDIA | Probably not usable yet: its model list lacks the text limit |
+| Groq | Works, usually in 1 to 2 seconds |
+| Cloudflare | Works |
+| Gemini | Flash-Lite works. 3.8 Flash works as a senior, but Google was overloaded: up to 2 minutes for an answer, 4 of 7 requests refused |
+| OpenRouter | The connection works. GLM 5.3 was busy each time |
+| SambaNova | Asks for a payment method. AgentOS does not use it |
+| Tavily | Web search works |
+| NVIDIA | Not usable yet: its model list lacks the text limit |
 | Ollama on this Mac | Needs no approval, but at least 3 GB of free memory |
 
 **At senior level:** `agentos models allow gemini --senior`. Choose a strong model. It then plans, reviews and changes the files you name, with your checks and your approval before a merge. Gemini is the better first choice; Groq's free plan allows so few tokens per minute that a step takes about 11 minutes. AgentOS stops each such model at 200,000 tokens in 24 hours, about two normal steps. For about ten:
@@ -85,9 +89,9 @@ Free plans may use what you send for training. Do not use them for confidential 
 |---|---|
 | 0 to 2: security base, database, reliability | Accepted earlier by the Codex Reviewer; some points were reopened later and fixed |
 | 3: orchestration, models, routing | Rebuilt to your corrected design. Accepted by the internal reviewers |
-| 4: terminal and command line | Updated for the new design. Accepted by the internal reviewers |
+| 4: terminal and command line | New terminal in the style of Claude Code. Security accepted; the UX reviewer's last two repairs are done. Waits for your trial |
 | 5, Gate 6: complete check without live agents | Done. Waits for your acceptance |
-| 5, Gate 7: live test on two sample projects | Not started. Waits for you |
+| 5, Gate 7: live test on two sample projects | Reading steps, research and handover have worked for real. Changes by real agents wait for you |
 
 ## 4. Gaps
 
@@ -112,9 +116,9 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 ## 5. What is needed from you
 
-1. **For the live test:** a free Gemini key on an account without a payment method. You type it in yourself with `agentos connect gemini`.
-2. **Senior quotas:** Copilot now, Antigravity from about 26 December.
-3. **Only for a local model:** about 3 GB of free memory.
+1. **Try the new terminal** in `~/agentos-live/calc` or `notes`.
+2. **Your OK for the commit** of this version. It is only on this Mac so far.
+3. **Senior quotas:** Copilot works now. Antigravity has quota again on 26 December, Codex on 18 January 2027.
 4. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
 5. **Antigravity and Codex:** may they stay switched on before their live safety tests?
 6. **Gate 6:** your acceptance.

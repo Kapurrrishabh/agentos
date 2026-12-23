@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1238,9 +1239,10 @@ def test_a_person_marks_a_model_at_the_terminal(
         InferenceModelRegistry(db).upsert_model(hosted(model="big-70b"))
         words = ("models", "allow", "groq", "big-70b", "--senior")
         term = open_terminal(tmp_path, *words, columns=100)
-        asked = " ".join(term.expect("[y/N]").split())
+        asked = " ".join(term.expect("Esc not now").split())
         assert "At senior level they also write plans" in asked and "32,000 tokens" in asked
         assert "You still approve every merge" in asked
+        time.sleep(0.35)  # As long as a person needs at least.
         term.type(answer + "\n")
         term.wait()
         db.expire_all()
@@ -1278,3 +1280,51 @@ def test_a_senior_waits_as_long_as_the_provider_says(production_db: Session) -> 
         until = limiter._recorded("groq", f"m-{doubles}")
         wait = (until - datetime.now(UTC)).total_seconds()
         assert longest - 5 < wait < longest, doubles
+
+
+class Overloaded(Exception):
+    status_code = 503
+    response = None
+
+
+def test_an_overloaded_senior_waits_a_little_and_goes_on(
+    repo: Path, senior, production_db: Session, clock: Clock
+) -> None:
+    # Three attempts make one request, so this is one that failed and one that worked.
+    senior(*[Overloaded("high demand")] * 3, EDIT_CALC, DONE)
+    out = run_fix(Terminal(production_db, repo))
+    assert "Changed: src/calc.py" in out and "because it is overloaded" in out, out
+    assert clock.now < 60
+
+
+def test_an_overloaded_senior_hands_over(
+    repo: Path, agents: Path, senior, production_db: Session, clock: Clock
+) -> None:
+    client = senior(*[Overloaded("high demand")] * 30)
+    install_fake_agent(agents, "copilot", [EDIT])
+    out = run_fix(Terminal(production_db, repo))
+    assert "copilot takes over" in out and "is overloaded" in out, out
+    assert clock.now < 200 and len(client.sent) <= 9, (clock.now, len(client.sent))
+
+
+def test_a_senior_that_never_answers_hands_over(
+    repo: Path, agents: Path, senior, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from app.inference import worker_pool
+    from app.providers.api_senior import adapter
+
+    client = senior()
+
+    async def silence(**_kwargs: object) -> object:
+        client.sent.append({})
+        await asyncio.sleep(3600)
+
+    client.chat.completions.with_raw_response.create = silence
+    monkeypatch.setattr(worker_pool, "GRACE_SECONDS", 0.1)
+    monkeypatch.setattr(adapter, "LONGEST_ANSWER", 0.2)
+    install_fake_agent(agents, "copilot", [EDIT])
+    out = run_fix(Terminal(production_db, repo))
+    assert "copilot takes over" in out and "is overloaded" in out, out
+    assert len(client.sent) == 1

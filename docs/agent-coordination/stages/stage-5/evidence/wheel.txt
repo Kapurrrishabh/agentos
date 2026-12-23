@@ -1,2 +1,2 @@
-f057fcfa95aeebd1f560b3afe872b57eaa443a46fc2760432efa889426010b81  /private/tmp/claude-501/s/176661091874/scratchpad/gate6/dist/agentos-0.1.0-py3-none-any.whl
-Tue Dec 22 16:13:02 UTC 2026
+84e8608b66973003112333279209f6038d6c059d50207f5112f6d0897f02d522  /private/tmp/claude-501/s/176661091874/scratchpad/gate6/dist/agentos-0.1.0-py3-none-any.whl
+Tue Dec 22 19:38:16 UTC 2026

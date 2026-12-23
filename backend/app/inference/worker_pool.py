@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.core.resources import AdaptiveResourceManager, ExecutionCategory
@@ -55,6 +56,13 @@ def is_provider_wide_failure(info: InferenceErrorInfo) -> bool:
 
 
 MAX_RETRY_AFTER_SECONDS = 2.0
+# After the time of a request, for a package that ends it by itself with a better message.
+GRACE_SECONDS = 5.0
+
+
+def is_overloaded(info: InferenceErrorInfo) -> bool:
+    """The provider has too much to do, which is common on free plans and soon over."""
+    return not info.rate_limited and (info.code == "timeout" or (info.status_code or 0) >= 500)
 
 
 def is_retryable(info: InferenceErrorInfo) -> bool:
@@ -244,6 +252,7 @@ class InferenceWorkerPool:
                 messages=messages,
                 task_id=requirement.task_id,
                 max_output_tokens=requirement.max_output_tokens,
+                timeout_seconds=requirement.timeout_seconds,
                 response_format=response_format if schema_supported else None,  # type: ignore[arg-type]
                 tool_calling_verified=verified_tool_calling,
                 # Tool schemas are only sent when this exact model has a verified
@@ -276,6 +285,30 @@ class InferenceWorkerPool:
                         retry_after_seconds=exc.info.retry_after_seconds,
                         snapshot=exc.info.rate_limit,
                     )
+                elif is_overloaded(exc.info) and candidate.provider_type != "ollama":
+                    # Otherwise every step would wait for it again.
+                    self.rate_limiter.record_rate_limit(
+                        provider_type=candidate.provider_type,
+                        model_id=candidate.model_id,
+                        limit_type="overloaded",
+                        response_code=exc.info.status_code,
+                        retry_after_seconds=300.0 if exc.info.code == "timeout" else 30.0,
+                    )
+                elif exc.info.status_code in PROVIDER_WIDE_STATUS_CODES:
+                    # The account is refused, for example without a payment method. Asking again
+                    # at every step helps nobody. A new key starts afresh.
+                    self.rate_limiter.record_rate_limit(
+                        provider_type=candidate.provider_type,
+                        model_id=candidate.model_id,
+                        limit_type="refused",
+                        response_code=exc.info.status_code,
+                        retry_after_seconds=900.0,
+                    )
+                    if exc.info.status_code == 402:
+                        # It wants money, so it is not what the person allowed as free.
+                        withdraw_approvals(
+                            self.db, candidate.provider_type, reason="asks for payment"
+                        )
                 if is_provider_wide_failure(exc.info):
                     tried.update(
                         (m.provider_type, m.model_id)
@@ -347,7 +380,10 @@ class InferenceWorkerPool:
                             self._active_counts.get(provider_type, 0) + 1
                         )
                         try:
-                            response = await adapter.generate(request)
+                            # Not every provider's own package has a time limit.
+                            response = await asyncio.wait_for(
+                                adapter.generate(request), request.timeout_seconds + GRACE_SECONDS
+                            )
                         finally:
                             lease.release()  # Never held while waiting for the next attempt.
                             self._active_counts[provider_type] = max(
@@ -391,10 +427,16 @@ class InferenceWorkerPool:
                     await asyncio.sleep(delay)
             except Exception as exc:
                 # A malformed reply must not leave the run recorded as still running.
+                late = isinstance(exc, (TimeoutError, httpx.TimeoutException))
                 info = InferenceErrorInfo(
                     provider_type=provider_type,
-                    code="adapter_error",
-                    message=f"{type(exc).__name__}: {exc}"[:500],
+                    code="timeout" if late else "adapter_error",
+                    message=(
+                        f"{provider_type} did not answer within {request.timeout_seconds:.0f} "
+                        "seconds."
+                        if late
+                        else f"{type(exc).__name__}: {exc}"[:500]
+                    ),
                 )
                 self.usage_tracker.fail_run(run, info)
                 raise InferenceError(info) from exc

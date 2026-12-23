@@ -1,10 +1,10 @@
 # Gate 6 evidence and review packet (2026-12-22, night)
 
-Run `g6p`. It covers the corrected architecture and API models at senior level, without live agents. The state before that part was run `g6n`, commit `9d274fa` (1,927 passed). The verdicts named here come from internal reviewers that the owner asked for in place of Codex. **This is not Codex acceptance**, and Gate 6 waits for the owner.
+Run `g6u`. It covers the corrected architecture and API models at senior level, without live agents. The state before that part was run `g6n`, commit `9d274fa` (1,927 passed). The verdicts named here come from internal reviewers that the owner asked for in place of Codex. **This is not Codex acceptance**, and Gate 6 waits for the owner.
 
-**Source:** `main` at HEAD `9d274fa` plus the working tree that is committed together with this file. Checksum of all Python files in `app` and `alembic`: `8f1f6c2646916233e19b31da7428f389aea37a739f4fb69a9787c4edccee17c7`, the same before and after the run.
+**Source:** `main` at HEAD `5506613` plus the working tree that is committed together with this file. Checksum of all Python files in `app` and `alembic`: `20e04b5786d630a7c16b309ad145c011511a669a39e46618d31965ff5b97b756`, the same before and after the run.
 
-**Package:** `agentos-0.1.0-py3-none-any.whl`, sha256 `f057fcfa95aeebd1f560b3afe872b57eaa443a46fc2760432efa889426010b81`.
+**Package:** `agentos-0.1.0-py3-none-any.whl`, sha256 `84e8608b66973003112333279209f6038d6c059d50207f5112f6d0897f02d522`.
 
 **Environment:** Python 3.13.9 in a new environment outside iCloud, dependencies from the two hash-pinned lockfiles, null keyring, isolated data folder, stand-in agents and models. Raw output: `evidence/`.
 
@@ -12,7 +12,7 @@ Run `g6p`. It covers the corrected architecture and API models at senior level, 
 |---|---|
 | 1. P0 and P1 checks of Gates 1 to 5 | Automated part PASS. `G1-02` is **BLOCKED**: live negative tests exist only for GitHub Copilot, on an earlier build and only in PLAN mode |
 | 2. Gate 4 and 5 checks on the installed package | Automated part PASS. The live check of `G4-04` passed on an earlier build and is repeated in Gate 7 |
-| 3. Full suite and clean install | PASS: **2,047 passed, 2 skipped, 0 failed** against the installed package. The skipped ones are the opt-in live tests. Ruff, `pip check` and `pip-audit` are clean |
+| 3. Full suite and clean install | PASS: **2,159 passed, 2 skipped, 0 failed** against the installed package. The skipped ones are the opt-in live tests. Ruff, `pip check` and `pip-audit` are clean |
 | 4. No open P0 or P1 finding | `CON-02` (P0) stays open until `G1-02` is complete. All other themes are fixed and accepted internally |
 | 5. Review authorization | Waits for the owner |
 
@@ -30,12 +30,15 @@ Run `g6p`. It covers the corrected architecture and API models at senior level, 
 | 2 | `reviews/stage-5-architecture-review-02.md` | Remediation required: 1 HIGH |
 | 3 and 4 | `reviews/stage-5-architecture-review-03.md` | **Accepted** by both reviewers |
 | API seniors, 3 rounds | `reviews/stage-5-api-seniors-review.md` | **Accepted** by both reviewers in round 3 |
+| New terminal and repairs after the first real use, 2 rounds | `reviews/stage-5-terminal-review.md` | Security: **accepted**. UX: trial by the owner after two repairs, which are done |
 
 ## Known and open
 
 - Fixed and tested, but not reviewed again: `F-76`, `F-77`, `F-99` to `F-104` and the rest of `F-15`, `F-16`, `F-20`, `F-22` and `A-19`.
 - The differences from the owner's design are listed at the end of `AGENTOS_ARCHITECTURE_ALIGNMENT_REPORT.md`.
-- No real free or API model has answered in AgentOS yet. Limits and waiting times were simulated.
+- First real use on 22 and 23 December: questions, a root cause and a web search were answered by free models of Groq, Gemini and Cloudflare. A step was handed from Gemini to Antigravity, Codex and Copilot because of overload and used-up quotas. No real agent has changed a file yet: in `ASK` mode a person has to allow that.
+- Repaired after the second review and tested, but not reviewed again: `F-131` to `F-140`.
+- For the new terminal 17 protections were undone one at a time in a copy. The tests noticed 16 at once and the last one after a test had been made stricter.
 
 ## Live checks with real agents
 

@@ -32,11 +32,42 @@ _CONNECTION = re.compile(
 )
 _PART = re.compile(r"(\d{1,6})\s*(months?|[dhms])", re.I)
 _AT = re.compile(r"\bresets?(?: at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", re.I)
+# Codex: "try again at Jan 18th, 2027 4:07 PM", in the time of this Mac.
+_ON = re.compile(
+    r"\b(?:again|resets?|until|available)\b\D{0,12}?\b"
+    r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
+    r"(?:,?\s+(\d{4}))?(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)?)?",
+    re.I,
+)
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 _UNIT = {"mo": 30 * 86_400, "d": 86_400, "h": 3_600, "m": 60, "s": 1}
+
+
+def _on_a_date(notice: str, now: datetime) -> datetime | None:
+    found = _ON.search(notice)
+    if found is None:
+        return None
+    local = now.astimezone()
+    month, day = _MONTHS.index(found[1].lower()) + 1, int(found[2])
+    hour, minute, half = int(found[4] or 0), int(found[5] or 0), (found[6] or "").lower()
+    if half:
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    if (month, day) == (local.month, local.day) and not found[4]:
+        return None  # Some time today. Nobody knows when, so it is asked again after a while.
+    try:
+        year = int(found[3] or local.year)
+        at = datetime(year, month, day, hour, minute).astimezone()
+        if at < local and not found[3]:
+            at = datetime(year + 1, month, day, hour, minute).astimezone()
+    except ValueError:  # Such as 31 February.
+        return None
+    return min(at.astimezone(UTC), now + LONGEST_WAIT) if at > local else None
 
 
 def available_again(notice: str, now: datetime) -> datetime:
     """When the agent can work again, read from what it said, such as "Resets in 100h42m4s"."""
+    if (on := _on_a_date(notice, now)) is not None:
+        return on
     parts = _PART.findall(found.group(1)) if (found := _IN.search(notice)) else []
     if parts:
         seconds = sum(
@@ -91,6 +122,13 @@ class SeniorPool:
                 key: value for key, value in provider.capabilities_json.items() if key != _KEY
             }
             self.db.commit()
+
+    def forget_waits(self, beginning: str) -> None:
+        """Use all agents again whose name begins like this, such as the models of one key."""
+        for provider in self.db.query(Provider).filter(
+            Provider.provider_type.startswith(beginning, autoescape=True)
+        ):
+            self.mark_working(provider.provider_type)
 
     def recent_turns(self, agent: str) -> int:
         return (

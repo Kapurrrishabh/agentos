@@ -12,7 +12,7 @@ old revision|e2b7a9c4d815
 │ Providers │ 0     │
 └───────────┴───────┘
 [exit 0] status before upgrade
-Pre-upgrade backup: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/backups/agentos.20261222T162015.435215Z.db
+Pre-upgrade backup: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/backups/agentos.20261222T194622.848177Z.db
 Database upgraded to head: /private/tmp/claude-501/s/176661091874/scratchpad/clean/home2/agentos.db (schema e2b7a9c4d815)
 ┃ Metric    ┃ Count ┃
 ┡━━━━━━━━━━━╇━━━━━━━┩

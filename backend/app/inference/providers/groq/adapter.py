@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import time
@@ -241,6 +242,8 @@ class GroqInferenceProvider(InferenceProvider):
         duration = time.monotonic() - started
         rate_limit = parse_groq_rate_limit_headers(getattr(raw_resp, "headers", None))
         parsed_resp = raw_resp.parse()
+        if inspect.isawaitable(parsed_resp):  # So it is with the client that is really used.
+            parsed_resp = await parsed_resp
         choice = parsed_resp.choices[0]
         message = choice.message
         content = str(getattr(message, "content", None) or "")

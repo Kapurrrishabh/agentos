@@ -212,7 +212,7 @@ def test_read_only_step_refuses_disguised_changes(
     term.type("/permission AUTO_EDIT")
     assert "Done in" in term.type("/run antigravity --senior")
     answers = [entry.get("optionId") for entry in read_log(log, "answer")]
-    assert answers == [None, None, "go-once"]
+    assert answers == ["no", "no", "go-once"]
 
 
 def test_failed_run_can_be_resumed_by_session_and_finishes(

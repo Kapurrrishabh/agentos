@@ -31,9 +31,9 @@ agentos models discover
 agentos models allow groq
 ```
 
-The key is typed without being shown and kept in your macOS Keychain. AgentOS cannot see what a provider would charge, so every hosted model is blocked until you allow it. `models allow` lists the models that could be used; look up which of them your free plan includes and type their numbers. Allow models only if the account has no payment method.
+Inside AgentOS, `/connect` and `/allow` do the same. The key is typed without being shown and kept in your macOS Keychain. AgentOS cannot see what a provider would charge, so every hosted model is blocked until you allow it. `models allow` lists the models that could be used; look up which of them your free plan includes and type their numbers. Allow models only if the account has no payment method.
 
-An approval covers one model for 30 days. It ends earlier when the key changes or the model reports a cost. `agentos models allow groq --withdraw` ends it by hand.
+An approval covers one model for 30 days. It ends earlier when the key changes, the model reports a cost, or the provider asks for a payment method. `agentos models allow groq --withdraw` ends it by hand.
 
 - Models with a price stay blocked. On OpenRouter only models listed at a price of zero are used, such as those ending in `:free`.
 - AgentOS then sends questions and parts of your project's files to the provider. Free plans may keep them or use them for training, so leave this off for confidential projects.

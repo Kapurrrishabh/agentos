@@ -23,7 +23,7 @@ AgentOS Doctor
 │ Policy             │ ok      │ permission ASK, routing FREE_ONLY, paid APIs  │
 │                    │         │ off                                           │
 │ Git                │ ok      │ /usr/bin/git                                  │
-│ Memory             │ warning │ 1725 MB available; loading a local model      │
+│ Memory             │ warning │ 2365 MB available; loading a local model      │
 │                    │         │ needs 3072 MB                                 │
 │ Google Antigravity │ warning │ not installed (optional)                      │
 │ GitHub Copilot     │ ok      │ fake 1.0, sign-in not checked                 │
@@ -49,17 +49,17 @@ Done in 1s, 1,000 tokens.
 Done. That is about calc.py.
 Changed: app/calc.py
 The agent did not say whether this affects security. Check that yourself.
-Proposal 6f7dfe70: READY_FOR_REVIEW
-Review it with agentos integration diff 6f7dfe70, then agentos integration approve 6f7dfe70
-Or have a senior agent review it first: agentos tasks execute bfbad23f  (Independent Code Review)
+Proposal 6bb6fd0f: READY_FOR_REVIEW
+Review it with agentos integration diff 6bb6fd0f, then agentos integration approve 6bb6fd0f
+Or have a senior agent review it first: agentos tasks execute 4ef8de9f  (Independent Code Review)
 [exit 0] agentos run Add a subtraction function --agent copilot --scope app/calc.py
-proposal=6f7dfe70
-Proposal 6f7dfe70-28b3-4974-98cb-7cfdccb958c2: APPROVED (bound 
+proposal=6bb6fd0f
+Proposal 6bb6fd0f-a049-44c8-ad7c-68347b177279: APPROVED (bound 
 diff=d2ca62715797)
-[exit 0] agentos integration approve 6f7dfe70 --yes --accept-unverified
-Proposal 6f7dfe70-28b3-4974-98cb-7cfdccb958c2: MERGED 
-(merge_commit=dbe8f2f9040c60299c24595df93f9ba091a5c8e2)
-[exit 0] agentos integration apply 6f7dfe70 --yes --allow-protected
+[exit 0] agentos integration approve 6bb6fd0f --yes --accept-unverified
+Proposal 6bb6fd0f-a049-44c8-ad7c-68347b177279: MERGED 
+(merge_commit=ca4137ae2b6b0c939dbb6e38e82c63a9e66a6bfb)
+[exit 0] agentos integration apply 6bb6fd0f --yes --allow-protected
 
 def sub(a, b):
     return a - b

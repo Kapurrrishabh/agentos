@@ -77,6 +77,8 @@ ACP_OPTIONS = [
     {"optionId": "proceed-1", "name": "Allow", "kind": "allow_once"},
     {"optionId": "stop-1", "name": "Deny", "kind": "reject_once"},
 ]
+# "selected" alone says nothing: the agent's own "Deny" is selected as well.
+DENIED = {"outcome": "selected", "optionId": "stop-1"}
 
 
 # ---------------------------------------------------------------------------
@@ -464,9 +466,9 @@ async def test_antigravity_acp_permission_modes_enforced(
     res_shell = await resolver(shell_req)
 
     if mode == "AUTO_EDIT":
-        assert res_write["outcome"] == "selected"
+        assert res_write == {"outcome": "selected", "optionId": "proceed-1"}
     else:
-        assert res_write["outcome"] == "cancelled"
+        assert res_write == DENIED
     assert res_escape["outcome"] == "cancelled"
     assert res_shell["outcome"] == "cancelled"
 
@@ -1564,7 +1566,7 @@ async def test_acp_ask_resolver_and_auto_edit_owned_paths(
     assert (await ask_resolver(write_allowed))["outcome"] == "selected"
     assert len(upstream_calls) == 2
     # Unowned path in ASK mode must never invoke upstream or succeed.
-    assert (await ask_resolver(write_unowned))["outcome"] == "cancelled"
+    assert await ask_resolver(write_unowned) == DENIED
     assert len(upstream_calls) == 2
 
     # AUTO_EDIT mode with explicit owned_paths allows owned file and denies unowned file & shell.
@@ -1584,7 +1586,7 @@ async def test_acp_ask_resolver_and_auto_edit_owned_paths(
         "outcome": "selected",
         "optionId": "proceed-1",
     }
-    assert (await auto_resolver(write_unowned))["outcome"] == "cancelled"
+    assert await auto_resolver(write_unowned) == DENIED
     # Shell in AUTO_EDIT does NOT gain implicit approval (delegates to upstream only).
     upstream_decision = {"outcome": "cancelled"}
     assert (await auto_resolver(shell_req))["outcome"] == "cancelled"

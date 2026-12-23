@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import subprocess
 import sys
@@ -22,6 +21,7 @@ from app.core.dag_scheduler import OBJECTIVE_ROLE, DAGScheduler
 from app.core.resources import AdaptiveResourceManager, default_free_memory_mb
 from app.core.roles import REVIEWER_ROLES
 from app.core.task_state import transition_task
+from app.credentials.registry import ProviderConnectionRegistry
 from app.database.models import (
     Agent,
     Approval,
@@ -100,9 +100,11 @@ from app.tui.commands import (
     UsageError,
     parse_arguments,
 )
+from app.tui.guided import WAITING, GuidedWork
 from app.tui.progress import RunProgress
-from app.tui.prompt import TerminalPromptDriver
-from app.tui.render import PlainTable, make_console, print_diff, visible
+from app.tui.prompt import PromptResult, TerminalPromptDriver
+from app.tui.render import PlainTable, make_console, print_answer, print_diff, visible
+from app.tui.stopping import is_stopping, now_blocking, run_to_the_end
 from app.workforce.manager import WorkerRecord
 from app.workforce.orchestrator import ChiefOrchestrator
 from app.workforce.parallel import ParallelWorkforceRunner
@@ -141,6 +143,8 @@ _SHELL_COMMANDS = {
     "/approve": "agentos integration approve",
     "/apply": "agentos integration apply",
     "/deny": "agentos integration reject",
+    "/connect": "agentos connect",
+    "/allow": "agentos models allow",
 }
 _STOPPED = frozenset(
     {
@@ -179,12 +183,15 @@ def _memory_summary() -> str:
     return "unknown" if available is None else f"{available:.0f} MB available"
 
 
-_ANOTHER_AGENT_CAN_HELP = frozenset({"AGENT_UNAVAILABLE", "AGENT_ERROR", "WEAK_ANSWER"})
+_ANOTHER_AGENT_CAN_HELP = frozenset(
+    {"AGENT_UNAVAILABLE", "AGENT_ERROR", "WEAK_ANSWER", "NO_OUTPUT"}
+)
 
 
 _STAYS_ON_THIS_MAC = frozenset({RoutingMode.LOCAL, RoutingMode.LOCAL_ONLY})
 
-class AgentOSTerminal:
+
+class AgentOSTerminal(GuidedWork):
     """Interactive coding terminal backed by the AgentOS database and services."""
 
     def __init__(
@@ -229,6 +236,7 @@ class AgentOSTerminal:
         # One for everything this terminal runs, so that limits hold across steps and planes.
         self.resources = AdaptiveResourceManager()
         self._from_shell = False  # True for `agentos run` and `agentos tasks execute`.
+        self._failed_to_start = False  # The last run of an agent could not begin.
         self._local_models_checked = False
         self._objective_id: str | None = None
         self._free_answer_id: str | None = None
@@ -412,14 +420,24 @@ class AgentOSTerminal:
         stripped = line.strip()
         if not stripped:
             return True
+        self._seen_change = ("", False)  # Whatever is decided from here on is shown again first.
         if stripped.startswith("/"):
             return self._handle_slash(stripped)
         if stripped.lower().rstrip(".!?") in _NOT_AN_OBJECTIVE:
             # A late answer to a question must not plan, and later pay for, a whole feature.
             self._say("Nothing is waiting for an answer. Type what you want done, or /help.")
             return True
+        if self.guided:
+            if stripped == "?":
+                self._shortcuts()
+                return True
+            stripped = self._without_marks(stripped)
+            if not self._really_meant(stripped) or not self._waiting_changes_first():
+                return True
         self.history.append({"role": "user", "content": stripped})
-        self._plan_and_report(stripped)
+        planned = self._plan_and_report(stripped)
+        if self.guided and repository_problem(self.project_root) is None:
+            self._work_through(set(planned))
         return True
 
     def _handle_slash(self, command: str) -> bool:
@@ -431,12 +449,22 @@ class AgentOSTerminal:
                 "reasoning profile are not kept."
             )
             return False
+        if name not in COMMANDS_BY_NAME and self.guided and len(name) > 2:
+            meant = [known for known in SLASH_COMMANDS if known.startswith(name)]
+            if len(meant) == 1:
+                return self._handle_slash(f"{meant[0]} {argument}".rstrip())
+            if meant:
+                self._say(f"Did you mean {' or '.join(meant)}?", style="yellow")
+                return True
         handler: Callable[[str], None] | None = getattr(self, f"_cmd_{name[1:]}", None)
         if handler is None or name not in COMMANDS_BY_NAME:
             self._say(f"Unknown command: {name}. Type /help.", style="yellow")
             return True
+        before = {row.id for row in self._open_changes()} if self.guided else set()
         try:
             handler(argument.strip())
+            if self.guided:
+                self._after_command(name, argument, before)
         except UsageError as exc:
             spec = COMMANDS_BY_NAME[name]
             detail = f"{exc} " if str(exc) else ""
@@ -457,6 +485,8 @@ class AgentOSTerminal:
             return [mode.value for mode in RoutingMode]
         if command == "/reasoning":
             return [profile.value for profile in ReasoningProfile]
+        if command in {"/connect", "/allow"}:
+            return [item.provider_type for item in ProviderConnectionRegistry().list_all()]
         if command == "/workflow":
             saved = self.orchestrator.workflows.list_workflows()
             return ["save", "discard", *(item.id for item in saved)]
@@ -476,18 +506,37 @@ class AgentOSTerminal:
         return []
 
     def run_loop(self, input_fn: Callable[[str], str] | None = None) -> None:
-        self.render_banner()
         driver = TerminalPromptDriver(
             slash_commands=SLASH_COMMANDS,
             complete_values=self._completion_values,
             history_path=resolve_app_paths().root_dir / "terminal_history",
             input_fn=input_fn,
+            summaries={command.name: command.summary for command in COMMANDS},
+            files=self._project_files,
+            status=self._status_parts,
+            on_mode_key=self._next_mode,
         )
+        self.guided = driver.backend_name == "prompt_toolkit"
+        if self.guided:
+            self._welcome()
+        else:
+            self.render_banner()
+        cancelled = False
         while True:
-            result = driver.read_turn("agentos> ")
+            try:
+                if self.guided:
+                    self._look_around()
+                result = driver.read_turn("> " if self.guided else "agentos> ")
+            except KeyboardInterrupt:  # Pressed between two inputs.
+                result = PromptResult(cancelled=True)
             if result.cancelled:
-                self._say("Input discarded. Type /exit to quit.", style="dim")
+                if cancelled:
+                    break
+                cancelled = True
+                again = "Ctrl+C again or /exit leaves." if self.guided else "Type /exit to quit."
+                self._say(f"Input discarded. {again}", style="dim")
                 continue
+            cancelled = False
             if result.eof:
                 break
             try:
@@ -575,6 +624,11 @@ class AgentOSTerminal:
             )
         template = self.orchestrator.workflows.get_workflow(summary.workflow_id)
         name = template.name if template is not None else summary.workflow_id
+        if self.guided:
+            steps = [self.db.get(Task, key) for key in summary.task_ids]
+            shown = " → ".join(plain_step_name(step) for step in steps if step is not None)
+            self._say(f"{name}: {shown}", style="dim")
+            return list(summary.task_ids)
         self._say(f"Workflow: {name}")
         self._print_dag(
             f"Plan ({len(summary.task_ids)} step{'s' if len(summary.task_ids) > 1 else ''})",
@@ -601,6 +655,8 @@ class AgentOSTerminal:
 
     def _say_next(self) -> None:
         """Name the next command, with a scope if the next step changes files."""
+        if self.guided:
+            return  # It goes on by itself, or has asked already.
         project = self.project
         task = self._next_task(project, None) if project is not None else None
         if task is None:
@@ -739,7 +795,10 @@ class AgentOSTerminal:
             if before is None:
                 self._say("No task is ready. See `agentos tasks graph`.", style="yellow")
                 return 1
+            self._failed_to_start = False
             self._cmd_run(" ".join(word for word in [*words, before.id] if word))
+            if self._failed_to_start:
+                return 2
         except (UsageError, IdLookupError, CodingRunError) as exc:
             message = f"{getattr(exc, 'code', 'ERROR')}: {exc}"
             self._error(self._commands_for_shell(message))
@@ -770,6 +829,8 @@ class AgentOSTerminal:
         if not words:
             raise UsageError()
         self._plan_and_report(" ".join(words), force_new=force_new, workflow_id=workflow_id)
+        if self.guided:
+            self._say("Only planned. /run begins with the first step.")
 
     def _workflow_id(self, text: str) -> str:
         known = [item.id for item in self.orchestrator.workflows.list_workflows()]
@@ -850,11 +911,14 @@ class AgentOSTerminal:
         steps = fold_into_next_steps(self.db, task)
         if steps:
             names = ", ".join(plain_step_name(step) for step in steps)
+            if self.guided:
+                self._say(f"↳ {plain_step_name(task)}: done by the senior in {names}", style="dim")
+                return True
             self._say(
                 f"The senior agent does '{plain_step_name(task)}' as part of: {names}. "
                 "That saves a turn."
             )
-        else:
+        elif self._capable_agents(read_only=True):
             self._say("A senior coding agent does it instead.", style="dim")
         return bool(steps)
 
@@ -891,7 +955,7 @@ class AgentOSTerminal:
             config, credential_manager=CredentialManager(self.db)
         )
         names = ", ".join(plain_step_name(task) for task in tasks)
-        progress = RunProgress(self.console, f"free model · {names}")
+        progress = RunProgress(self.console, f"free model · {names}", board=self._new_board())
         sessions = create_session_factory(self.db.get_bind())  # type: ignore[arg-type]
 
         async def work(session: Session, task: Task) -> DelegatedStepResult:
@@ -938,7 +1002,7 @@ class AgentOSTerminal:
                     await adapter.close()
 
         self.db.commit()  # The steps have sessions of their own and see only what is saved.
-        results = asyncio.run(all_steps())
+        results = run_to_the_end(all_steps())
         self.db.expire_all()
         done = set()
         for task in tasks:
@@ -957,8 +1021,11 @@ class AgentOSTerminal:
                 if result.unexpected:
                     self._say(f"No first draft: {result.reason}", style="dim")
                 return False
-            step = f"'{plain_step_name(task)}'" if many else "this step"
-            self._say(f"No free model did {step}: {result.reason}", style="dim")
+            if not self.guided:
+                step = f"'{plain_step_name(task)}'" if many else "this step"
+                self._say(f"No free model did {step}: {result.reason}", style="dim")
+            elif result.unexpected or "matches the task" not in result.reason:
+                self._say(f"{plain_step_name(task)}: {result.reason}", style="dim")
             if task.status == TaskStatus.BLOCKED.value:
                 self._reopen(task)
             return False
@@ -973,7 +1040,7 @@ class AgentOSTerminal:
             "No senior credit used.",
             style="green",
         )
-        self._say(result.output[:4000])
+        print_answer(self.console, result.output[:4000])
         if result.sources:
             self._say(f"Based on: {', '.join(result.sources)}", style="dim", copyable=True)
         for problem in result.problems:
@@ -981,7 +1048,9 @@ class AgentOSTerminal:
         # After several answers at once, `--senior` alone could mean any of them.
         self._free_answer_id = None if many else task.id
         self._say(FREE_ANSWER_WARNING, style="yellow")
-        if self._from_shell:
+        if self.guided:
+            again = f"/run --senior {short_id(task.id)}"
+        elif self._from_shell:
             again = f"agentos tasks execute {short_id(task.id)} --senior"
         else:
             again = f"/run --senior {short_id(task.id)}"
@@ -1043,6 +1112,9 @@ class AgentOSTerminal:
         return self._objective_id
 
     def _say_nothing_ready(self, project: Project) -> None:
+        if self.guided and (change := self._change_of(self._current_objective(project))):
+            self._decide_and_go_on(change)
+            return
         self._say("No task is ready. See /dag for what is blocked or finished.", style="yellow")
         current = self._current_objective(project)
         for task in self.db.query(Task).filter(Task.parent_task_id == current):
@@ -1112,8 +1184,10 @@ class AgentOSTerminal:
                 "NO_CODING_AGENT",
                 "No coding agent that can do this is installed. Install GitHub Copilot CLI "
                 "(npm install -g @github/copilot, then `copilot login`) or Google Antigravity "
-                "(then `agy login`). Or let a free API model do it: agentos models allow gemini "
-                "--senior",
+                "(then `agy login`). Or let a free API model do it: "
+                + self._commands_for_shell(
+                    "/connect gemini, then /allow gemini gemini-3.8-flash --senior"
+                ),
             )
         return capable
 
@@ -1147,20 +1221,22 @@ class AgentOSTerminal:
         """Pass the task on after ``agent`` could not work. ``None`` if nobody is left."""
         pool = SeniorPool(self.db)
         message = result.message or "it cannot work now"
-        if result.reason_code == "WEAK_ANSWER":
+        if result.reason_code in {"WEAK_ANSWER", "NO_OUTPUT"}:
             until = None  # Nothing is wrong with the agent. Another one may do better.
         elif result.reason_code == "AGENT_ERROR":
             # It crashed or did not answer. That may pass, so it is only skipped for a moment.
             until = pool.mark_unavailable(agent, message, wait=CONNECTION_WAIT)
         else:
             until = pool.mark_unavailable(agent, message)
-        self._say(message, style="yellow")
-        if until is not None:
-            self._say(f"{agent} is left out until {until.astimezone():%d %b %H:%M}.", style="dim")
         # Each agent gets one turn, however short the wait was that it named.
         capable = self._capable_agents(is_read_only_task(task), task)
         plan = self.orchestrator.choose_senior(task, capable, tried=tried)
-        if plan.selected is None and result.reason_code != "AGENT_UNAVAILABLE":
+        alone = plan.selected is None and result.reason_code != "AGENT_UNAVAILABLE"
+        if not alone:
+            self._say(message, style="yellow")
+        if until is not None:
+            self._say(f"{agent} is left out until {until.astimezone():%d %b %H:%M}.", style="dim")
+        if alone:
             return None  # Nobody can make up for it, so it is reported as a failure.
         # Nothing is wrong with the step itself, so it stays ready whatever comes next.
         self._reopen(task)
@@ -1178,6 +1254,15 @@ class AgentOSTerminal:
         driver = TerminalPromptDriver(stdin=sys.stdin, stdout=sys.stdout)
         if not driver.is_interactive():
             return None
+        if self.guided:
+            self._say(
+                f"Which files may '{plain_step_name(task)}' change? Edit the list, or press Enter.",
+                style="bold",
+            )
+            answer = driver.ask_line(
+                "Files: ", suggestion=suggested_scope(self.db, task, self.project_root)
+            )
+            return [answer] if answer else None
         self._say(f"Which files may '{plain_step_name(task)}' change? Nothing else can be saved.")
         extra = [plain_step_name(step) for step in companion_steps(self.db, task)]
         if extra:
@@ -1221,9 +1306,15 @@ class AgentOSTerminal:
             how = "read-only" if read_only else self.orchestrator.permission_guard.mode.value
             tried: list[str] = []
             while True:
-                self._say(
-                    f"Running {provider} on {short_id(task.id)} {plain_step_name(task)} ({how})"
-                )
+                if self.guided:
+                    line = Text("● ", style="cyan")
+                    line.append(plain_step_name(task), style="bold")
+                    line.append(f"  {provider}, {how}", style="dim")
+                    self.console.print(line)
+                else:
+                    self._say(
+                        f"Running {provider} on {short_id(task.id)} {plain_step_name(task)} ({how})"
+                    )
 
                 async def turn(
                     progress: RunProgress = progress,
@@ -1234,7 +1325,7 @@ class AgentOSTerminal:
                     with progress:
                         return await service.run(project, task, agent, resume_session_id=session)
 
-                result = asyncio.run(turn())
+                result = run_to_the_end(turn())
                 failed = result.status == "failed"
                 self.orchestrator.note_senior_turn(
                     decision,
@@ -1258,12 +1349,27 @@ class AgentOSTerminal:
                 (provider, decision), resume_session_id = following, None
                 progress, service = self._agent_run(provider, task, human, takes_over=True)
         except CodingRunError as exc:
-            self._error(self._commands_for_shell(f"{exc.code}: {exc}"))
+            if self.guided and exc.code == "CONFIRMATION_DENIED":
+                self._say("Not started, and nothing was changed. /run asks again.")
+            elif self.guided and exc.code == "SCOPE_IN_USE":
+                self._say_files_wait()
+            else:
+                self._error(self._commands_for_shell(f"{exc.code}: {exc}"))
+            self._failed_to_start = True
             return
         except KeyboardInterrupt:
+            self._failed_to_start = True
             self.db.rollback()
             self.db.refresh(task)
             proposal = latest_proposal(self.db, task)
+            if task.status == TaskStatus.VERIFYING.value and proposal is not None and self.guided:
+                self._settle_proposals(project)
+                self._say(
+                    "Stopped during the checks. The change itself is saved: "
+                    f"/diff {short_id(proposal.id)}",
+                    style="yellow",
+                )
+                return
             if task.status == TaskStatus.VERIFYING.value and proposal is not None:
                 self._hint(
                     "Stopped during the checks. The change itself is saved. Run the checks again: "
@@ -1282,20 +1388,32 @@ class AgentOSTerminal:
     def _agent_run(
         self, provider: str, task: Task, human: bool, *, takes_over: bool = False
     ) -> tuple[RunProgress, CodingRunService]:
-        progress = RunProgress(self.console, f"{provider} · {plain_step_name(task)}")
+        board = self._new_board()
+        if board is not None:
+            board.senior(task.id, provider)
+        progress = RunProgress(
+            self.console, f"{provider} · {plain_step_name(task)}", board=board
+        )
         service = CodingRunService(
             self.db,
             workforce=self.orchestrator.workforce,
             guard=self.orchestrator.permission_guard,
-            confirm=lambda question: progress.ask(question, _confirm_tui_ask_action),
+            confirm=lambda question: not is_stopping()
+            and progress.ask(self._in_short(question), _confirm_tui_ask_action),
             human_actor="tui" if human else None,
             on_event=progress.on_event,
-            before_checks=progress.stop,
+            before_checks=lambda: self._before_checks(progress),
             on_notice=lambda text: self._say(text, style="yellow"),
             takes_over=takes_over,
             resources=self.resources,
         )
         return progress, service
+
+    def _before_checks(self, progress: RunProgress) -> None:
+        progress.stop()
+        if (self.project_root / ".agentos.json").is_file():
+            self._say("Running the project's checks. Ctrl+C stops them.", style="dim")
+        now_blocking()
 
     def _offer_senior_review(self) -> None:
         project = self.project
@@ -1321,8 +1439,12 @@ class AgentOSTerminal:
         self._say(f"Done in {result.elapsed_seconds:.0f}s, {used}.", style="green")
         if result.output:
             answer = without_all_clear(result.output)
-            shown = answer[:4000]
-            self._say(shown + ("\n[shortened]" if len(answer) > len(shown) else ""))
+            # The end of a review may hold the finding that matters.
+            whole = self.guided or task.role_required in REVIEWER_ROLES
+            shown = answer if whole else answer[:4000]
+            print_answer(
+                self.console, shown + ("\n\n[shortened]" if len(answer) > len(shown) else "")
+            )
         if result.security_note:
             self._say(
                 f"The agent says this affects security: {result.security_note} "
@@ -1331,6 +1453,8 @@ class AgentOSTerminal:
             )
         if is_read_only_task(task):
             change = proposal_under_review(self.db, task)
+            if self.guided:
+                return
             if change is not None:
                 identifier = short_id(change.id)
                 self._hint(
@@ -1340,7 +1464,7 @@ class AgentOSTerminal:
             elif not self._from_shell:
                 self._say_next()
             return
-        if result.changed_files:
+        if result.changed_files and not self.guided:
             self._say(f"Changed: {', '.join(result.changed_files)}")
         if result.left_out:
             self._say(
@@ -1360,7 +1484,8 @@ class AgentOSTerminal:
             self._hint(f"The work is saved. Try again with /resume {short_id(task.id)}")
             return
         proposal = short_id(result.proposal_id)
-        self._say(f"Proposal {proposal}: {result.proposal_status}")
+        if not self.guided or result.proposal_error:
+            self._say(f"Proposal {proposal}: {result.proposal_status}")
         if result.proposal_error:
             self._say(result.proposal_error, style="yellow")
             row = self._proposal(result.proposal_id)
@@ -1371,6 +1496,8 @@ class AgentOSTerminal:
         else:
             if missing := missing_programs(self._proposal(result.proposal_id).verification_json):
                 self._say(missing, style="yellow")
+            if self.guided:
+                return
             self._hint(f"Review it with /diff {proposal}, then /approve {proposal}")
             self._offer_senior_review()
 
@@ -1422,10 +1549,16 @@ class AgentOSTerminal:
             reason = self._send_back(task)
             if reason is not None:
                 self._say(f"Sent back for correction: {reason}")
+                if self.guided:
+                    self._go_on_with(task)
+                    return
                 self._say_run_again(task)
                 return
             self._refuse_waiting(task)
         self._reopen(task)
+        if self.guided:
+            self._go_on_with(task)
+            return
         self._say(f"Task {short_id(task.id)}: {task.status}", style="green")
         last = (
             self.db.query(SessionRow)
@@ -1592,6 +1725,12 @@ class AgentOSTerminal:
                 proposal.diff_text or "",
                 page=interactive,
             )
+            if self.guided and proposal.status in WAITING:
+                self._decide_and_go_on(proposal, shown=True)
+            return
+        waiting = self._open_changes() if self.guided else []
+        if len(waiting) == 1:
+            self._decide_and_go_on(waiting[0])
             return
         project = self.project
         rows = (
@@ -1733,7 +1872,8 @@ class AgentOSTerminal:
             project, proposal.target_branch
         ):
             hint += " --allow-protected"
-        self._say(f"Merge it into {proposal.target_branch} with {hint}")
+        if not self._merging:
+            self._say(f"Merge it into {proposal.target_branch} with {hint}")
 
     def _resolve_request(self, row: Approval, *, approved: bool) -> None:
         ApprovalService(self.db).expire_pending()
@@ -1799,7 +1939,8 @@ class AgentOSTerminal:
         if proposal.error_message:
             self._say(proposal.error_message, style="yellow")
         self._update_memory(self._require_project())
-        self._say_next()
+        if not self.guided:
+            self._say_next()
 
     # -- inspect ---------------------------------------------------------------------------
 
@@ -2121,7 +2262,10 @@ class AgentOSTerminal:
 
     def _cmd_clear(self, _argument: str) -> None:
         self.console.clear()
-        self.render_banner()
+        if self.guided:
+            self._welcome()
+        else:
+            self.render_banner()
 
     def _cmd_compact(self, _argument: str) -> None:
         if not self.history:

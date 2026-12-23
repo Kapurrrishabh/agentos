@@ -18,7 +18,7 @@ from app.credentials.registry import (
     ResearchCredentialVerifier,
 )
 from app.credentials.security import CredentialValidationError, KeychainBackendStatus
-from app.database.models import ModelEligibility
+from app.database.models import ModelEligibility, RateLimitEvent
 from app.inference.base import InferenceProvider
 from app.inference.config import InferenceConfig
 from app.inference.discovery import build_default_inference_providers
@@ -28,6 +28,7 @@ from app.inference.registry import InferenceModelRegistry
 from app.inference.schemas.capability import CostClassification, RoutingMode
 from app.inference.schemas.model import ModelProfileInfo
 from app.providers.discovery import ProviderDiscovery, discover_providers
+from app.routing.senior_pool import SeniorPool
 from app.security.policy_config import PolicyConfigError
 from app.security.policy_service import PolicyService
 
@@ -92,9 +93,9 @@ def _map_cost_to_eligibility(models: list[ModelProfileInfo]) -> FreeEligibilityS
     statuses = {m.cost_classification for m in models}
     if CostClassification.FREE_LOCAL in statuses:
         return FreeEligibilityStatus.FREE_VERIFIED
-    if CostClassification.FREE_HOSTED_VERIFIED in statuses:
+    if CostClassification.FREE_TIER_VERIFIED in statuses:
         return FreeEligibilityStatus.FREE_VERIFIED
-    if CostClassification.FREE_WITH_CONDITIONS in statuses:
+    if CostClassification.FREE_TIER_UNVERIFIED in statuses:
         return FreeEligibilityStatus.FREE_WITH_CONDITIONS
     if CostClassification.PAID in statuses:
         return FreeEligibilityStatus.PAID
@@ -595,15 +596,14 @@ class ProviderOnboardingService:
                 quota_summary="Quota unknown",
                 auth_source="none",
                 execution_implemented=False,
-                detail="No credential configured. Web search is not available yet.",
+                detail="No key saved.",
                 missing_suggestion=desc.missing_suggestion,
                 docs_url=desc.docs_url,
             )
 
         state = override_state or ConnectionState.CONNECTED
         detail = override_detail or (
-            "Credential stored securely. Shared research-tool execution is NOT yet "
-            "operational (searches are not available yet)."
+            f"Key saved. Search uses it once allowed: agentos models allow-search {ptype}"
         )
         is_auth = authenticated if authenticated is not None else (
             state == ConnectionState.AUTHENTICATED
@@ -615,11 +615,11 @@ class ProviderOnboardingService:
             connection_state=state,
             additional_states=[ConnectionState.QUOTA_UNKNOWN],
             authenticated=is_auth,
-            healthy=False,  # Not used for searches yet, so never reported as working.
+            healthy=False,  # Only a real search shows that it works.
             session_ready=False,
             eligibility_status=FreeEligibilityStatus.UNKNOWN,
             billing_bucket=desc.billing_bucket,
-            quota_summary="Quota unknown (not used yet)",
+            quota_summary="Quota unknown",
             auth_source=src,
             execution_implemented=False,
             capabilities_summary={"execution_status": "deferred_phase_3"},
@@ -732,6 +732,11 @@ class ProviderOnboardingService:
                     metadata={"billing_bucket": desc.billing_bucket},
                     actor=actor,
                 )
+
+        # The limits and refusals of the old key say nothing about this one.
+        self.session.query(RateLimitEvent).filter_by(provider_type=ptype).delete()
+        self.session.commit()
+        SeniorPool(self.session).forget_waits(f"{ptype}:")
 
         if desc.category == ProviderCategory.RESEARCH:
             spec = desc.credential_fields[0]

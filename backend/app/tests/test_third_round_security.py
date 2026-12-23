@@ -481,7 +481,7 @@ def test_read_log_helper_sees_refused_requests(
     term.type("Add a subtraction function")
     term.type("/permission READ_ONLY")
     term.type("/run copilot")
-    assert read_log(log, "answer") == [{"outcome": "cancelled"}]
+    assert read_log(log, "answer") == [{"outcome": "selected", "optionId": "no"}]
 
 
 # -- third review: Git links, filters and branches ---------------------------------------------
@@ -784,7 +784,7 @@ def test_an_odd_command_is_asked_about_and_ends_nothing(
     term.type("/permission AUTO_EDIT")
     term.type("/run copilot")
     assert "Changed: src/calc.py" in term.type("/run copilot --scope src/")
-    assert read_log(log, "answer") == [{"outcome": "cancelled"}]
+    assert read_log(log, "answer") == [{"outcome": "selected", "optionId": "no"}]
 
 
 @pytest.mark.parametrize("extra", [{"fullPath": "/etc/x"}, {"name": "/etc/x"}, {"glob": "/etc/*"}])
@@ -964,7 +964,7 @@ def test_files_with_brackets_in_their_path_can_be_changed(
     term.type("/run copilot")
     out = term.type(f"/run copilot --scope {scope}")
     assert f"Changed: {page}" in out, out
-    assert read_log(log, "answer")[0]["outcome"] == "selected"
+    assert read_log(log, "answer")[0] == {"outcome": "selected", "optionId": "go-once"}
     assert "Merged into main" in approve_and_apply(term, production_db)
     assert (repo / page).read_text() == "new\n"
 

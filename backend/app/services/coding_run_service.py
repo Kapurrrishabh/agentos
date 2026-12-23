@@ -65,7 +65,7 @@ from app.observability.logger import log_event
 from app.observability.performance import is_senior_only
 from app.orchestration.contract import contract_of, store_contract
 from app.paths import resolve_project_state_dir
-from app.providers.acp_client import acp_allow_once
+from app.providers.acp_client import acp_allow_once, acp_refuse
 from app.research.browser import quarantine_injection_text
 from app.routing.metrics import DRAFT_OUTCOME
 from app.security.display import columns, rows, visible
@@ -863,7 +863,7 @@ class CodingRunService:
                     fields={"error": f"{type(exc).__name__}: {exc}"},
                 )
                 self._tell("Refused a request of the agent, because it could not be read.")
-                return {"outcome": "cancelled"}
+                return acp_refuse(params)
             granted = decision.allowed
             if not granted and decision.requires_confirmation:
                 tool = params.get("toolCall")
@@ -879,7 +879,7 @@ class CodingRunService:
                 component="coding_run",
                 fields={"granted": granted, "reason_code": decision.reason_code},
             )
-            return acp_allow_once(params) if granted else {"outcome": "cancelled"}
+            return acp_allow_once(params) if granted else acp_refuse(params)
 
         return resolve
 

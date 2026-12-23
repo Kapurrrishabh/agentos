@@ -4,7 +4,7 @@
 
 **Rules:** connect what exists instead of building it twice. Each action needs a test. An action is ticked only when its test passes. No live agents or models before Gate 7.
 
-**Now:** ready for Phase 10, the live test together with you. **A tick** in Phases 1 to 8 means built, connected to the live commands, and passing its own tests. The reviews of Phase 9 unticked eleven points. Both reviewers then accepted the fixes. Phase 9b was reviewed in three rounds. Nothing was tried with real agents or models.
+**Now:** Phase 9c, the new terminal, and the first real use. **A tick** in Phases 1 to 8 means built, connected to the live commands, and passing its own tests. The reviews of Phase 9 unticked eleven points. Both reviewers then accepted the fixes. Phase 9b was reviewed in three rounds. On 22 December the first real free models answered. Real coding agents have changed nothing yet.
 
 ## Phase 0: Alignment
 - [x] 0.1 Read the owner's documents; the newer version, with project memory, applies
@@ -89,8 +89,20 @@
 - [x] 9b.6 32,000 tokens per request for senior models, 8,192 for all others. Only keys with a free limit; the OpenAI API stays off
 - [x] 9b.7 Tests, independent review, package check, commit
 
+## Phase 9c: a terminal like Claude Code, and the first real use
+
+- [x] 9c.1 Connect six providers with the owner's keys (typed by the owner) and allow seven services
+- [x] 9c.2 First real answers: Gemini, Groq and Cloudflare work. SambaNova asks for a payment method. GLM on OpenRouter was busy
+- [x] 9c.3 Repair what the first real use showed (F-105 to F-112)
+- [x] 9c.4 Input box with menus for `/` and `@`, status line, mode key
+- [x] 9c.5 Live view of steps, agents and models; answers with formatting that hides nothing
+- [x] 9c.6 Decide about a change where it is shown; `/connect` and `/allow`
+- [x] 9c.7 Review by two independent reviewers, and repairs
+- [x] 9c.8 Check of the installed package
+- [ ] 9c.9 The owner tries it and approves the commit
+
 ## Phase 10: Gate 7, together with you
-- [ ] 10.1 You: free memory, one hosted key, senior quotas
+- [x] 10.1 You: hosted keys and sign-ins (six providers and Copilot). Memory is only needed for a local model
 - [ ] 10.2 Twelve experiments of section 8.3 on two disposable projects
 - [ ] 10.3 Comparison with senior-only runs
 - [ ] 10.4 Final verdict and your sign-off

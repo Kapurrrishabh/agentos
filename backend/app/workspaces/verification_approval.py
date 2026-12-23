@@ -834,8 +834,7 @@ def prompt_verification_approval(
             f"  Command:       {approval.argv_redacted_preview}\n",
             f"  Config SHA256: {approval.config_sha256}\n",
             f"  Scopes:        {', '.join(approval.scopes_json or [])}\n",
-            f"  Expires at:    {approval.expires_at.isoformat()}\n",
-            "Approve this exact command for execution? [y/N]: ",
+            f"  Expires at:    {_as_utc(approval.expires_at).astimezone():%d %b %Y %H:%M}\n",
         )
         for line in lines:
             sys.stdout.write(line)
@@ -844,6 +843,15 @@ def prompt_verification_approval(
         return None
 
     try:
+        from app.tui.prompt import TerminalPromptDriver
+
+        driver = TerminalPromptDriver()
+        if driver.can_show_menu():
+            # Drops keys that were typed before the question, and Ctrl+C means no at once.
+            granted = driver.confirm_ask("Approve this exact command for execution?")
+            return _issue_human_confirmation(approval.id) if granted else None
+        sys.stdout.write("Approve this exact command for execution? [y/N]: ")
+        sys.stdout.flush()
         raw_answer = sys.stdin.readline()
     except (EOFError, KeyboardInterrupt, OSError, ValueError):
         return None

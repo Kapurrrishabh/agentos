@@ -33,7 +33,7 @@ cd ~/code/my-project
 agentos
 ```
 
-Type what you want, for example `Add a subtraction function with tests`. AgentOS shows the steps and tells you what to type next. The [user guide](docs/cli/USER_GUIDE.md) follows one change from start to merge.
+Type what you want, for example `Add a subtraction function with tests`. AgentOS starts working, shows who does what, and asks you before anything is merged. Type `?` for the keys. The [user guide](docs/cli/USER_GUIDE.md) follows one change from start to merge.
 
 To see the steps without running anything:
 

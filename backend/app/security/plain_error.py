@@ -10,6 +10,9 @@ _MESSAGE = re.compile(
 )
 
 
+# OpenRouter passes on what the company behind a model said, next to a sentence that says nothing.
+_PASSED_ON = re.compile(r'''"raw"\s*:\s*"((?:[^"\\]|\\.)+)''')
+
 # What the router writes down about models it left out, in words for a person.
 _NOBODY = "no eligible inference model"
 _WHY = (
@@ -36,6 +39,8 @@ def nobody_can(reason: str) -> str:
 
 def plain_error(text: str) -> str:
     """Return the innermost ``message`` of a JSON or Python error object, else ``text``."""
+    if "Provider returned error" in text and (passed_on := _PASSED_ON.search(text)):
+        return passed_on[1].replace('\\"', '"').replace("\\n", " ").split(", or add your own")[0]
     found = [single or double for single, double in _MESSAGE.findall(text)]
     if not found:
         return text

@@ -112,6 +112,42 @@ Newest first within each group. Nothing is removed from this file.
 | F-102 | Medium | Thoughts of a model count as its review if they contain a finding line | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`thoughts`); found by the third review of Phase 9b |
 | F-103 | Low | Waits of an API senior can exceed the time of a step | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`handed_over`); found by the third review of Phase 9b |
 | F-104 | Low | The daily limit of API seniors can be raised without a person | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`is_a_setting`); found by the third review of Phase 9b |
+| F-105 | High | `agentos connect` crashed for every hosted provider after the key was accepted (two wrong names in the code) | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py`, and the owner's six keys; found by the first real use on 22 December |
+| F-106 | High | Groq answers could never be read: its real package returns them differently from the stand-in | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py` (`real_client`), and a real answer; found by the first real use on 22 December |
+| F-107 | High | Requests to Gemini had no time limit, so an overloaded model blocked a step | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py` (`trouble`), `test_api_seniors.py` (`never_answers`); found by the first real use on 22 December |
+| F-108 | Medium | An overloaded senior ended the step instead of waiting a little and handing over | FIXED_PENDING_VERIFICATION | `test_api_seniors.py` (`overloaded`); found by the first real use on 22 December |
+| F-109 | Low | A provider that refuses the account, for example without a payment method, was asked again at every step | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py` (`refused`); found by the first real use on 22 December |
+| F-110 | Low | After connecting a search key AgentOS said that searches are not available, and a busy OpenRouter model was not explained | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py`; found by the first real use on 22 December |
+| F-111 | Low | An answer was rejected because it named a file that only a test creates | FIXED_PENDING_VERIFICATION | `test_saving_senior_credit.py` (`itself_names`); found by the first real use on 22 December |
+| F-112 | Low | A refused permission was asked for a second time in `agentos run` | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py` (`refusing`); found by the first real use on 22 December |
+| F-113 | Medium | The terminal is far from what the owner asked for: no menu, no live answers, no decision where a change is shown | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py`; found by the first real use on 22 December |
+| F-114 | High | Pasted or typed-ahead keys answered the questions of the new terminal, up to a merge | VERIFIED | `test_guided_terminal.py` (`pasted`); found by the security review of the new terminal |
+| F-115 | High | A long permission question was cut without saying so, and could still be allowed | VERIFIED | `test_guided_terminal.py` (`long_question`); found by the security review of the new terminal |
+| F-116 | High | Hiding a secret could hide the line after it, and show an added line as unchanged | VERIFIED | `test_guided_terminal.py` (`disappears`); found by the security review of the new terminal |
+| F-117 | Medium | Formatted answers dropped extra table cells, decoded hidden characters and changed `5*3*2` | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py` (`hides`); found by the security review of the new terminal |
+| F-118 | Medium | A slow model was left out longer each time, and two slow models blocked all of their provider | VERIFIED | `test_guided_terminal.py` (`slow_models`); found by the security review of the new terminal |
+| F-119 | Medium | A new key did not end the pause of the senior models that the old key had caused | VERIFIED | `test_connect_every_provider.py` (`refused`); found by the security review of the new terminal |
+| F-120 | Low | Live text could show the beginning of a secret; Windows line endings, link targets and long names after `@` | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py`; found by the security review of the new terminal |
+| F-121 | High | A refused request ended the whole turn of the real Copilot, without an answer | FIXED_PENDING_VERIFICATION | `test_stage3_provider_usage_events.py` (`refusal`); found by real use |
+| F-122 | Medium | A senior that answers nothing failed the step instead of handing over | FIXED_PENDING_VERIFICATION | `test_senior_handover.py` (`says_nothing`); found by real use |
+| F-123 | Low | The date that Codex names for its quota was not understood | FIXED_PENDING_VERIFICATION | `test_senior_handover.py` (`codex_names`); found by real use |
+| F-124 | Medium | A good answer from the web was rejected because it named a file of Python itself | FIXED_PENDING_VERIFICATION | `test_saving_senior_credit.py` (`web_answer`); found by real use |
+| F-125 | High | Keys typed ahead could allow a native check command | VERIFIED | `test_guided_dead_ends.py` (`refused_checks`); found by UX review |
+| F-126 | High | A second Ctrl+C left a step that nothing could continue | VERIFIED | `test_guided_dead_ends.py` (`impatient`); found by UX review |
+| F-127 | High | Refusing the checks led to wrong statements and a dead end | VERIFIED | `test_guided_dead_ends.py` (`checks`); found by UX review |
+| F-128 | High | The end of a long review was cut off right before the question about merging | VERIFIED | `test_guided_dead_ends.py` (`long_review`); found by UX review |
+| F-129 | High | New work after an undecided change spent a senior turn and then failed | VERIFIED | `test_guided_dead_ends.py` (`waiting_change`); found by UX review |
+| F-130 | Medium | `/resume` did not go on, `hello` started a feature, messages without a way on, menus in small windows | VERIFIED | `test_guided_dead_ends.py`; found by UX review |
+| F-131 | High | Ctrl+C did nothing while the project's checks ran | FIXED_PENDING_VERIFICATION | `test_guided_dead_ends.py` (`slow_check`); found by both reviews |
+| F-132 | High | `/clear` and then `/diff` asked about merging without showing the change | FIXED_PENDING_VERIFICATION | `test_guided_dead_ends.py` (`always_shown`); found by UX review |
+| F-133 | Medium | Ctrl+C at a permission question only refused that one request | FIXED_PENDING_VERIFICATION | `test_guided_dead_ends.py` (`at_a_question`); found by security review |
+| F-134 | Medium | Two rare shapes of tables still lost a cell | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py` (`hides`); found by security review |
+| F-135 | Low | `/run` after `/plan` or refused checks led nowhere; a date of today paused an agent for a month | FIXED_PENDING_VERIFICATION | `test_guided_dead_ends.py` (`worked_through`), `test_senior_handover.py`; found by both reviews |
+| F-136 | Low | A provider that asks for payment stayed listed as a free model | FIXED_PENDING_VERIFICATION | `test_connect_every_provider.py` (`refused`); found by the first real use |
+| F-137 | Low | The live view showed a technical name and the same step twice | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py` (`board`); found by the first real use |
+| F-138 | Medium | Good answers of a real Gemini model were rejected and given to a senior, because it copied a label from the instructions | FIXED_PENDING_VERIFICATION | `test_saving_senior_credit.py` (`copies_the_label`); found by the first real use |
+| F-139 | Low | "Can …? Explain when." was taken for a bug fix instead of a question | FIXED_PENDING_VERIFICATION | `test_saving_senior_credit.py` (`with_an_explanation`); found by the first real use |
+| F-140 | Low | Special spaces in answers of models were shown as `\u202f` | FIXED_PENDING_VERIFICATION | `test_guided_terminal.py` (`special_spaces`); found by the first real use |
 
 ## Found while comparing the code with your design
 

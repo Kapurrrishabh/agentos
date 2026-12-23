@@ -75,6 +75,7 @@ class RoutingRequirement(BaseModel):
     required_capabilities: list[str] = Field(default_factory=list)
     input_tokens_estimate: int = Field(default=500, ge=0)
     max_output_tokens: int = Field(default=512, ge=1, le=32768)
+    timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
     privacy: PrivacyPolicy = PrivacyPolicy.HOSTED_ALLOWED
     budget_policy: BudgetPolicy = BudgetPolicy.FREE_FIRST
     mode: RoutingMode | None = None

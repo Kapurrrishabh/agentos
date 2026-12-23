@@ -68,6 +68,13 @@ COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/cost", "", "Same as /usage", "Inspect"),
     SlashCommand("/graph", "", "Show the project graph state", "Inspect"),
     SlashCommand("/memory", "", "Show memory proposals and updates", "Inspect"),
+    SlashCommand("/connect", "[provider]", "Connect a provider with your key", "Settings"),
+    SlashCommand(
+        "/allow",
+        "<provider> [models] [--senior] [--withdraw]",
+        "Allow models that your free plan covers",
+        "Settings",
+    ),
     SlashCommand("/providers", "", "List providers", "Settings"),
     SlashCommand("/models", "", "List inference models", "Settings"),
     SlashCommand("/agents", "", "Show agents and their state", "Settings"),

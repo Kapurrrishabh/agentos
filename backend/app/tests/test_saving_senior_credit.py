@@ -373,3 +373,61 @@ def test_the_suggested_scope_fits_the_project(
         for part in expected.strip("'").split(",")
         if "d" in part.lower() and ("readme" in part.lower() or part == "docs/")
     )
+
+
+def test_a_file_that_the_code_itself_names_may_be_mentioned() -> None:
+    """Found with a real model: it explained a test that writes ``notes.json``."""
+    from app.delegation.quality import _unknown_files
+
+    files = [{"path": "tests/test_notes.py", "excerpt": "file = tmp_path / 'notes.json'\n"}]
+    seen = Grounding.from_files(files, ["notes.py", "tests/test_notes.py"])
+    known = seen.project_files | seen.mentioned_files
+    assert _unknown_files("The test writes notes.json and reads notes.py.", known) == []
+    assert len(_unknown_files("It also uses secrets.json.", known)) == 1
+
+
+def test_a_web_answer_may_name_files_outside_of_the_project() -> None:
+    """Found with a real search: a good answer named ``Lib/statistics.py`` of Python itself."""
+    page = {"path": "https://docs.python.org/3/library/statistics.html",
+            "excerpt": "statistics.mean raises StatisticsError if data is empty."}  # fmt: skip
+    answer = (
+        "The function statistics.mean in Lib/statistics.py computes the average and raises "
+        "StatisticsError for an empty list, see https://docs.python.org/3/library/statistics.html"
+    )
+    asked = "Which function computes an average?"
+    web = Grounding.from_files([page], ["calc.py"], outside=True)
+    assert grounding_issues(answer, asked, web) == []
+    here = Grounding.from_files([page], ["calc.py"])
+    assert any("Lib/statistics.py" in issue for issue in grounding_issues(answer, asked, here))
+
+
+def test_a_reply_that_copies_the_label_of_the_example_is_read() -> None:
+    """Found with a real Gemini model: good answers went to a senior for this."""
+    from app.delegation.quality import REPLY_LABEL, extract_json_object
+
+    reply = {"answer": "The function add uses len(notes) + 1."}
+    wrapped = json.dumps({REPLY_LABEL: reply})
+    for text in (wrapped, f"```json\n{wrapped}\n```", json.dumps(reply)):
+        assert extract_json_object(text) == reply
+    assert extract_json_object("", {REPLY_LABEL: reply}) == reply
+    other = {REPLY_LABEL: "text"}
+    assert extract_json_object(json.dumps(other)) == other
+
+
+@pytest.mark.parametrize(
+    ("text", "asks_only"),
+    [
+        ("Can two notes in notes.py ever get the same number? Explain when.", True),
+        ("Can the parser fail on empty input? Explain.", True),
+        ("Does it lock the file? Tell me where. And is that enough?", True),
+        ("Why is it red? Please get it green again.", False),
+        ("Can the parser fail on empty input? Handle that case.", False),
+        ("Can you fix the crash? Explain what you did.", False),
+        ("Explain the flow in the README.", False),
+        ("Can we show a hint? Describe the format next to the field.", False),
+    ],
+)
+def test_a_question_with_an_explanation_changes_nothing(text: str, asks_only: bool) -> None:
+    from app.orchestration.intent import classify_objective
+
+    assert classify_objective(text).changes_code is not asks_only, text

@@ -24,6 +24,7 @@ from app.database.models import (
 from app.database.models import Session as SessionRow
 from app.delegation.quality import (
     CHECKED_AGAINST_FILES,
+    REPLY_LABEL,
     Grounding,
     Outcome,
     QualityCheckResult,
@@ -341,7 +342,7 @@ class DelegationService:
         example: dict[str, object] = (
             {} if request.expected_output_schema else {"answer": "<your whole answer>"}
         )
-        output_contract: dict[str, object] = {"reply_with_json_like": example}
+        output_contract: dict[str, object] = {REPLY_LABEL: example}
         if request.expected_output_schema:
             output_contract["schema"] = request.expected_output_schema
         self_reported = self._self_reported(request)
@@ -520,7 +521,7 @@ class DelegationService:
             {"path": item["url"], "excerpt": f"{item['title']} {item['text']}"}
             for item in request.sources
         ]
-        return Grounding.from_files(shown_files, known)
+        return Grounding.from_files(shown_files, known, outside=bool(request.sources))
 
     async def _ask_with_tools(
         self,

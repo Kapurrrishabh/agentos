@@ -253,3 +253,15 @@ async def test_codex_does_not_claim_write_support() -> None:
     assert caps.supports_file_edits is False
     assert caps.capability_matrix is not None
     assert caps.capability_matrix.file_write.value in {"BLOCKED_BY_POLICY", "UNSUPPORTED"}
+
+
+def test_a_refusal_answers_one_request_and_does_not_end_the_turn() -> None:
+    """Found with the real Copilot: after "cancelled" it stopped without any answer."""
+    from app.providers.acp_client import acp_refuse
+
+    no = {"kind": "reject_once", "optionId": "n1"}
+    always = {"kind": "reject_always", "optionId": "n2"}
+    yes = {"kind": "allow_once", "optionId": "y"}
+    assert acp_refuse({"options": [yes, always, no]}) == {"outcome": "selected", "optionId": "n1"}
+    for unclear in ({}, {"options": [yes]}, {"options": [yes, always]}, {"options": "no"}):
+        assert acp_refuse(unclear) == {"outcome": "cancelled"}

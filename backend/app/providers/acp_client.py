@@ -286,21 +286,33 @@ class ACPTransport:
         self.events.put_nowait(message)
 
 
+def _option_of_kind(params: dict[str, Any], kind: str) -> dict[str, Any]:
+    options = params.get("options")
+    for option in options if isinstance(options, list) else []:
+        if (
+            isinstance(option, dict)
+            and str(option.get("kind", "")).lower().replace("-", "_") == kind
+            and isinstance(option.get("optionId"), str)
+        ):
+            return {"outcome": "selected", "optionId": option["optionId"]}
+    return {"outcome": "cancelled"}
+
+
 def acp_allow_once(params: dict[str, Any]) -> dict[str, Any]:
     """Select the agent's own single-use allow option.
 
     ``optionId`` values are chosen by the agent, so a guessed ID may be ignored or mean
     something broader. Without a single-use option the request is cancelled.
     """
-    options = params.get("options")
-    for option in options if isinstance(options, list) else []:
-        if (
-            isinstance(option, dict)
-            and str(option.get("kind", "")).lower().replace("-", "_") == "allow_once"
-            and isinstance(option.get("optionId"), str)
-        ):
-            return {"outcome": "selected", "optionId": option["optionId"]}
-    return {"outcome": "cancelled"}
+    return _option_of_kind(params, "allow_once")
+
+
+def acp_refuse(params: dict[str, Any]) -> dict[str, Any]:
+    """Say no to this one request, so that the agent goes on without it.
+
+    "Cancelled" means that the person ended the whole turn. Copilot then stops without an answer.
+    """
+    return _option_of_kind(params, "reject_once")
 
 
 def acp_turn_status(result: dict[str, Any]) -> TurnStatus:

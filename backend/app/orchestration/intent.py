@@ -277,7 +277,21 @@ def requests_code_change(text: str) -> bool:
         or _CHOICE.search(text)
         or text.rstrip().endswith("?")
     )
-    return not only_asks
+    return not (only_asks or _only_questions(text))
+
+
+_WORDS_ONLY = re.compile(
+    r"^\W*(?:please\s+)?(?:explain|tell me|(?:say|describe) (?:why|when|how|what|which|where))\b",
+    re.I,
+)
+
+
+def _only_questions(text: str) -> bool:
+    """ "Can two notes get the same number? Explain when." asks for words and nothing else."""
+    parts = [part for part in re.split(r"(?<=[.?!])\s+|\n+", text.strip()) if part.strip()]
+    return any(part.endswith("?") for part in parts) and all(
+        part.endswith("?") or _WORDS_ONLY.search(part) for part in parts
+    )
 
 
 def _intent(kind: ObjectiveKind, changes: bool, match: re.Match[str]) -> ObjectiveIntent:

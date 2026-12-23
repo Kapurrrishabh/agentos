@@ -53,6 +53,8 @@ Start it with `agentos`. Anything that does not begin with `/` is an objective.
 
 | Command | What it does |
 |---|---|
+| `/connect [provider]` | Connect a provider with your key |
+| `/allow <provider> [models] [--senior] [--withdraw]` | Allow models that your free plan covers |
 | `/providers` | List providers |
 | `/models` | List inference models |
 | `/agents` | Show agents and their state |

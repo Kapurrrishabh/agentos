@@ -14,7 +14,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 OPTIONAL_SDK_IMPORTS = frozenset({"google", "groq", "openai_codex", "prompt_toolkit"})
 
 
+# Packages that are imported under another name.
+DISTRIBUTIONS = {"markdown_it": "markdown-it-py"}
+
+
 def _normalize_dist_name(name: str) -> str:
+    name = DISTRIBUTIONS.get(name, name)
     return name.lower().replace("-", "_").replace(".", "_")
 
 

@@ -45,7 +45,7 @@ def failed_check_output(db: Session, proposal: IntegrationProposal, *, limit: in
     return "\n\n".join(parts)
 
 
-def _can_be_corrected(db: Session, proposal: IntegrationProposal) -> bool:
+def can_be_corrected(db: Session, proposal: IntegrationProposal) -> bool:
     """Whether the agent can do something about it.
 
     A check that waits for the person's approval, or a program that is missing, is not the
@@ -78,7 +78,7 @@ def reopen_for_correction(db: Session, task: Task) -> str | None:
     if (
         task.status != TaskStatus.VERIFYING.value
         or proposal is None
-        or not _can_be_corrected(db, proposal)
+        or not can_be_corrected(db, proposal)
     ):
         return None
     rejected = proposal.status == ProposalStatus.REJECTED.value
