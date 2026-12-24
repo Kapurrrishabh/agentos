@@ -26,6 +26,8 @@ HIGH_RISK_TASK_TYPES: frozenset[str] = frozenset(
 # Types whose result is a draft for review, never a change to security code.
 NON_IMPLEMENTING_TASK_TYPES: frozenset[str] = frozenset(
     {
+    # A text about passwords protects nothing. Program code has a kind of its own.
+    "making",
         "code_explanation",
         "code_review",
         "doc_summary",
@@ -359,10 +361,18 @@ class Grounding(BaseModel):
     mentioned_files: frozenset[str] = frozenset()
     # The answer is about something outside of the project, with web pages as sources.
     outside: bool = False
+    # The answer has to quote real code, which is checked too. Then it may also name something
+    # that does not exist yet, such as a variable of the repair it suggests.
+    quotes_code: bool = False
 
     @classmethod
     def from_files(
-        cls, files: list[dict[str, str]], project_files: list[str], *, outside: bool = False
+        cls,
+        files: list[dict[str, str]],
+        project_files: list[str],
+        *,
+        outside: bool = False,
+        quotes_code: bool = False,
     ) -> Grounding:
         names: set[str] = set()
         identifiers: set[str] = set()
@@ -381,6 +391,7 @@ class Grounding(BaseModel):
             names=frozenset(name for name in names | identifiers if name),
             identifiers=frozenset(identifiers),
             outside=outside,
+            quotes_code=quotes_code,
             project_files=frozenset(project_files),
             mentioned_files=frozenset(
                 name.lstrip("./")
@@ -433,10 +444,15 @@ def grounding_issues(answer: str, objective: str, grounding: Grounding) -> list[
             part for part in sentences if not (_DENIES.search(part) or _SUGGESTS.search(part))
         ]
         certain = [part for part in claims if not _GUESSES.search(part)]
-        known_files = grounding.project_files | grounding.mentioned_files
+        # A file that the person asks for is no invention, although it does not exist yet.
+        wanted = frozenset(name.lstrip("./") for name in _paths_in(objective))
+        known_files = grounding.project_files | grounding.mentioned_files | wanted
         if not grounding.outside:
             issues.extend(_unknown_files(" ".join(claims), known_files))
-        issues.extend(_unknown_names(" ".join(certain), objective, grounding.words))
+        if not grounding.quotes_code:
+            # The names of files were judged above, so "test_x" in "test_x.py" is no function.
+            names = re.sub(rf"(?:{_SOURCE_PATH.pattern})(?!\()", " ", " ".join(certain))
+            issues.extend(_unknown_names(names, objective, grounding.words))
     # Pointing to a file is not an answer. Naming a function in it says a little more.
     known = _topic_words(objective) | _EMPTY_WORDS | _topic_words(" ".join(_paths_in(sure)))
     # A draft may be short: a senior checks all of it.
@@ -458,6 +474,15 @@ def _paths_in(text: str) -> list[str]:
     return [match.group(0) for match in _SOURCE_PATH.finditer(text)]
 
 
+def _tests_one_of(name: str, known: frozenset[str]) -> bool:
+    """Whether ``name`` is the usual name of a test for a known file. Then it is a proposal."""
+    stem = name.rsplit("/", 1)[-1].split(".", 1)[0]
+    tested = re.sub(r"^test_|_test$|_spec$", "", stem) if ".test." not in name else stem
+    if tested == stem and not re.search(r"\.(?:test|spec)\.", name):
+        return False
+    return any(file.rsplit("/", 1)[-1].split(".", 1)[0] == tested for file in known)
+
+
 def _unknown_files(claims: str, project_files: frozenset[str]) -> list[str]:
     mentioned = {
         match.group(0).lstrip("./")
@@ -469,7 +494,11 @@ def _unknown_files(claims: str, project_files: frozenset[str]) -> list[str]:
         f"The answer mentions '{name}', which is not in the project."
         for name in sorted(mentioned)
         if name.lower() not in _JS_PRODUCTS
-        and not any(known == name or known.endswith("/" + name) for known in project_files)
+        and not _tests_one_of(name, project_files)
+        and not any(
+            known.lstrip("./") == name or known.endswith(("/" + name, "/." + name))
+            for known in project_files
+        )
     ]
 
 

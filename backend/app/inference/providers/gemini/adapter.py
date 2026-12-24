@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import time
@@ -343,4 +344,9 @@ class GeminiInferenceProvider(InferenceProvider):
         return self._usage_cache.get(request_id)
 
     async def close(self) -> None:
-        self._client = None
+        """Close the connections now. Left to Python, they are closed when their loop is gone."""
+        client, self._client = self._client, None
+        for part, name in ((getattr(client, "aio", None), "aclose"), (client, "close")):
+            closed = getattr(part, name)() if hasattr(part, name) else None
+            if inspect.isawaitable(closed):
+                await closed

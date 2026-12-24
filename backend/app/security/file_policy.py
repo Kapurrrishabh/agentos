@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterable
 from enum import StrEnum
 from functools import lru_cache
@@ -1200,3 +1201,20 @@ class SafeFilePolicy:
                 )
             )
         return allowed
+
+
+# Files that an agent takes as its own instructions, or that run when tests or tools start. A free
+# model may not write them. A senior can, and the person sees them in the change.
+_STEERS = re.compile(
+    r"(?:agents|claude|gemini|copilot-instructions)(?:\.[\w-]+)?\.mdc?|\.?(?:cursor|windsurf)rules|"
+    r"conftest\.py|pytest\.ini|tox\.ini|setup\.(?:cfg|py)|noxfile\.py|"
+    r"makefile|gnumakefile|justfile|cmakelists\.txt|requirements[\w.-]*\.txt|package\.json|(?:site|user)customize\.py|.*\.pth|"
+    r"\.(?:github|gitlab-ci\.yml|gitattributes|gitmodules|mcp\.json|vscode|idea|cursor|claude|"
+    r"gemini|copilot|codex|agents?|agentos(?:\.json)?|pre-commit-config\.yaml|husky|envrc)",
+)
+
+
+def steers(path: str) -> bool:
+    """Compared as macOS compares names: capitals and joined letters make no difference."""
+    parts = (unicodedata.normalize("NFKC", part).casefold() for part in Path(path).parts)
+    return any(_STEERS.fullmatch(part) for part in parts)

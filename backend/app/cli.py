@@ -84,7 +84,7 @@ from app.inference.schemas.request import ChatMessage, RoutingRequirement
 from app.inference.schemas.response import InferenceResponse
 from app.inference.usage_tracker import UsageTracker
 from app.inference.worker_pool import InferenceWorkerPool, NoEligibleModelError
-from app.mcp.auth import ALL_MCP_SCOPES, MCPAuthError, MCPAuthManager
+from app.mcp.auth import ALL_MCP_SCOPES, SCOPE_WORKTREE_PATCH, MCPAuthError, MCPAuthManager
 from app.mcp.provider_configs import generate_mcp_config
 from app.mcp.server import AgentOSMCPServer
 from app.memory.context_files import ContextFiles
@@ -114,6 +114,7 @@ from app.tui.prompt import TerminalPromptDriver
 from app.tui.render import PlainTable as Table
 from app.tui.render import make_console, print_diff, visible
 from app.tui.shell import NO_CHECKS, AgentOSTerminal
+from app.workforce.workflows import WorkflowEngine
 from app.workspaces.integration import GitIntegrationError, MainBranchProtectionError
 from app.workspaces.locks import WorkspaceLockManager
 from app.workspaces.ownership import FileOwnershipManager
@@ -1526,6 +1527,13 @@ def integration_apply(
         f"Proposal {proposal.id}: {proposal.status} "
         f"(merge_commit={proposal.merge_commit})"
     )
+    merged = session.get(Task, proposal.task_id)
+    if merged is not None:
+        # The terminal does the same after a merge: the objective ends with its last step.
+        root = WorkflowEngine(session).sync_objective(merged)
+        session.commit()
+        if root is not None and root.status == TaskStatus.COMPLETED.value:
+            _say("Everything planned for this objective is done.")
 
 
 def _routing_mode() -> RoutingMode:
@@ -2223,7 +2231,7 @@ def mcp_issue(
         context = MCPAuthManager(session).issue_capability(
             client_id=client.lower(),
             project_id=project.id,
-            scopes=ALL_MCP_SCOPES,
+            scopes=ALL_MCP_SCOPES - {SCOPE_WORKTREE_PATCH},  # Only for runs of AgentOS.
             ttl_seconds=days * 86400,
         )
     except (ValueError, MCPAuthError, SecureBackendError) as exc:

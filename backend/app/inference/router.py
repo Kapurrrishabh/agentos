@@ -48,7 +48,8 @@ def parameter_billions(model: ModelProfileInfo) -> float | None:
 
 # After this many judged answers of one kind, a model that mostly fails at it is left out.
 ENOUGH_SAMPLES = 4
-POOR_PASS_RATE = 0.4
+# A free try costs a few seconds. The senior turn it may save costs 17,000 tokens and more.
+POOR_PASS_RATE = 0.25
 # Listed by hosted providers next to chat models, but made for speech, pictures, search or safety.
 _NOT_FOR_CHAT = re.compile(
     r"whisper|transcri|speech|(?:^|[^a-z])tts(?:[^a-z]|$)|orpheus|parakeet|melotts|"
@@ -445,7 +446,8 @@ class InferenceRouter:
                         }
                     )
                     continue
-            if model.max_output is not None and requirement.max_output_tokens > model.max_output:
+            needed_output = requirement.least_output_tokens or requirement.max_output_tokens
+            if model.max_output is not None and needed_output > model.max_output:
                 excluded.append(
                     {
                         "provider": model.provider_type,

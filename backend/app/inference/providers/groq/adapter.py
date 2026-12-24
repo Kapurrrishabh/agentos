@@ -33,6 +33,19 @@ def _groq_sdk_installed() -> bool:
     return importlib.util.find_spec("groq") is not None
 
 
+def _unasked_tool_call(exc: Exception) -> ToolCallProposal | None:
+    """The call in Groq's error "Tool choice is none, but model called a tool"."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(error, dict) or error.get("code") != "tool_use_failed":
+        return None
+    try:
+        call = json.loads(str(error.get("failed_generation")))
+        return ToolCallProposal(name=call["name"], arguments=call.get("arguments") or {})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 class GroqInferenceProvider(InferenceProvider):
     provider_type = "groq"
 
@@ -207,6 +220,8 @@ class GroqInferenceProvider(InferenceProvider):
             "stream": stream,
             "timeout": request.timeout_seconds,
         }
+        if request.think_little and "gpt-oss" in request.model_id:
+            kwargs["reasoning_effort"] = "low"
         if request.response_format is not None:
             if request.response_format == "json":
                 kwargs["response_format"] = {"type": "json_object"}
@@ -237,6 +252,8 @@ class GroqInferenceProvider(InferenceProvider):
         try:
             raw_resp = await client.chat.completions.with_raw_response.create(**kwargs)  # type: ignore[attr-defined]
         except Exception as exc:
+            if (call := _unasked_tool_call(exc)) is not None:
+                return self._only_a_tool_call(request, call, time.monotonic() - started)
             raise self._convert_error(exc) from exc
 
         duration = time.monotonic() - started
@@ -294,6 +311,29 @@ class GroqInferenceProvider(InferenceProvider):
             usage=usage,
             rate_limit=rate_limit,
             duration_seconds=round(duration, 4),
+        )
+
+    def _only_a_tool_call(
+        self, request: InferenceRequest, call: ToolCallProposal, seconds: float
+    ) -> InferenceResponse:
+        # Groq reports no usage here, so it stays unknown.
+        usage = map_groq_usage(
+            model_id=request.model_id,
+            request_id=request.request_id,
+            usage_obj=None,
+            duration_seconds=seconds,
+            rate_limit=None,
+        )
+        self._usage_cache[request.request_id] = usage
+        return InferenceResponse(
+            request_id=request.request_id,
+            provider_type=self.provider_type,
+            model_id=request.model_id,
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[call],
+            usage=usage,
+            duration_seconds=round(seconds, 4),
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:

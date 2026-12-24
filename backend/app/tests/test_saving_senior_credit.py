@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.database.models import IntegrationProposal, Task, TaskDependency
 from app.delegation.quality import Grounding, grounding_issues
 from app.tests.fake_agent import install_fake_agent, read_log
-from app.tests.fake_ollama import FakeOllama, grounded_reply
+from app.tests.fake_ollama import FakeOllama, grounded_reply, patch_reply
 from app.tests.test_workflow_end_to_end import FIXED, Terminal, agents, git, repo  # noqa: F401
 
 CAUSE = "In src/calc.py the add function works, but sub is missing, so callers raise NameError."
@@ -157,29 +157,33 @@ def test_a_free_model_only_reads_ahead_for_a_security_review(
     assert len(server.requests) == before, "nor does it draft a security change"
 
 
-UNUSED = "def other(a):\n    return a"
+ADD = "def add(a, b):\n    return a + b\n"
+UNUSED = f"{ADD}\n\ndef other(first, second):\n    return first * second\n"
 
 
-@pytest.mark.parametrize(("draft", "useful"), [(FIXED, True), (UNUSED, False)])
-def test_drafts_are_judged_by_what_the_senior_kept(
-    draft: str, useful: bool, repo: Path, agents: Path, ollama, production_db: Session
+@pytest.mark.parametrize(("proposed", "useful"), [(FIXED, True), (UNUSED, False)])
+def test_a_proposal_is_applied_and_judged_by_what_the_senior_kept(
+    proposed: str, useful: bool, repo: Path, agents: Path, ollama, production_db: Session
 ) -> None:
     from app.routing.metrics import ModelMetricsCollector
 
-    server = ollama(grounded_reply(f"For src/calc.py, function add stays. New code:\n{draft}"))
-    turns = [{"say": "Plan."}, {"write": {"src/calc.py": FIXED}}]
-    log = install_fake_agent(agents, "copilot", turns)
+    ollama(patch_reply("src/calc.py", ADD, proposed))
+    # The senior only answers if the change is right, and replaces it if not.
+    review = {"say": "The change is right."} if useful else {"write": {"src/calc.py": FIXED}}
+    log = install_fake_agent(agents, "copilot", [review])
     term = Terminal(production_db, repo)
-    term.type("Add a subtraction function to calc.py")
+    term.type("Fix the crash in subtraction in calc.py")
     term.type("/permission AUTO_EDIT")
-    term.type("/run copilot")
+    term.type("/run")
     out = term.type("/run copilot --scope src/")
-    assert "wrote a first draft" in out and "Changed: src/calc.py" in out, out
-    assert server.requests and draft.splitlines()[0] in read_log(log, "prompt")[-1]
+    assert "changed src/calc.py. copilot reviews it" in out and "Changed: src/calc.py" in out, out
+    prompt = read_log(log, "prompt")[-1]
+    assert "Your job is to review it" in prompt and f"+{proposed.splitlines()[-1]}" in prompt
+    assert "+def sub(a, b):" in production_db.query(IntegrationProposal).one().diff_text
+    assert (repo / "src/calc.py").read_text() == ADD, "nothing is merged without a yes"
     stats = ModelMetricsCollector(production_db).stats_for("ollama", "gemma3:1b", "code_generation")
-    # The checked answer counts once, and so does what became of the draft.
     assert (stats.task_samples, stats.task_pass_rate) == (1, 1.0 if useful else 0.0)
-    # The same in what the person sees: a draft counts once, by its use.
+    # The same in what the person sees: a proposal counts once, by its use.
     from app.observability.performance import measure
     from app.services.project_service import ensure_project
 
@@ -188,13 +192,52 @@ def test_drafts_are_judged_by_what_the_senior_kept(
     assert [(rate.judged, rate.accepted) for rate in drafts] == [(1, int(useful))], rates
 
 
+@pytest.mark.parametrize("scope", ["tests/", "src/other.py"])
+def test_a_proposal_outside_the_scope_is_not_applied(
+    scope: str, repo: Path, agents: Path, ollama, production_db: Session
+) -> None:
+    ollama(patch_reply("src/calc.py", ADD, FIXED))
+    log = install_fake_agent(agents, "copilot", [{"say": "Nothing to do for me here."}])
+    term = Terminal(production_db, repo)
+    term.type("Fix the crash in subtraction in calc.py")
+    term.type("/permission AUTO_EDIT")
+    term.type("/run")
+    out = term.type(f"/run copilot --scope {scope}")
+    assert "copilot reviews it" not in out and "changed no files" in out, out
+    assert "Your job is to review it" not in read_log(log, "prompt")[-1]
+
+
+@pytest.mark.parametrize("yes", [True, False])
+def test_in_ask_mode_a_person_decides_about_a_proposal(
+    yes: bool, repo: Path, agents: Path, ollama, production_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    ollama(patch_reply("src/calc.py", ADD, FIXED))
+    log = install_fake_agent(agents, "copilot", [{"say": "The change is right."}])
+    term = Terminal(production_db, repo)
+    asked: list[str] = []
+
+    def confirm(question: str) -> bool:
+        asked.append(question)
+        return yes or "proposes to change" not in question
+
+    monkeypatch.setattr("app.tui.shell._confirm_tui_ask_action", confirm)
+    monkeypatch.setattr("app.tui.shell.TerminalPromptDriver.is_interactive", lambda _self: True)
+    term.type("Fix the crash in subtraction in calc.py")
+    term.type("/run")
+    out = term.type("/run copilot --scope src/")
+    questions = [text for text in asked if "proposes to change" in text]
+    assert len(questions) == 1 and "+def sub(a, b):" in questions[0], (out, asked)
+    assert ("Your job is to review it" in read_log(log, "prompt")[-1]) is yes
+    assert production_db.query(IntegrationProposal).count() == int(yes)
+
+
 def test_a_model_whose_drafts_are_always_useless_stops_being_asked(
     repo: Path, agents: Path, ollama, production_db: Session
 ) -> None:
     from app.inference.router import ENOUGH_SAMPLES
 
-    useless = grounded_reply(f"For src/calc.py, function add stays. New code:\n{UNUSED}")
-    server = ollama(useless)
+    server = ollama(patch_reply("src/calc.py", ADD, UNUSED))
     drafts = []
     install_fake_agent(
         agents, "copilot", [{"write": {"src/calc.py": f"{FIXED}\n# {n}\n"}} for n in range(7)]
@@ -208,7 +251,7 @@ def test_a_model_whose_drafts_are_always_useless_stops_being_asked(
         out = term.type("/run copilot --scope src/")
         assert "Changed: src/calc.py" in out, out
         asked = [str(body["messages"]) for body in server.requests[before:]]
-        drafts.append(sum("Write only a draft" in text for text in asked))
+        drafts.append(sum("Make the change yourself, as a patch" in text for text in asked))
         change = production_db.query(IntegrationProposal).order_by(
             IntegrationProposal.created_at.desc()
         )
@@ -222,6 +265,7 @@ def test_a_model_whose_drafts_are_thrown_away_is_not_asked_again(production_db: 
     from app.inference.registry import InferenceModelRegistry
     from app.inference.router import InferenceRouter
     from app.inference.schemas.request import RoutingRequirement
+    from app.routing.metrics import ASKING
     from app.tests.test_free_models import allow, hosted
 
     project = Project(name="p", root_path="/p")
@@ -248,7 +292,7 @@ def test_a_model_whose_drafts_are_thrown_away_is_not_asked_again(production_db: 
                 project_id=project.id,
                 task_id=task.id,
                 artifact_type="draft_outcome",
-                metadata_json={**facts, "task_type": "code_generation"},
+                metadata_json={**facts, "task_type": "code_generation", "asking": ASKING},
             )
         )
     production_db.commit()

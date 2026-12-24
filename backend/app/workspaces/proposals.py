@@ -29,9 +29,11 @@ from app.memory.issues import (
     issues_from_checks,
     new_version,
 )
+from app.observability.logger import log_event
 from app.security.file_policy import is_sensitive_name
 from app.security.git import read_blobs, run_git
 from app.security.redaction import SecretRedactor
+from app.services import outcomes
 from app.services.approval_service import (
     MERGE_APPROVAL_ACTION,
     MERGE_APPROVAL_SECONDS,
@@ -189,6 +191,16 @@ def missing_programs(verification: dict[str, object] | None) -> str | None:
     )
 
 
+CHECKS_WAIT = "These checks need your approval before they run"
+
+
+def checks_wait_for_person(proposal: IntegrationProposal) -> bool:
+    """Whether nothing is wrong with the change: only nobody has allowed its checks yet."""
+    return (proposal.error_message or "").startswith(CHECKS_WAIT) and "; " not in str(
+        proposal.error_message
+    )
+
+
 def _explain_checks(verification: dict[str, object]) -> str:
     """Say what stopped the checks and what to do about it."""
     names = ", ".join(map(str, verification["failed_checks"])) or "unknown"  # type: ignore[call-overload]
@@ -202,7 +214,7 @@ def _explain_checks(verification: dict[str, object]) -> str:
     waiting = {"APPROVAL_REQUIRED", "APPROVAL_EXPIRED"}
     if codes and all(any(code.endswith(end) for end in waiting) for code in codes):
         return (
-            f"These checks need your approval before they run: {names}. "
+            f"{CHECKS_WAIT}: {names}. "
             "Verify the proposal again at a terminal and AgentOS will ask"
         )
     failed = f"failed checks: {names}" + (f" ({', '.join(codes)})" if codes else "")
@@ -510,6 +522,15 @@ class IntegrationProposalService:
                 interactive_tty=human_actor is not None,
                 human_actor=human_actor,
             )
+            if run_verification and verification.get("status") != "INVALID_CONFIG":
+                verification = outcomes.check_outcome(
+                    self.db,
+                    self.verification_runner,
+                    proposal,
+                    working_dir,
+                    verification,
+                    human_actor=human_actor,
+                )
             self._stop_if_given_up(proposal)
             proposal.verification_json = verification
             self._record_validation(proposal, ownership_check, merge_conflicts, run_verification)
@@ -664,6 +685,15 @@ class IntegrationProposalService:
                 interactive_tty=human_actor is not None,
                 human_actor=human_actor,
             )
+            if run_verification and verification.get("status") != "INVALID_CONFIG":
+                verification = outcomes.check_outcome(
+                    self.db,
+                    self.verification_runner,
+                    proposal,
+                    working_dir,
+                    verification,
+                    human_actor=human_actor,
+                )
             self._stop_if_given_up(proposal)
             proposal.verification_json = verification
             self._record_validation(proposal, ownership_check, merge_conflicts, run_verification)
@@ -1307,6 +1337,23 @@ class IntegrationProposalService:
         )
         change_merged(self.db, task, merge_commit)
         self.db.commit()
+        results = (proposal.verification_json or {}).get("results")
+        results = results if isinstance(results, dict) else {}
+        left: list[str] = []
+        try:
+            own = outcomes.earlier_results(self.db, project)
+            given = outcomes.deliver(project, task, results, left, own)
+        except Exception as exc:  # The merge is done and saved, whatever happens to the results.
+            self.db.rollback()
+            log_event("results_not_delivered", level="ERROR", fields={"error": str(exc)[:300]})
+            given, left = [], sorted(results)
+        if given or left:
+            facts = {**(proposal.verification_json or {}), "delivered": given}
+            if left:
+                kept = outcomes.results_folder(project.id, task.id)
+                facts["not_delivered"] = [str(kept / name) for name in left]
+            proposal.verification_json = facts
+            self.db.commit()
         from app.services.companion_steps import complete_covered
 
         complete_covered(self.db, task)

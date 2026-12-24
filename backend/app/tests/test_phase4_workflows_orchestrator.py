@@ -27,7 +27,7 @@ def test_builtin_workflows_custom_approval_save_and_reload(tmp_path: Path) -> No
     eng, session = _make_session(tmp_path)
     engine = WorkflowEngine(session, project_root=tmp_path)
     builtins = engine.list_workflows()
-    assert len(builtins) == 11
+    assert len(builtins) == 15  # Eleven for program code, four for anything else.
     ids = {w.id for w in builtins}
     assert {
         "feature_development",
@@ -81,7 +81,7 @@ def test_chief_orchestrator_plan_dag_and_workflow_lifecycle(tmp_path: Path) -> N
     # Ensure summarize_workspace reflects real persisted counts.
     stats = orch.summarize_workspace(summary.project_id)
     assert stats["active_workers"] == 0
-    assert stats["workflows_available"] == 11
+    assert stats["workflows_available"] == 15
 
     # Worker creation attaches real DB session and respects role tier.
     w = orch.workforce.create_worker(

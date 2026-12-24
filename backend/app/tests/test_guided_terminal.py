@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.orm import Session
 
-from app.database.models import Project, Task, WorkerRun
+from app.database.models import Artifact, Project, Task, TaskCheckpoint, WorkerRun
 from app.models.provider import ProviderEvent
 from app.tests.fake_agent import install_fake_agent, read_log
 from app.tests.pty_terminal import PtyTerminal
@@ -339,6 +339,23 @@ def test_the_board_shows_who_works_and_what_was_handed_on(
     part = task("List callers", "RUNNING", second.id)
     whole = task("Look", "COMPLETED", first.id)
     run(whole, "openai/gpt-oss-120b", "completed")
+    # A second opinion. Found in the benchmark: the board named this model, not the first one.
+    run(whole, "gemini-3.5-flash-lite", "completed")
+    used = {"model_id": "openai/gpt-oss-120b"}
+    production_db.add(
+        Artifact(
+            project_id=first.project_id, task_id=first.id, artifact_type="worker_result",
+            file_path="x", metadata_json=used,
+        )
+    )  # fmt: skip
+    # No free model could do this one, so the senior does it in the next step.
+    taken_over = task("Ideas", "COMPLETED", root.id)
+    production_db.add(
+        TaskCheckpoint(
+            task_id=taken_over.id, checkpoint_type="done_in_next_step",
+            payload_json={"task_ids": [second.id]},
+        )
+    )  # fmt: skip
     run(part, "gemini-3.5-flash-lite", "running")
     production_db.commit()
     board = Board(create_session_factory(production_db.get_bind()), root.id)
@@ -349,6 +366,7 @@ def test_the_board_shows_who_works_and_what_was_handed_on(
         ("Write", "working", "copilot", 0),
         ("List callers", "working", "gemini-3.5-flash-lite", 1),
         ("Check", "waiting", "", 0),
+        ("Ideas", "working", "in Write", 0),
     ]
 
 

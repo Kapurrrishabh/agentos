@@ -11,7 +11,7 @@ import httpx
 
 from app.inference.base import InferenceError, InferenceProvider
 from app.inference.config import OllamaConfig
-from app.inference.context_manager import ContextManager
+from app.inference.context_manager import USUAL_TOKENS_PER_BYTE, ContextManager
 from app.inference.providers.ollama.mapper import (
     map_ollama_capabilities,
     map_ollama_model,
@@ -223,7 +223,7 @@ class OllamaInferenceProvider(InferenceProvider):
             )
         max_tokens = min(request.max_output_tokens, self.config.max_output_tokens)
         needed = (
-            ContextManager().estimate_request_tokens(
+            ContextManager(tokens_per_byte=USUAL_TOKENS_PER_BYTE).estimate_request_tokens(
                 request.messages, tools=request.tools, response_format=request.response_format
             )
             + max_tokens

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
@@ -22,7 +24,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.models import AuditLog, VerificationApprovalStatus, VerificationCommandApproval
+from app.security.display import visible
 from app.security.redaction import SecretRedactor
+from app.security.sandbox import has_sandbox
 
 APPROVAL_KIND = "verification_command_execution"
 DEFAULT_APPROVAL_TTL_SECONDS = 900  # 15 minutes
@@ -673,6 +677,22 @@ class VerificationApprovalService:
             self.db.expire_all()
         return count
 
+    def allows(
+        self,
+        working_dir: str | os.PathLike[str],
+        scope: str,
+        command: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Whether a person allowed this command with this scope there. To say so, no proof."""
+        ts = _as_utc(now or datetime.now(UTC))
+        rows = self.db.query(VerificationCommandApproval).filter_by(
+            canonical_working_dir=os.path.realpath(working_dir),
+            status=VerificationApprovalStatus.APPROVED.value,
+            argv_redacted_preview=command,
+        )
+        return any(scope in (r.scopes_json or []) and _as_utc(r.expires_at) > ts for r in rows)
+
     def validate_for_execution(
         self,
         binding: VerificationCommandBinding,
@@ -811,6 +831,42 @@ def display_native_privilege_warning() -> None:
     sys.stdout.flush()
 
 
+def _ask_about_program(approval: VerificationCommandApproval) -> bool:
+    """Yes, no, or first a look at the script. Nothing but a clear yes starts it."""
+    from app.orchestration.outcome import script_of
+    from app.services.outcomes import shown_with
+    from app.tui.menu import Choice, choose
+
+    folder = Path(approval.canonical_working_dir)
+    try:
+        script = script_of(shlex.split(approval.argv_redacted_preview))
+    except ValueError:
+        script = None
+    files = shown_with(folder, script) if script and _is_plain_file(folder, script) else []
+    choices = [Choice("no", "No"), Choice("yes", "Yes, run it")]
+    if files:
+        choices.append(Choice("show", f"Show {' and '.join(files[:3])} first"))
+    while True:
+        answer = choose("May this program run?", choices)
+        if answer != "show" or not files:
+            return answer == "yes"
+        for name in files:
+            sys.stdout.write(f"\n{visible(name)}:\n")
+            text = (folder / name).read_text(encoding="utf-8", errors="replace")
+            for line in text.split("\n"):
+                sys.stdout.write(f"  {visible(line)}\n")
+        sys.stdout.flush()
+
+
+def _is_plain_file(folder: Path, name: str) -> bool:
+    path = folder
+    for part in Path(name).parts:
+        path = path / part
+        if part == ".." or path.is_symlink():
+            return False
+    return not Path(name).is_absolute() and path.is_file()
+
+
 def prompt_verification_approval(
     approval: VerificationCommandApproval,
 ) -> HumanApprovalConfirmation | None:
@@ -824,20 +880,33 @@ def prompt_verification_approval(
         return None
 
     try:
-        display_native_privilege_warning()
+        if "program" in (approval.scopes_json or []) and has_sandbox():
+            sys.stdout.write(
+                "It runs in the sandbox of macOS: without network. It can read and write only in "
+                "the separate copy, not in your other files.\n"
+            )
+        else:
+            display_native_privilege_warning()
+        ends = f"{_as_utc(approval.expires_at).astimezone():%d %b %Y %H:%M}"
+        program = "program" in (approval.scopes_json or [])
         lines = (
-            "Verification Command Execution Approval Required\n",
-            f"  Approval ID:   {approval.id}\n",
-            f"  Repository:    {approval.canonical_repo_root}\n",
-            f"  Working dir:   {approval.canonical_working_dir}\n",
-            f"  Executable:    {approval.executable_path}\n",
-            f"  Command:       {approval.argv_redacted_preview}\n",
-            f"  Config SHA256: {approval.config_sha256}\n",
-            f"  Scopes:        {', '.join(approval.scopes_json or [])}\n",
-            f"  Expires at:    {_as_utc(approval.expires_at).astimezone():%d %b %Y %H:%M}\n",
+            ("  Command:       " + approval.argv_redacted_preview, "  Valid until:   " + ends)
+            if program
+            else (
+                "Verification Command Execution Approval Required",
+                f"  Approval ID:   {approval.id}",
+                f"  Repository:    {approval.canonical_repo_root}",
+                f"  Working dir:   {approval.canonical_working_dir}",
+                f"  Executable:    {approval.executable_path}",
+                f"  Command:       {approval.argv_redacted_preview}",
+                f"  Config SHA256: {approval.config_sha256}",
+                f"  Scopes:        {', '.join(approval.scopes_json or [])}",
+                f"  Expires at:    {ends}",
+            )
         )
         for line in lines:
-            sys.stdout.write(line)
+            # An argument could otherwise move the cursor and hide what will run.
+            sys.stdout.write(f"{visible(line)}\n")
         sys.stdout.flush()
     except Exception:
         return None
@@ -848,7 +917,10 @@ def prompt_verification_approval(
         driver = TerminalPromptDriver()
         if driver.can_show_menu():
             # Drops keys that were typed before the question, and Ctrl+C means no at once.
-            granted = driver.confirm_ask("Approve this exact command for execution?")
+            if program:
+                granted = _ask_about_program(approval)
+            else:
+                granted = driver.confirm_ask("Approve this exact command for execution?")
             return _issue_human_confirmation(approval.id) if granted else None
         sys.stdout.write("Approve this exact command for execution? [y/N]: ")
         sys.stdout.flush()

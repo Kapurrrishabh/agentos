@@ -399,7 +399,9 @@ class GitIntegrationManager:
                 "A merge is already open in this project. Finish it with `git commit` or drop it "
                 "with `git merge --abort`, then apply again."
             )
-        dirty = [path for _code, path in status_entries(repo)]
+        # A file that Git does not know, such as a clip or a table, takes no part in a merge.
+        # If the change adds one of the same name, ``files_in_the_way`` says so.
+        dirty = [path for code, path in status_entries(repo) if code.strip() != "??"]
         if dirty:
             shown = ", ".join(dirty[:3]) + (" ..." if len(dirty) > 3 else "")
             return (

@@ -17,6 +17,7 @@ from app.database.models import Task, TaskDependency, TaskStatus
 from app.observability.logger import log_event
 from app.orchestration.contract import READING_WORKERS, make_contract, store_contract
 from app.orchestration.roles import allocate_plane
+from app.orchestration.subject import looks_up, mentions_code
 from app.paths import resolve_project_state_dir
 from app.services.project_service import (
     canonical_project_root,
@@ -45,6 +46,10 @@ DONE_WHEN = {
         "'none found'."
     ],
 }
+DONE_WHEN["maker"] = [
+    "The result is what the person asked for, complete and ready to use.",
+    "Every claim comes from the request or from the files of the project.",
+]
 DONE_WHEN["frontend_developer"] = DONE_WHEN["database_engineer"] = DONE_WHEN["backend_developer"]
 
 
@@ -78,8 +83,97 @@ class WorkflowTemplate(BaseModel):
     custom: bool = False
 
 
+_LOOK = WorkflowStepSpec(
+    step_id="look",
+    name="Look at What Is There",
+    description=(
+        "List the facts, rules and examples in the files that matter for the task, each with its "
+        "file. Do not do the task."
+    ),
+    role=WorkforceRole.GENERAL_INFERENCE_WORKER,
+)
+_MAKE = WorkflowStepSpec(
+    step_id="make",
+    name="Make It",
+    description="Make the result.",
+    role=WorkforceRole.MAKER,
+    required_capabilities=["file_write"],
+    depends_on=["look"],
+)
+
+
+def general_workflows() -> list[WorkflowTemplate]:
+    """One way for any task. How wide it goes is decided for each one, by its lead and AgentOS."""
+    return [
+        WorkflowTemplate(
+            id="general_task",
+            name="Task",
+            trigger="Any work that is not program code, or that ends in a file",
+            input_schema={"objective": "str"},
+            plan_summary="A senior leads, free models make the parts, the senior judges.",
+            steps=[
+                _LOOK,
+                WorkflowStepSpec(
+                    step_id="plan",
+                    name="Plan",
+                    description="Decide what the result is, its parts, and what done means.",
+                    role=WorkforceRole.SENIOR_ARCHITECT,
+                    required_capabilities=["read", "reasoning"],
+                    depends_on=["look"],
+                ),
+                _MAKE.model_copy(update={"depends_on": ["plan"]}),
+            ],
+            approval_points=["integration_apply"],
+            completion_conditions=["conditions_met", "proposal_ready"],
+        ),
+        WorkflowTemplate(
+            id="small_task",
+            name="Small Task",
+            trigger="One short result",
+            input_schema={"objective": "str"},
+            plan_summary="Free models make it, a senior judges.",
+            steps=[_LOOK, _MAKE],
+            approval_points=["integration_apply"],
+            completion_conditions=["conditions_met", "proposal_ready"],
+        ),
+        WorkflowTemplate(
+            id="general_question",
+            name="Question",
+            trigger="Anything that only needs an answer",
+            input_schema={"objective": "str"},
+            plan_summary="An answer. Nothing changes.",
+            steps=[
+                WorkflowStepSpec(
+                    step_id="answer",
+                    name="Answer",
+                    description="Answer the question. Use the project's files where they help.",
+                    role=WorkforceRole.GENERAL_INFERENCE_WORKER,
+                ),
+            ],
+            completion_conditions=["question_answered"],
+        ),
+        WorkflowTemplate(
+            id="general_review",
+            name="Review",
+            trigger="Look at something that exists and say what could be better",
+            input_schema={"objective": "str"},
+            plan_summary="One senior review. Nothing changes.",
+            steps=[
+                WorkflowStepSpec(
+                    step_id="review",
+                    name="Review",
+                    description="List what is wrong or weak in it, most important first.",
+                    role=WorkforceRole.CODE_REVIEWER,
+                ),
+            ],
+            completion_conditions=["findings_listed"],
+        ),
+    ]
+
+
 def builtin_workflows() -> list[WorkflowTemplate]:
     return [
+        *general_workflows(),
         WorkflowTemplate(
             id="code_question",
             name="Question About the Code",
@@ -473,7 +567,11 @@ def _judged_by_a_senior(template: WorkflowTemplate) -> set[str]:
     }
 
 
-CHANGING_ROLES = frozenset({"backend_developer", "frontend_developer", "database_engineer"})
+CHANGING_ROLES = frozenset(
+    {"backend_developer", "frontend_developer", "database_engineer", "maker"}
+)
+# For work of any kind. The others are for program code.
+GENERAL_WORKFLOWS = frozenset({"general_task", "small_task", "general_question", "general_review"})
 
 
 class WorkflowEngine:
@@ -686,7 +784,14 @@ class WorkflowEngine:
         created: dict[str, Task] = {}
         tasks: list[Task] = []
         senior_later = _judged_by_a_senior(tpl)
-        for step in tpl.steps:
+        steps = [
+            # Facts from the world outside come from a research step, with their sources.
+            step.model_copy(update={"role": WorkforceRole.RESEARCH_ANALYST})
+            if (step.step_id == "look" or tpl.id == "general_question") and looks_up(objective)
+            else step
+            for step in tpl.steps
+        ]
+        for step in steps:
             task = Task(
                 project_id=project_id,
                 parent_task_id=root.id,
@@ -694,7 +799,10 @@ class WorkflowEngine:
                 description=f"{step.description}\nObjective: {objective}",
                 role_required=step.role.value,
                 status=TaskStatus.READY.value if not step.depends_on else TaskStatus.PLANNED.value,
-                acceptance_criteria=list(DONE_WHEN.get(step.role.value, [])),
+                # These speak of code, tests and risks. The general way says itself what it needs.
+                acceptance_criteria=[]
+                if tpl.id in GENERAL_WORKFLOWS and step.role is not WorkforceRole.MAKER
+                else list(DONE_WHEN.get(step.role.value, [])),
             )
             self.db.add(task)
             contract = make_contract(
@@ -706,6 +814,7 @@ class WorkflowEngine:
                 parallel_group=step.parallel_group,
                 acceptance_criteria=task.acceptance_criteria,
                 judged_later=step.step_id in senior_later,
+                about_code=tpl.id not in GENERAL_WORKFLOWS or mentions_code(objective),
             )
             store_contract(self.db, task, allocate_plane(contract))
             created[step.step_id] = task

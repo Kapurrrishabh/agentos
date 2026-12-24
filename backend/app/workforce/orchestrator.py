@@ -23,6 +23,7 @@ from app.orchestration.roles import (
     IntelligentTaskAllocator,
     TaskClassification,
 )
+from app.orchestration.subject import is_code_work, is_small
 from app.routing.coding_agent_router import (
     CodingAgentRoutePlan,
     CodingAgentRouter,
@@ -87,8 +88,24 @@ _CLASSIFICATION_BY_KIND: dict[ObjectiveKind, dict[str, Any]] = {
 }
 
 
-def _select_workflow_id(objective: str) -> str:
+_GENERAL_BY_KIND = {
+    ObjectiveKind.QUESTION: "general_question",
+    ObjectiveKind.REVIEW: "general_review",
+    # "Which laptop is best?" is no question of software architecture.
+    ObjectiveKind.RESEARCH: "general_question",
+}
+
+
+def _select_workflow_id(objective: str, root: Path | None = None) -> str:
+    """The way for program code, or the general way for everything else."""
     intent = classify_objective(objective)
+    if root is not None and not is_code_work(objective, root):
+        if not intent.changes_code and intent.kind in _GENERAL_BY_KIND:
+            return _GENERAL_BY_KIND[intent.kind]
+        if not intent.changes_code and intent.kind is ObjectiveKind.SECURITY:
+            return "general_review"
+        if intent.changes_code:
+            return "small_task" if is_small(objective) else "general_task"
     if intent.kind is ObjectiveKind.SECURITY:
         return "security_remediation" if intent.changes_code else "security_review"
     return _WORKFLOW_BY_KIND[intent.kind]
@@ -162,7 +179,7 @@ class ChiefOrchestrator:
         )
         classification = _classify_objective(objective)
         allocation = self.allocator.allocate(classification, profile=profile_spec.profile)
-        selected_wf = workflow_id or _select_workflow_id(objective)
+        selected_wf = workflow_id or _select_workflow_id(objective, self.project_root)
         tasks = self.workflows.instantiate_workflow(
             project.id, selected_wf, objective, force_new=force_new
         )

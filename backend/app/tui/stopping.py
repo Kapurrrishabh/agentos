@@ -6,7 +6,7 @@ import asyncio
 import signal
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 PATIENCE = 15.0  # Seconds. If the cleanup itself hangs, a later Ctrl+C ends the program's wait.
@@ -61,6 +61,18 @@ def now_blocking() -> None:
     """From here on, only an exception can end what is running."""
     if _current is not None:
         _current.blocking = True
+
+
+def while_blocking[T](work: Callable[[], T]) -> T:
+    """Something that holds up everything else for a while. Ctrl+C ends it at once."""
+    stop = _current
+    if stop is None:
+        return work()
+    stop.blocking = True
+    try:
+        return work()
+    finally:
+        stop.blocking = False
 
 
 def run_to_the_end[T](work: Coroutine[Any, Any, T]) -> T:

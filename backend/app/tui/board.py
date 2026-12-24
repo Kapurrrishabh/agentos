@@ -13,9 +13,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.dag_scheduler import OBJECTIVE_ROLE
-from app.database.models import Task, TaskStatus, WorkerRun
+from app.database.models import Artifact, Task, TaskCheckpoint, TaskStatus, WorkerRun
 from app.services.coding_run_service import plain_step_name
+from app.services.correction import WORKER_PATCH
+from app.services.delegated_step_service import FOLDED_CHECKPOINT
 
+_ANSWERS = ("worker_result", WORKER_PATCH)
 _DONE = frozenset({TaskStatus.COMPLETED.value})
 _WORKING = frozenset({TaskStatus.RUNNING.value, TaskStatus.QUEUED.value})
 _STOPPED = frozenset(
@@ -95,19 +98,47 @@ class Board:
             if asking and not who:
                 who = ", ".join(_short_model(run.model_id) for run in asking)
             elif state == "done" and not who:
-                answered = [run for run in runs if run.execution_status == "completed"]
-                who = _short_model(answered[-1].model_id) if answered else ""
+                who = self._answered_by(session, step.id)
+            later = self._done_in(session, step, steps) if state == "done" else None
+            if later is not None:
+                state, who = self._state(later), f"in {plain_step_name(later)}"
+                state = "working" if later.id == self._now and state == "waiting" else state
             seconds = _seconds_since(asking[0].started_at) if asking else None
             found.append(BoardRow(plain_step_name(step), state, who, seconds))
             for part in session.query(Task).filter(Task.parent_task_id == step.id):
                 shown = self._part(session, part)
                 if part.name == step.name:
                     # The whole step was given to a model, so it is not a part of it.
-                    if step.id not in self._seniors:
+                    if step.id not in self._seniors and (shown.state == "working" or not who):
                         found[-1] = replace(found[-1], who=shown.who, seconds=shown.seconds)
                     continue
                 found.append(shown)
         return found
+
+    @staticmethod
+    def _answered_by(session: Session, task_id: str) -> str:
+        """The model whose answer was used. Others may have been asked before or after it."""
+        rows = (
+            session.query(Artifact.metadata_json)
+            .filter(Artifact.task_id == task_id, Artifact.artifact_type.in_(_ANSWERS))
+            .order_by(Artifact.created_at.desc())
+        )
+        for (about,) in rows:
+            if isinstance(about, dict) and about.get("model_id"):
+                return _short_model(str(about["model_id"]))
+        return ""
+
+    @staticmethod
+    def _done_in(session: Session, step: Task, steps: list[Task]) -> Task | None:
+        """The later step that does the work of this one as well, if a senior took it over."""
+        row = (
+            session.query(TaskCheckpoint)
+            .filter_by(task_id=step.id, checkpoint_type=FOLDED_CHECKPOINT)
+            .order_by(TaskCheckpoint.created_at.desc())
+            .first()
+        )
+        ids = (row.payload_json or {}).get("task_ids") or [] if row is not None else []
+        return next((other for other in steps if other.id in ids), None)
 
     def _part(self, session: Session, part: Task) -> BoardRow:
         """A smaller piece of work that a senior agent handed to another model."""

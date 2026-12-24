@@ -68,18 +68,22 @@ def run_app(app):  # noqa: ANN001, ANN201
 
 
 def wrapped(text: str, width: int) -> list[str]:
-    """Break a line between words, and inside a word only if it is wider than the window."""
-    found, row = [], ""
+    """Break a line between words, and inside a word only if it is wider than the window.
+
+    The indentation stays: in a change to a program it has a meaning.
+    """
+    found: list[str] = []
+    row: str | None = None
     for word in text.split(" "):
-        longer = f"{row} {word}" if row else word
+        longer = word if row is None else f"{row} {word}"
         if columns(longer) <= width:
             row = longer
             continue
-        if row:
+        if row and row.strip():
             found.append(row)
         *full, row = rows(word, width)
         found += full
-    return [*found, row]
+    return [*found, row or ""]
 
 
 def forget_typed_keys() -> None:

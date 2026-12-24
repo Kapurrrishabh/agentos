@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -19,12 +20,14 @@ from app.mcp.auth import (
     SCOPE_PROJECT_READ,
     SCOPE_PROJECT_SEARCH,
     SCOPE_TASK_READ,
+    SCOPE_WORKTREE_PATCH,
     MCPAuthError,
     MCPAuthManager,
 )
 from app.observability.logger import log_event
 from app.paths import resolve_app_paths
 
+RUN_SERVER = "agentos_workers"
 # Enough to look things up and hand work to free models. Nothing that approves or merges.
 RUN_SCOPES = frozenset(
     {
@@ -62,6 +65,9 @@ class RunMCPAccess:
     def __init__(self, manager: MCPAuthManager, reference: str, database: str) -> None:
         self._manager = manager
         self._reference = reference
+        # Antigravity may know another server called "agentos" from the settings of the person,
+        # and would call that one, which refuses it.
+        self.server_name = f"{RUN_SERVER}_{uuid4().hex[:8]}"
         environment = {
             "AGENTOS_MCP_CREDENTIAL_REF": reference,
             "AGENTOS_DATABASE_URL": database,
@@ -70,7 +76,7 @@ class RunMCPAccess:
         }
         self.servers: list[dict[str, Any]] = [
             {
-                "name": "agentos",
+                "name": self.server_name,
                 "command": sys.executable,
                 "args": ["-P", "-m", "app", "mcp", "serve"],
                 "env": [{"name": key, "value": value} for key, value in environment.items()],
@@ -79,7 +85,14 @@ class RunMCPAccess:
 
     @classmethod
     def open(
-        cls, db: Session, project: Project, task: Task, worker_id: str, seconds: float
+        cls,
+        db: Session,
+        project: Project,
+        task: Task,
+        worker_id: str,
+        seconds: float,
+        *,
+        may_change_files: bool = False,
     ) -> RunMCPAccess | None:
         """Return access for this run, or ``None`` when no secure Keychain is available.
 
@@ -93,7 +106,7 @@ class RunMCPAccess:
             context = manager.issue_capability(
                 client_id=f"run-{worker_id}-{task.id}",
                 project_id=project.id,
-                scopes=RUN_SCOPES,
+                scopes=RUN_SCOPES | ({SCOPE_WORKTREE_PATCH} if may_change_files else set()),
                 ttl_seconds=int(seconds) + 60,
             )
         except (MCPAuthError, SecureBackendError) as exc:

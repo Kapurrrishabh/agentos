@@ -31,7 +31,8 @@ class ResourceLimits(BaseModel):
     max_coding_agents: int = Field(default=1, ge=1, le=8)
     max_local_ollama_workers: int = Field(default=1, ge=1, le=4)
     max_loaded_ollama_models: int = Field(default=1, ge=1, le=4)
-    max_hosted_inference_workers: int = Field(default=2, ge=1, le=16)
+    # Three free workers for each senior, as the owner asked. They run elsewhere, not on this Mac.
+    max_hosted_inference_workers: int = Field(default=3, ge=1, le=16)
     max_browser_search_workers: int = Field(default=2, ge=1, le=8)
     max_light_tools: int = Field(default=2, ge=1, le=8)
     max_per_provider: int = Field(default=2, ge=1, le=16)

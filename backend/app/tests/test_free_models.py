@@ -31,6 +31,7 @@ from app.inference.schemas.capability import BudgetPolicy, CostClassification, R
 from app.inference.schemas.model import ModelProfileInfo
 from app.inference.schemas.request import RoutingRequirement
 from app.tests.fake_agent import install_fake_agent
+from app.tests.fake_ollama import real_quotes
 from app.tests.test_cli_and_terminal import home, open_terminal, prepared_home  # noqa: F401
 from app.tests.test_workflow_end_to_end import Terminal, agents, repo  # noqa: F401
 
@@ -262,11 +263,20 @@ def test_another_key_needs_new_approvals(
 # -- the whole way ---------------------------------------------------------------------------
 
 
+def _packet(asked: str) -> dict:
+    """What a worker was given. Other requests are plain text."""
+    try:
+        return json.JSONDecoder().raw_decode(asked)[0]
+    except ValueError:
+        return {}
+
+
 class FakeGroq:
     """Stands in for the client of the Groq package. Nothing leaves this computer."""
 
     def __init__(self, answer: str) -> None:
         self.sent: list[dict] = []
+        self.edits: list[dict[str, str]] = []  # What it proposes where a change is asked for.
 
         async def models() -> Fake:
             return Fake(data=[Fake(id=LLAMA, context_window=131_072)])
@@ -277,7 +287,14 @@ class FakeGroq:
             if '"responds_to_question"' in asked:
                 content = json.dumps({"responds_to_question": True})
             else:
-                content = json.dumps({"answer": answer, "criteria": [], "confidence": 0.9})
+                packet = _packet(asked)
+                example = packet.get("output_contract", {}).get("reply_with_json_like", {})
+                reply = {"answer": answer, "criteria": [], "confidence": 0.9}
+                if "quotes" in example:
+                    reply["quotes"] = real_quotes(packet)
+                if "edits" in example and self.edits:
+                    reply = {"summary": "The change.", "edits": self.edits}
+                content = json.dumps(reply)
             message = Fake(content=content, tool_calls=None)
             usage = Fake(prompt_tokens=400, completion_tokens=40, total_tokens=440)
             reply = Fake(choices=[Fake(message=message, finish_reason="stop")], usage=usage)

@@ -1,35 +1,38 @@
 # AgentOS: current state
 
-**23 December 2026, night.** This describes the working tree. The last commit on GitHub is `5506613`.
+**24 December 2026, night.** This describes the working tree. The last commit on GitHub is `8f672f7`.
 
-**The new terminal is installed and waits for your trial.** Free models have answered real questions. No real agent has changed a file yet.
+**AgentOS now takes any task that ends in files, not only code.** Posts, scripts, reports, videos, websites and notes went through it with real agents tonight. In the final round all graded results passed every hidden check. It is still not finished: the comparison with a senior alone has only four single runs, and you have not judged the texts yet.
 
-**In short:** the corrected architecture (Phases 0 to 9b of `PLAN_OF_ACTIONS.md`) and a terminal in the style of Claude Code (Phase 9c) are built and tested as an installed package: 2,159 tests passed, 2 skipped, 0 failed. Security and architecture were accepted by the internal reviewers. The UX reviewer asked for two last repairs before your trial; both are done.
+**In short:** the tree you described is built and does this work. A senior plans and divides, up to three free models work at the same time, AgentOS measures, a second free model checks, and the senior judges the result. All details: `docs/K_TREE_REPORT.md`, design: `docs/K_TREE_DESIGN.md`.
+
+The package that is installed on your Mac passes 2,580 tests (2 skipped, 0 failed; run `g28a`). A clean installation and an upgrade work, and its packages have no known vulnerabilities. My two internal reviewers, for security and acceptance, accept it with conditions, which are repaired.
 
 ## 1. Architecture
 
 ```text
- You ── terminal or command line ── project memory
-          |
-   Run loop, Orchestrator    supervise the objective, choose, hand over
-          |
-   Workflow                  objective -> parent task with steps and dependencies
-          |
-   Allocator                 what a step needs -> which kind of worker
-          |
-   +------+--------+------------------+---------------+
- Senior agents   Inference models   Research        Tools
- Antigravity     local: Ollama      pages you name  read files, search,
- Copilot         hosted: Groq,      allowed web     symbols, tests
- Codex (reads)   Gemini, others     searches
-   +------+--------+------------------+---------------+
-          |                  a resource manager admits every request
-   Quality gate              accepted, another model, or a senior
-          |
-   Separate worktree -> checks -> review -> you approve -> merge
-          |
-   SQLite -> project memory: context files and knowledge graph
+                        You: terminal or command line
+                                    |
+                  AgentOS: plan, choose, watch, hand over
+                                    |
+        +---------------------------+---------------------------+
+   Codex (reads)               Antigravity                   Copilot        Gemini and others
+   plans, reviews              divides, reviews, improves    the same       that you mark as senior
+        +---------------------------+---------------------------+
+                                    |
+        +-------------+-------------+-------------+
+   free model    free model    free model    research        up to 3 at once for each senior
+   (Groq)        (Gemini)      (Cloudflare)  (web, pages)
+        +-------------+-------------+-------------+
+                                    |
+      AgentOS checks every change and puts it into a separate copy of your project
+                                    |
+              senior reviews -> your checks -> you approve -> merge
+                                    |
+        SQLite -> project memory: Markdown files and knowledge graph, read by all
 ```
+
+One coding agent works on files at a time, because of the 8 GB of memory. Several free models work at the same time.
 
 | Part | What it does | Code |
 |---|---|---|
@@ -38,11 +41,14 @@
 | Limits | How much runs at once; pauses busy providers | `core/resources.py`, `inference/rate_limiter.py` |
 | Tools and research | Checked look-ups for models, with sources | `tools/`, `research/` |
 | Quality gate | Compares answers with your files | `delegation/quality.py` |
+| Changes by free models | Checks exact edits and applies them inside the task's files | `delegation/patch.py`, `orchestration/parts.py` |
 | Memory | Events, context files, graph, issue record | `database/events.py`, `memory/` |
 | Changes and safety | Worktrees, approval, secrets, permissions | `workspaces/`, `security/` |
+| Any task (K-tree) | Plan as data, conditions, workers in waves, gates | `orchestration/tree.py`, `outcome.py`, `services/tree_work.py` |
+| Programs that make a result | Run after a yes, in the sandbox, in a clone that is thrown away | `services/outcomes.py`, `security/sandbox.py` |
 | Measurement | Results per model and kind of task; comparison | `observability/performance.py` |
 
-**When a source is used up:** a senior without quota hands its task and files to the next one. A busy model is replaced by another. Codex only reads, so a step that changes files needs Antigravity or Copilot. If all three are used up, API models that you marked as senior take over plans, reviews and code changes. Only if none of all these is left does the work wait.
+**When a source is used up:** a senior without quota hands its task and files to the next one. A busy model is replaced by another. Codex only reads, but it can lead a change too: it dictates exact edits, and AgentOS applies them. If all three are used up, API models that you marked as senior take over plans, reviews and code changes. Only if none of all these is left does the work wait.
 
 **Reading less:** AgentOS keeps short context files for each project (overview, state, plan, fixes, decisions, handoff). Each worker gets the parts it needs. `agentos memory show` prints them.
 
@@ -83,42 +89,72 @@ agentos policy set --senior-daily-tokens 1000000
 
 Free plans may use what you send for training. Do not use them for confidential projects.
 
-## 3. Stage reached
+## 3. What the real rounds showed
+
+| Project | Senior tokens at first | Latest run | Written by free models | Hidden checks |
+|---|---:|---:|---:|---|
+| P1 `shiftlog`: a bug fix | 74,764 | 26,506 | 58% | 15 of 15 |
+| P4 `spendlog`: a whole program | 225,150 | 77,256, with one more review | 76% | 28 of 28 |
+| N1 `notes`: bug and command line, not seen before | | 28,388 | 14% | 12 of 12 |
+| N2 `notes`: one new command | | 95,289 (corrected) | 93% | 9 of 9 |
+| N3 `notes`: export in a new module, not seen before | 53,440 | 29,663 | not measured | 12 of 12 |
+
+**Not code (24 December, final version unless noted):**
+
+| Project | Senior tokens | Hidden checks |
+|---|---:|---|
+| LinkedIn post from a facts file | 5,958 | none; AgentOS's own checks passed |
+| Summary of meeting notes | 5,926 | none; read by me |
+| 60 second script in Hindi | 15,581 | 7 of 7 |
+| Rewriting in two languages | 12,900 | 6 of 6 |
+| Launch package with six files | 14,852 | 10 of 10 |
+| Sales report with chart | 19,002 | 7 of 7 |
+| Silence cut out of a video | 14,366 | 7 of 7 |
+| Website; notes to a list and an email | 27,714; 24,698 | none; looked at by me |
+
+These are single runs, and AgentOS changed between them. They show the direction, not a proven average. Part of the saving comes from seniors that read and think less, not from free models. All rounds: `docs/agent-coordination/stages/stage-5/gate-7-rounds.md`.
+
+## 4. Stage reached
 
 | Stage | State |
 |---|---|
 | 0 to 2: security base, database, reliability | Accepted earlier by the Codex Reviewer; some points were reopened later and fixed |
-| 3: orchestration, models, routing | Rebuilt to your corrected design. Accepted by the internal reviewers |
-| 4: terminal and command line | New terminal in the style of Claude Code. Security accepted; the UX reviewer's last two repairs are done. Waits for your trial |
+| 3: orchestration, models, routing | Built to your design. Free models now write changes. Security accepted with conditions, which are repaired and tested |
+| 4: terminal and command line | You tried it and liked it. ASK mode was used for a whole task |
 | 5, Gate 6: complete check without live agents | Done. Waits for your acceptance |
-| 5, Gate 7: live test on two sample projects | Reading steps, research and handover have worked for real. Changes by real agents wait for you |
+| 5, Gate 7: real sample projects | Under way: 15 rounds with code and one long evening with other work. Open: the comparison with seniors alone, and four of the six projects |
 
-## 4. Gaps
+## 5. Gaps
 
-Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GAP_REGISTER.md`. Fixed there means that the fix has its own tests. It counts as verified only after an independent review.
+Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GAP_REGISTER.md`.
 
-**Only live testing can close these**
+**Improvements, largest first**
 
-- Permission modes with each real agent.
-- How often a free model's answer is right, and how often a senior must take over.
-- Whether free models really lower the tokens that seniors use.
+1. The project's own checks could run before the senior reviews code, as programs already do. In one run a failed test was only found after the review, which cost a second one.
+2. Kiro as a further senior is the best free candidate.
+3. Two seniors at the same moment. This needs a memory test on this Mac, and your OK for a higher limit.
+4. Looking at pictures and videos, not only at their size, length and sound.
+5. Moving, renaming and deleting files on request.
+
+**Not measured well enough**
+
+- The same tasks with a senior alone: only four single runs. A sales report and a code project cost about 35% fewer senior tokens through the tree, short texts 11 to 13% more. That is no proven average.
 - Memory use while a local model runs.
-- A feature, a bug fix and a security task on two sample projects.
+- Projects P2, P3, P5 and P6 of the benchmark.
 
 **Known limits**
 
-- Free models change code only as drafts. A senior checks and applies them.
-- Codex does not change code until a live test shows that it stays inside a task.
+- Codex itself never writes. AgentOS applies its edits, within the files of the step.
+- Free plans are often busy: Gemini 3.8 Flash and GLM 5.3 refused most requests today. AgentOS then uses the others, which are Groq, Cloudflare and Gemini Flash-Lite.
 - Only Python is read into the graph with functions and imports. Other files appear as files.
-- Commands you approve run on your Mac without a sandbox.
+- Your project's own checks run without a sandbox, after your yes. Programs that agents wrote to make a result run inside one.
 
-**The old database** `backend/agentos.db` changed on 22 December at 17:35, the minute I started Antigravity for a test. Your Antigravity settings start AgentOS with that database, which is the likely cause but not proven. It will be backed up before live testing.
+**The old database** `backend/agentos.db` changed on 22 December at 17:35, the minute I started Antigravity for a test. Your Antigravity settings start an older AgentOS with that database, which is the likely cause but not proven.
 
-## 5. What is needed from you
+## 6. What is needed from you
 
-1. **Try the new terminal** in `~/agentos-live/calc` or `notes`.
-2. **Your OK for the commit** of this version. It is only on this Mac so far.
-3. **Senior quotas:** Copilot works now. Antigravity has quota again on 26 December, Codex on 18 January 2027.
-4. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
-5. **Antigravity and Codex:** may they stay switched on before their live safety tests?
-6. **Gate 6:** your acceptance.
+1. **Your OK for the commit and push** of this version.
+2. **Kiro:** add it as a senior? Its rules on use by other programs are unclear; see the research report.
+3. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
+4. **Antigravity and Codex:** their live safety tests (`G1-02`) are still open.
+5. **Gate 6:** your acceptance.

@@ -2,7 +2,9 @@
 
 Use this file if the current session ends, context is compacted, or usage tokens expire. Continue from repository state; do not reset, clean, replace branches, or discard existing work.
 
-## Current checkpoint (2026-12-21)
+**Newer state (2026-12-23):** read `PROJECT_STATE.md` first, then `../../PLAN_OF_ACTIONS.md` and `stages/stage-5/gate-7-rounds.md`. Everything below is history.
+
+## Checkpoint of 2026-12-21
 
 - Project: `/Users/rishabhkapur/Desktop/agentos`
 - Sole Executor: Google Antigravity (`s000` Codex Coder terminal closed by owner)

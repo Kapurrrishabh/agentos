@@ -1,7 +1,11 @@
+import asyncio
 import importlib
 import json
 import os
+from datetime import UTC, datetime
 from typing import Any
+
+from pydantic import BaseModel
 
 from app.models.provider import (
     AccountAuthInfo,
@@ -16,6 +20,7 @@ from app.models.provider import (
     QuotaConfidence,
     TurnStatus,
     observed_provider_usage,
+    of_one_turn,
 )
 from app.providers.base import AgentProvider
 from app.providers.capabilities import declared_capabilities
@@ -69,6 +74,59 @@ def _codex_turn_status(raw: Any, method: str) -> TurnStatus:
     return "completed" if not value and method == "turn/completed" else "unknown"
 
 
+class _Window(BaseModel):
+    usedPercent: float
+    resetsAt: int | None = None
+
+
+class _Limits(BaseModel):
+    primary: _Window | None = None
+    secondary: _Window | None = None
+
+
+class _RateLimits(BaseModel):
+    rateLimits: _Limits
+
+    def left(self) -> tuple[float, datetime | None] | None:
+        """Codex can have a short and a long window. The fuller one stops the work."""
+        windows = [w for w in (self.rateLimits.primary, self.rateLimits.secondary) if w]
+        if not windows:
+            return None
+        fullest = max(windows, key=lambda window: window.usedPercent)
+        renewed = datetime.fromtimestamp(fullest.resetsAt, UTC) if fullest.resetsAt else None
+        return max(0.0, 1 - fullest.usedPercent / 100), renewed
+
+
+def _reasoning_effort(level: object) -> Any | None:
+    """The package's own value for a thinking level, or ``None`` if it has no such one."""
+    try:
+        types = importlib.import_module("openai_codex.generated.v2_all")
+        return types.ReasoningEffort(str(level)) if level else None
+    except (ImportError, AttributeError, ValueError):
+        return None
+
+
+_TEXT_ONLY: dict[str, Any] = {
+    "base_instructions": (
+        "You are an experienced lead: editor, analyst and reviewer in one. Everything you need "
+        "stands in the message. You cannot open files or run commands here, and need not. Answer "
+        "in text only, in exactly the form that is asked for."
+    ),
+    "config": {
+        "web_search": "disabled",
+        "include_apply_patch_tool": False,
+        "include_plan_tool": False,
+        "features": {
+            "shell_tool": False,
+            "unified_exec": False,
+            "multi_agent": False,
+            "apps": False,
+            "skills": False,
+        },
+    },
+}
+
+
 class CodexSDKProvider(AgentProvider):
     def __init__(self) -> None:
         self._sdk = None
@@ -77,6 +135,7 @@ class CodexSDKProvider(AgentProvider):
         self._turns: dict[str, Any] = {}
         self._events: dict[str, list[Any]] = {}
         self._on_event: Any | None = None
+        self._effort: Any | None = None
 
     def _load_sdk(self) -> Any:
         if self._sdk is not None:
@@ -111,6 +170,22 @@ class CodexSDKProvider(AgentProvider):
         async with sdk.AsyncCodex(self._client_config(sdk)) as codex:
             account = await codex.account()
             return getattr(account, "account", None) is not None
+
+    async def quota_left(self) -> tuple[float, datetime | None] | None:
+        """The share of the quota that is left and when it is renewed. Uses no turn."""
+        sdk = self._load_sdk()
+        if sdk is None:
+            return None
+        try:
+            async with asyncio.timeout(30), sdk.AsyncCodex(self._client_config(sdk)) as codex:
+                await codex.account()
+                # The package has the types for this request, but no method of its own yet.
+                told = await codex._client.request(
+                    "account/rateLimits/read", None, response_model=_RateLimits
+                )
+        except Exception:  # Whatever is wrong with Codex shows when it is really used.
+            return None
+        return told.left()
 
     async def health_check(self) -> ProviderHealth:
         sdk = self._load_sdk()
@@ -192,6 +267,7 @@ class CodexSDKProvider(AgentProvider):
         sdk = self._load_sdk()
         if sdk is None:
             raise RuntimeError("openai-codex SDK is not installed")
+        self._effort = _reasoning_effort(config.get("effort"))
         raw_mode = config.get("permission_mode", PermissionMode.ASK.value)
         try:
             permission_mode = (
@@ -241,6 +317,9 @@ class CodexSDKProvider(AgentProvider):
             sandbox=sandbox,
             approval_mode=approval_mode,
             thread_source="ci",
+            # Its instructions for work in a code base and its tools take about 6,000 tokens of
+            # each session. Judging texts that stand in the message needs neither.
+            **(_TEXT_ONLY if config.get("text_only") is True else {}),
         )
         provider_session_id = str(thread.id)
         self._on_event = config.get("on_event")
@@ -275,13 +354,16 @@ class CodexSDKProvider(AgentProvider):
         thread = self._threads.get(provider_session_id)
         if thread is None:
             raise RuntimeError("Codex thread not found")
-        handle = await thread.turn(message, source="ci")
+        # Codex thinks at its own level if none is given.
+        effort = {"effort": self._effort} if self._effort else {}
+        handle = await thread.turn(message, source="ci", **effort)
         self._turns[handle.id] = handle
         events: list[ProviderEvent] = []
         final_output = ""
         delta_chunks: list[str] = []
         item_message_text = ""
         usage_payload: Any | None = None
+        first_usage: Any | None = None
         turn_status: TurnStatus = "unknown"
         error: str | None = None
         async for notification in handle.stream():
@@ -319,6 +401,7 @@ class CodexSDKProvider(AgentProvider):
                     or getattr(payload, "usage", None)
                     or usage_payload
                 )
+                first_usage = first_usage or usage_payload
             turn_result = getattr(payload, "turn", None)
             if turn_result is not None:
                 final_output = str(getattr(turn_result, "final_response", "") or final_output)
@@ -336,7 +419,10 @@ class CodexSDKProvider(AgentProvider):
             output=final_output,
             provider_turn_id=str(handle.id),
             events=tuple(events),
-            usage=observed_provider_usage("codex-turn-result", usage_payload),
+            usage=observed_provider_usage(
+                "codex-turn-result",
+                of_one_turn(first_usage, usage_payload) if first_usage else usage_payload,
+            ),
             turn_status=turn_status,
             error=error,
         )

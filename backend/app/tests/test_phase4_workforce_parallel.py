@@ -99,8 +99,8 @@ def test_resource_manager_pressure_rate_limits_and_ollama_unload() -> None:
 
 
 def test_workforce_lifecycle_overlap_sequencing_messages_and_quality(tmp_path: Path) -> None:
-    assert len(WorkforceRole) == 12
-    assert len(ROLE_TIER) == 12
+    assert len(WorkforceRole) == 13
+    assert len(ROLE_TIER) == 13
 
     eng, session, project = _make_db(tmp_path)
     wf = WorkforceManager(session)

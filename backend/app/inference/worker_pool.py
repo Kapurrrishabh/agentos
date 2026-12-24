@@ -251,7 +251,12 @@ class InferenceWorkerPool:
                 model_id=candidate.model_id,
                 messages=messages,
                 task_id=requirement.task_id,
-                max_output_tokens=requirement.max_output_tokens,
+                max_output_tokens=min(
+                    requirement.max_output_tokens,
+                    (candidate_model.max_output if candidate_model else None)
+                    or requirement.max_output_tokens,
+                ),
+                think_little=requirement.think_little,
                 timeout_seconds=requirement.timeout_seconds,
                 response_format=response_format if schema_supported else None,  # type: ignore[arg-type]
                 tool_calling_verified=verified_tool_calling,

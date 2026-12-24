@@ -218,6 +218,11 @@ _RELEASE = re.compile(
 _FEATURE = re.compile(r"\b(add|build|create|develop|implement|introduce|support)\b", re.I)
 
 
+def names_security(text: str) -> bool:
+    """Whether ``text`` names a matter of security itself, not only words that may hint at one."""
+    return _SECURITY_STRONG.search(text) is not None
+
+
 def security_signals(text: str) -> tuple[str, ...]:
     """Return the signals that make ``text`` security work, or an empty tuple."""
     strong = {m.group(0).lower() for m in _SECURITY_STRONG.finditer(text)}
@@ -229,7 +234,9 @@ def security_signals(text: str) -> tuple[str, ...]:
         return tuple(sorted(strong))
     weak = {m.group(0).lower() for m in _SECURITY_WEAK.finditer(text)}
     enough = 1 if _AUDIT.search(text) else 2
-    return tuple(sorted(weak)) if len(weak) >= enough else ()
+    # "validate" and "validation" are one hint, not two.
+    different = {word[:5] for word in weak}
+    return tuple(sorted(weak)) if len(different) >= enough else ()
 
 
 def _clauses(text: str) -> list[str]:
@@ -296,6 +303,25 @@ def _only_questions(text: str) -> bool:
 
 def _intent(kind: ObjectiveKind, changes: bool, match: re.Match[str]) -> ObjectiveIntent:
     return ObjectiveIntent(kind=kind, changes_code=changes, signals=(match.group(0).lower(),))
+
+
+_SMALL_TALK = re.compile(
+    r"(?:hi|hiya|hello|hey|yo|namaste|good (?:morning|afternoon|evening|night)|there|agentos|"
+    r"how(?: is|['\u2019]?s| are|['\u2019]?re)? (?:it going|you doing|you|the day|your day|things|"
+    r"everything|life)|what['\u2019]?s up|today|thanks?(?: you| a lot| so much)?|thx|cool|nice|"
+    r"great|awesome|well done|good job|bye|goodbye|see you|who are you|what can you do)\b[\s,.!?]*",
+    re.I,
+)
+
+
+def is_small_talk(text: str) -> bool:
+    """Whether there is nothing in ``text`` but a greeting or thanks. No agent is needed then."""
+    rest = text.strip()
+    if not rest or len(rest) > 60:
+        return False
+    while found := _SMALL_TALK.match(rest):
+        rest = rest[found.end() :]
+    return not rest
 
 
 def classify_objective(text: str) -> ObjectiveIntent:

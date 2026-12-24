@@ -17,6 +17,7 @@ def log(entry):
 def update(u): send({"method": "session/update", "params": {"sessionId": SID, "update": u}})
 log({"argv": sys.argv[1:], "cwd": cwd, "env": sorted(os.environ)})
 if "--version" in sys.argv: print("fake 1.0"); sys.exit(0)
+if sys.argv[1:2] == ["usage"]: print(json.dumps(plan.get("usage", "?"))); sys.exit(0)
 next_id = 1000
 def ask(tool_call):
     global next_id
@@ -36,7 +37,13 @@ for line in sys.stdin:
     if method == "initialize": reply_to(m, {"protocolVersion": 1})
     elif method == "session/new":
         log({"mcp": m["params"].get("mcpServers")})
-        reply_to(m, {"sessionId": SID})
+        levels = [{"value": v, "name": v} for v in ("low", "medium", "high")]
+        option = {"id": "thought_level", "category": "thought_level", "type": "select",
+                  "currentValue": "high", "options": levels}
+        reply_to(m, {"sessionId": SID, "configOptions": [option]})
+    elif method == "session/set_config_option":
+        log({"option": {k: v for k, v in m["params"].items() if k != "sessionId"}})
+        reply_to(m, {"configOptions": []})
     elif method == "session/prompt":
         text = m["params"]["prompt"][0]["text"]
         log({"prompt": text})
@@ -44,7 +51,14 @@ for line in sys.stdin:
         if turn.get("sleep"): 
             open(plan["log"] + ".sleeping", "w").close(); time.sleep(turn["sleep"])
         for call in turn.get("ask", []):
-            if ask(call["toolCall"]) and "write" in call:
+            call = json.loads(json.dumps(call).replace("{cwd}", cwd))
+            allowed = ask(call["toolCall"])
+            if not allowed and turn.get("gives_up"):
+                # What Copilot does: a refusal ends the whole turn.
+                last = "" if turn.get("silent") else "Info: Operation cancelled by user"
+                turn = {"say": last, "stop": turn["gives_up"]}
+                break
+            if allowed and "write" in call:
                 target = os.path.join(cwd, call["write"][0])
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 open(target, "w").write(call["write"][1])
@@ -53,7 +67,7 @@ for line in sys.stdin:
             open(target, "w").write(body)
             update({"sessionUpdate": "tool_call", "kind": "edit", "title": "Edit " + path})
         for command in turn.get("shell", []): os.system(command)
-        text = turn.get("say", "Done.")
+        text = turn.get("say", "Done.").replace("{cwd}", cwd)
         # Tests say "Plan." where the words do not matter. AgentOS refuses an answer that is so
         # empty, so it gets a few more. ``raw`` sends exactly what the test wrote.
         if 0 < len(text.split()) < 3 and text.replace(".", "").replace(" ", "").isalpha():

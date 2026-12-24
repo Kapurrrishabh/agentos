@@ -8,11 +8,13 @@ Nothing in it names a provider or a model.
 from __future__ import annotations
 
 from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.core.media import MEDIA_SUFFIXES
 from app.core.roles import READ_ONLY_ROLES, REVIEWER_ROLES
 from app.database.models import Task
 from app.orchestration.intent import security_signals
@@ -42,6 +44,7 @@ TASK_TYPES = {
     "senior_architect": "architecture",
     "code_reviewer": "code_review",
     "security_reviewer": "code_review",
+    "maker": "making",
 }
 READING_WORKERS = frozenset(
     {"code_analysis_worker", "research_analyst", "general_inference_worker"}
@@ -83,6 +86,8 @@ class TaskContract(BaseModel):
     cost_ceiling: Literal["free", "senior_quota"] = "free"
     evidence: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
+    # Whether the work is about program code. A text about passwords is no security work.
+    about_code: bool = True
     # Why the allocator chose this plane, for the person and for later checks.
     allocated_because: str = ""
 
@@ -98,11 +103,12 @@ def make_contract(
     parallel_group: str | None = None,
     acceptance_criteria: list[str] | None = None,
     judged_later: bool = False,
+    about_code: bool = True,
 ) -> TaskContract:
     """Describe a step from its role and its words. The allocator then fills in the plane."""
     task_type = TASK_TYPES.get(role, "code_generation")
     writes = role not in READ_ONLY_ROLES and role not in READING_WORKERS
-    security = bool(security_signals(text))
+    security = about_code and bool(security_signals(text))
     if security:
         risk = "high"
     reads = role in READING_WORKERS
@@ -129,7 +135,13 @@ def make_contract(
         can_run_beside_others=not writes,
         evidence=evidence,
         acceptance_criteria=list(acceptance_criteria or []),
+        about_code=about_code,
     )
+
+
+def may_hold_code(pattern: str) -> bool:
+    kind = PurePosixPath(pattern).suffix.lower()
+    return kind not in {".md", ".txt", ".rst", ".csv", ".tsv", ".srt", ".vtt"} | MEDIA_SUFFIXES
 
 
 def contract_of(task: Task) -> TaskContract:
@@ -151,7 +163,9 @@ def contract_of(task: Task) -> TaskContract:
         )
         return allocate_plane(contract)
     contract = TaskContract.model_validate(stored)
-    if security_signals(text) and contract.risk != "high":
+    # A task that began as a text can still change code, which shows in the files it may change.
+    code = contract.about_code or any(map(may_hold_code, contract.write_paths))
+    if code and security_signals(text) and contract.risk != "high":
         from app.orchestration.roles import allocate_plane
 
         higher = {"risk": "high", "senior_oversight": True, "draft_allowed": False}

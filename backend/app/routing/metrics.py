@@ -13,6 +13,9 @@ MAX_HISTORY = 200
 # Older verdicts no longer count. Models and prompts change, and a model that is not asked any
 # more could never show that it got better.
 VERDICT_DAYS = 7
+# Raised whenever AgentOS changes how it asks workers or reads their answers. Verdicts from before
+# say little: many "bad" answers were good ones that AgentOS could not read.
+ASKING = 2
 # Written after a senior agent worked with a draft: whether the draft was of any use.
 DRAFT_OUTCOME = "draft_outcome"
 
@@ -119,6 +122,8 @@ class ModelMetricsCollector:
         verdicts: list[tuple[str, bool]] = []
         for (meta,) in rows:
             meta = meta or {}
+            if meta.get("asking") != ASKING:
+                continue
             kind = str(meta.get("task_type") or "")
             # A delegation can ask several models. Each answer counts for the one that gave it.
             checked = (meta.get("quality_report") or {}).get("passed", meta.get("passed"))

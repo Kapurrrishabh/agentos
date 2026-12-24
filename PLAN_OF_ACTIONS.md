@@ -99,13 +99,44 @@
 - [x] 9c.6 Decide about a change where it is shown; `/connect` and `/allow`
 - [x] 9c.7 Review by two independent reviewers, and repairs
 - [x] 9c.8 Check of the installed package
-- [ ] 9c.9 The owner tries it and approves the commit
+- [x] 9c.9 The owner tried it, liked it and approved the commit (`8f672f7`)
 
-## Phase 10: Gate 7, together with you
-- [x] 10.1 You: hosted keys and sign-ins (six providers and Copilot). Memory is only needed for a local model
-- [ ] 10.2 Twelve experiments of section 8.3 on two disposable projects
-- [ ] 10.3 Comparison with senior-only runs
-- [ ] 10.4 Final verdict and your sign-off
+## Phase 10: Gate 7, with real agents
+- [x] 10.1 You: hosted keys and sign-ins (six providers, Copilot, Antigravity, Codex)
+- [x] 10.2 Benchmark set up: separate copies, hidden checks, a wrong and a right solution for each
+- [x] 10.3 Fifteen rounds on five sample projects, with repairs after each
+- [x] 10.4 Free models write changes; each part of a plan has its own worker; seniors review
+- [x] 10.5 Security and acceptance reviews of the new parts, and repairs
+- [x] 10.6 Full suite, package check, installation, acceptance review
+- [ ] 10.7 Commit and push, after your OK
+- [ ] 10.7b A round without any new fault. Needs a senior that can write: Antigravity again from 30 December, Copilot from 1 January, or Kiro
+- [ ] 10.8 Small changes without a senior plan
+- [ ] 10.9 Another senior that can write (Kiro, after your decision)
+- [ ] 10.10 Comparison with senior-only runs; projects P2, P3, P5 and P6
+- [ ] 10.11 Live safety tests of Antigravity and Codex (`G1-02`)
+- [ ] 10.12 Final verdict and your sign-off
+
+## Phase 11: any kind of project, not only code (your requirement of 23 December)
+
+The tree stays as it is: AgentOS, then seniors, then free models. New is one general way for everything that is not program code. Design and sources: `docs/K_TREE_DESIGN.md`. This replaces the first plan with separate ways for texts and media, because fixed ways cannot fit every task.
+
+- [x] 11.1 Record the requirement and find where AgentOS assumes code (F-213 to F-216)
+- [x] 11.2 Research and design: a strong planner with weak workers, a central gate, checklists, sending errors back down
+- [x] 11.3 Sort requests into code, small tasks, tasks with a plan, questions and reviews
+- [x] 11.4 A senior divides the task into parts for up to three free models at once; small tasks need one senior turn
+- [x] 11.5 Measure without a model: length, speaking time, required content, tables, media, numbers without a source
+- [x] 11.6 A second free model answers yes-or-no questions; what is open goes up to the senior
+- [x] 11.7 Programs run after a yes, in the sandbox of macOS, in a clone that is thrown away; first before the senior judges, then after it
+- [x] 11.8 Codex can lead changes too, by dictated edits, so that no single senior is needed
+- [x] 11.9 Results are shown before the merge; pictures, sound, video and plain texts can be opened, pages and tables are shown in the Finder
+- [x] 11.10 Sample projects with hidden checks: posts, scripts, sales report, video, launch package, rewriting, website, notes (`gate-7-rounds.md`)
+- [x] 11.11 Security review: accepted with conditions, conditions repaired
+- [x] 11.12 Acceptance review: refused four times, then accepted with conditions, conditions repaired
+- [ ] 11.13 Compare with a senior alone. Begun with four single runs: about 35% fewer senior tokens for a report and for code, 11 to 13% more for short texts. Missing: repeated runs, and for texts a blind comparison by you
+- [ ] 11.17 Your decision: short texts without a senior if every check is clean. That would cost no quota, but changes the rule that a senior looks at everything
+- [ ] 11.14 Run the project's own checks before the senior reviews code, as programs already do. In `n3-c-3` a failed test was only found after the review and cost a second one
+- [ ] 11.15 Look at pictures and videos, not only at their size and length
+- [ ] 11.16 Move, rename and delete files on request, with the same yes and a way back
 
 ## Waiting for you
 | | Decision |

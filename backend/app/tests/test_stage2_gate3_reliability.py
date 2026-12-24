@@ -596,8 +596,10 @@ def test_dirty_preflight_is_retryable_after_cleanup(
     try:
         with Session(eng) as s:
             ps, prop, task, _proj, _ws = _make_approved_proposal(s, repo, "t-pf")
-            # Dirty target repo before apply.
-            (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+            # Dirty target repo before apply. A file that Git does not know would not matter.
+            tracked = next(path for path in sorted(repo.iterdir()) if path.is_file())
+            before = tracked.read_text(encoding="utf-8")
+            tracked.write_text("dirty\n", encoding="utf-8")
             with pytest.raises(GitIntegrationError, match="PREFLIGHT_FAILED"):
                 ps.apply(prop.id, actor="human_cli", allow_protected=True)
             s.refresh(prop)
@@ -605,7 +607,7 @@ def test_dirty_preflight_is_retryable_after_cleanup(
             assert s.get(Task, task.id).status == TaskStatus.VERIFYING.value
 
             # Clean up target repo and retry apply cleanly without re-creating proposal.
-            (repo / "dirty.txt").unlink()
+            tracked.write_text(before, encoding="utf-8")
             merged = ps.apply(prop.id, actor="human_cli", allow_protected=True)
             assert merged.status == ProposalStatus.MERGED.value
             assert s.get(Task, task.id).status == TaskStatus.COMPLETED.value

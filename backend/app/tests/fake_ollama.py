@@ -85,6 +85,31 @@ def grounded_reply(text: str) -> Callable[[dict], str]:
             {"criterion": item, "status": "PASS", "evidence_refs": [f"output:{text[:40]}"]}
             for item in packet["child_task"]["acceptance_criteria"]
         ]
-        return json.dumps({"answer": text, "criteria_results": results})
+        answer = {"answer": text, "criteria_results": results}
+        if "quotes" in packet["output_contract"]["reply_with_json_like"]:
+            answer["quotes"] = real_quotes(packet)
+        return json.dumps(answer)
+
+    return reply
+
+
+def real_quotes(packet: dict) -> list[dict[str, str]]:
+    """One line of real code from the files that the worker was given."""
+    for item in packet.get("relevant_files") or []:
+        for line in item["excerpt"].splitlines():
+            if line.startswith(("def ", "class ")) and len(line) >= 12:
+                return [{"path": item["path"], "code": line}]
+    return []
+
+
+def patch_reply(path: str, old: str, new: str) -> Callable[[dict], str]:
+    """Propose this change where a change is asked for, and explain with a quote elsewhere."""
+
+    def reply(body: dict) -> str:
+        packet, _end = json.JSONDecoder().raw_decode(body["messages"][-1]["content"])
+        if "edits" in packet["output_contract"]["reply_with_json_like"]:
+            edit = {"path": path, "old_text": old, "new_text": new}
+            return json.dumps({"summary": "The change.", "edits": [edit]})
+        return grounded_reply(f"{path} defines add, which returns the sum.")(body)
 
     return reply

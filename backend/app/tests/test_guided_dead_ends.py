@@ -259,7 +259,9 @@ def test_a_greeting_starts_nothing(
     term = open_terminal(repo)
     term.ready()
     term.type("hello\r")
-    term.choose("Should AgentOS start working on 'hello'?", "\r")
+    term.expect("I work on whatever is in this folder")
+    term.type("bananas\r")
+    term.choose("Should AgentOS start working on 'bananas'?", "\r")
     term.expect("Not started")
     assert "Architecture" not in term.raw
 
@@ -302,4 +304,7 @@ def test_long_labels_are_broken_between_words() -> None:
     label = "Merge it into main without passed checks"
     assert wrapped(label, 24) == ["Merge it into main", "without passed checks"]
     assert wrapped("x" * 50, 20) == ["x" * 20, "x" * 20, "x" * 10]
+    # Found in the benchmark: unchanged lines of a change lost their indentation.
+    assert wrapped("     args = parse()", 40) == ["     args = parse()"]
+    assert wrapped("", 40) == [""] and wrapped(" " * 30 + "x" * 15, 20) == ["x" * 15]
     assert " ".join(wrapped(label * 3, 13)).replace(" ", "") == (label * 3).replace(" ", "")

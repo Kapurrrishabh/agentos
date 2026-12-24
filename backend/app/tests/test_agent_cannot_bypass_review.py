@@ -7,6 +7,7 @@ independent review of Stage 3.
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -399,7 +400,8 @@ def test_run_token_is_given_to_the_agent_and_revoked_afterwards(
     monkeypatch.setattr(CodingRunService, "_has_workers", lambda *_args: True)
     _term, _out, log = run_feature(repo, agents, production_db, {"say": "Plan."})
     servers = read_log(log, "mcp")[-1]
-    assert [server["name"] for server in servers] == ["agentos"]
+    [name] = [server["name"] for server in servers]
+    assert re.fullmatch("agentos_workers_[0-9a-f]{8}", name), "no other server has this name"
     assert secrets == {}
     from app.database.models import ProviderCredential
 

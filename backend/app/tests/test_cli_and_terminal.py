@@ -233,6 +233,23 @@ def test_run_from_a_script_stops_at_the_change_to_review(
     assert git(repo, "status", "--porcelain") == ""
 
 
+def test_a_merge_from_the_command_line_ends_the_objective(
+    home: Path, repo: Path, agents: Path
+) -> None:
+    """Found in the benchmark: every step was done, but the objective stayed planned."""
+    files = {"src/calc.py": FIXED, "tests/test_calc.py": "from src.calc import sub\n"}
+    install_fake_agent(agents, "copilot", [{"write": files}])
+    agentos(repo, "policy", "set", "--permission-mode", "AUTO_EDIT", "--confirm")
+    goal = ("run", "Fix the crash in subtraction in calc.py", "--agent", "copilot")
+    result = agentos(repo, *goal, "--scope", "src/,tests/", OLLAMA_HOST="127.0.0.1:9")
+    proposal = re.search(r"Proposal ([0-9a-f]{8}): READY_FOR_REVIEW", result.stdout)
+    assert proposal is not None, result.stdout
+    yes = ("--yes", "--accept-unverified")
+    assert agentos(repo, "integration", "approve", proposal[1], *yes).returncode == 0
+    merged = agentos(repo, "integration", "apply", proposal[1], "--yes", "--allow-protected")
+    assert "Everything planned for this objective is done" in merged.stdout, merged.stdout
+
+
 def test_failed_run_has_a_failing_exit_code(home: Path, repo: Path, agents: Path) -> None:
     install_fake_agent(agents, "copilot", [{"say": "no", "stop": "refusal"}])
     result = agentos(

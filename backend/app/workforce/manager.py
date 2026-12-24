@@ -52,6 +52,8 @@ class WorkforceRole(StrEnum):
     DOCUMENTATION_WRITER = "documentation_writer"
     CODE_ANALYSIS_WORKER = "code_analysis_worker"
     GENERAL_INFERENCE_WORKER = "general_inference_worker"
+    # Makes any other result than program code: a text, a table, a video.
+    MAKER = "maker"
 
 
 ROLE_TIER: dict[WorkforceRole, str] = {
@@ -62,6 +64,7 @@ ROLE_TIER: dict[WorkforceRole, str] = {
     WorkforceRole.DEVOPS_ENGINEER: "senior_coding_agent",
     WorkforceRole.SECURITY_REVIEWER: "senior_coding_agent",
     WorkforceRole.CODE_REVIEWER: "senior_coding_agent",
+    WorkforceRole.MAKER: "senior_coding_agent",
     WorkforceRole.TEST_ENGINEER: "inference_worker",
     WorkforceRole.RESEARCH_ANALYST: "inference_worker",
     WorkforceRole.DOCUMENTATION_WRITER: "inference_worker",

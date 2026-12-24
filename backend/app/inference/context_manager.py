@@ -16,6 +16,10 @@ from app.security.redaction import SecretRedactor
 
 # Role markers and separators a chat template adds around each message.
 MESSAGE_OVERHEAD_TOKENS = 8
+# Tokens for each byte. Real requests with code needed 0.27 to 0.33 (measured on 23 December 2026
+# with Groq, Gemini and Cloudflare). Counting the worst case of 1.1 left free models with a quarter
+# of the code that fits into a request.
+USUAL_TOKENS_PER_BYTE = 0.4
 
 
 class ContextPacket(BaseModel):

@@ -1,6 +1,32 @@
 # Project State
 
-## Current state (2026-12-22, night)
+## Current state (2026-12-24, night)
+
+A summary for the owner is in `docs/K_TREE_REPORT.md` and `CURRENT_STATE.md`, the plan in `PLAN_OF_ACTIONS.md` (Phase 11), all defects in `FIXES_TO_PERFORM.md` (F-1 to F-281).
+
+- **Git:** branch `main`, HEAD `8f672f7`. Everything since then is uncommitted and waits for the owner's approval. `docs/benchmark/` is untracked and belongs to another session of the owner: do not touch it.
+- **New since the evening:** the general way for any task ("K-tree"): `orchestration/{tree,outcome,subject,targets}.py`, `services/{tree_work,request_reader,outcomes,surroundings,history}.py`, `security/{sandbox,pages}.py`, `core/media.py`, tests in `tests/test_k_tree.py`. Codex leads by dictated edits.
+- **Reviews (internal, never Codex):** security, seven looks: refused, refused, accepted with conditions, refused, refused, accepted with conditions twice. Acceptance, five looks: refused four times, then accepted with conditions. The conditions are repaired; the last two repairs (three lines, with tests) were not looked at again, as both reviewers agreed.
+- **Evidence:** run `g28a`, 24 December 01:12, wheel sha256 `22d95d5056c6cb52...`, source fingerprint `bd4c8cea6cacc653` (in `backend`: `find app -name "*.py" | sort | xargs shasum | shasum | cut -c1-16`). Full suite against the installed wheel: 2,580 passed, 2 skipped (opt-in live tests), 0 failed. `ruff`, `pip check`, `pip-audit` for both lock files: no findings. Clean installation and upgrade ended with 0. This version is installed in `~/.agentos-venv`; `agentos doctor` reports no problems. One real task with the installed program: `k1-installed`, 5,941 senior tokens.
+- **Incident:** test run `r14a` on 23 December started the owner's real Codex in three tests, a few short turns. `_refuse_replaced_codex` prevents that since then.
+- **Sandbox, tried on this Mac (macOS 26):** refused are reading the home folder and other disks, links out, `.git`, network, DNS, terminals, other apps also through copied programs, settings, keychain list, other programs' environment, sessions of its own. A child started through `posix_spawn` can outlive its program, so programs run in a clone that is thrown away. Not solved: such a child may go on using the processor.
+- **Benchmark tools:** `~/agentos-live/bench/` (`newrun.sh`, `op.sh`, `press.sh`, `wait_for.sh`, `tokens.py`) and `~/agentos-live/bench-hidden/` (hidden checks, `general/` for work that is not code; never show them to a contestant).
+- **Quotas:** Antigravity 2% until 30 December, Codex about 94% until about 22 January 2027, Copilot used up until 1 January 2027.
+- **Next exact task:** owner's OK for commit and push; then the comparison with a senior alone and a blind judgement of texts by the owner; then F-275, F-278 and F-279.
+
+## Earlier state (2026-12-23, evening)
+
+A summary for the owner is in `CURRENT_STATE.md`, the plan in `PLAN_OF_ACTIONS.md`, all defects in `FIXES_TO_PERFORM.md`.
+
+- **Git:** branch `main`, HEAD `8f672f7`, pushed on 2026-12-23 with the owner's approval. Everything since then is uncommitted and waits for a new approval. `docs/benchmark/` is untracked and belongs to another session of the owner: do not add or change it.
+- **Gate 7:** started on 2026-12-23 by owner instruction, as rounds on throwaway projects (`stages/stage-5/gate-7-rounds.md`). The coder is the operator there: it reads each change and answers AgentOS's own questions.
+- **New since `8f672f7`:** free models write exact changes (`delegation/patch.py`), plans with parts (`orchestration/parts.py`), seniors that lead up to three workers through a run-scoped MCP server, corrections by free models first, real quota of Antigravity and Codex, and the repairs F-141 to F-212.
+- **Reviews (internal, never Codex):** security, four looks: rejected, rejected, accepted with conditions twice. Acceptance: rejected, then accepted with conditions. All conditions that concern the code are repaired and tested; the last repairs were not reviewed again. Open from the acceptance review: one more real round without a new fault.
+- **Benchmark tools:** `~/agentos-live/bench/` (runs, prompts, scripts) and `~/agentos-live/bench-hidden/` (hidden checks; never show them to a contestant).
+- **Quotas at 16:30 UTC:** Antigravity 4% until 30 December, Codex almost full until about 22 January 2027, Copilot used up until 1 January 2027.
+- **Next exact task:** owner's OK for commit and push; then small changes without a senior plan (`PLAN_OF_ACTIONS.md`, 10.8).
+
+## Earlier state (2026-12-22, night)
 
 A summary for the owner is in `CURRENT_STATE.md`, the plan in `PLAN_OF_ACTIONS.md`, all defects in `FIXES_TO_PERFORM.md`.
 

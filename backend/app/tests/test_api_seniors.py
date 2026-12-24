@@ -486,8 +486,8 @@ def test_text_about_thinking_tags_is_kept(repo: Path, senior, production_db: Ses
     from app.providers.api_senior.adapter import read_reply
 
     edit = {**EDIT_CALC, "new_text": 'TAG = "<think>keep me</think>"\n'}
-    action, _remark = read_reply(f"<think>Shall I?</think>\n{json.dumps(edit)}")
-    assert action is not None and action.new_text == edit["new_text"]
+    actions, _remark = read_reply(f"<think>Shall I?</think>\n{json.dumps(edit)}")
+    assert [action.new_text for action in actions] == [edit["new_text"]]
 
 
 def test_thoughts_are_not_the_answer(repo: Path, senior, production_db: Session) -> None:

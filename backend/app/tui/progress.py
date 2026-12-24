@@ -129,6 +129,9 @@ class RunProgress:
         lines = [*(Text(f"  {row}", style="dim", no_wrap=True) for row in answer[-room:]), *steps]
         return Group(*lines, self._status_line())
 
+    def forget(self) -> None:
+        self._forget_answer()
+
     def _forget_answer(self) -> None:
         self._lines: deque[str] = deque(maxlen=_KEPT_LINES)
         self._unfinished = ""
@@ -206,10 +209,13 @@ class RunProgress:
 
     def ask(self, question: str, confirm: Callable[[str], bool]) -> bool:
         """Pause the picture while a person answers."""
+        return self.paused(lambda: confirm(question))
+
+    def paused[T](self, work: Callable[[], T]) -> T:
         was_live = self._live is not None
         self._stop_live()
         try:
-            return confirm(question)
+            return work()
         finally:
             if was_live:
                 self._start_live()

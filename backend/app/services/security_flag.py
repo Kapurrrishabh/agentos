@@ -14,12 +14,14 @@ from sqlalchemy.orm import Session
 from app.core.roles import READ_ONLY_ROLES
 from app.database.models import Task, TaskDependency, TaskStatus
 from app.memory.issues import FINDING_FORMAT
-from app.orchestration.intent import security_signals
+from app.orchestration.intent import names_security, security_signals
 
 QUESTION = (
     "End your answer with exactly one line about security. Write SECURITY: none if this work does "
     "not affect who may see or do something, signing in, secrets, personal data, or input from "
-    "outside. If it does, write SECURITY: followed by the reason."
+    "outside. If it only takes in data from outside, such as arguments, files or pages, write "
+    "SECURITY: INPUT and the reason in a few words. For anything else write SECURITY: ACCESS and "
+    "the reason."
 )
 REVIEW_QUESTION = (
     "End your answer with exactly one line about security. Write SECURITY: none if you found no "
@@ -85,16 +87,72 @@ def without_all_clear(output: str) -> str:
     return "\n".join(lines[:-1]).rstrip()
 
 
-def flagged(output: str) -> str | None:
-    """Return the reason if the agent says that its work affects security."""
-    real = [
+def _real_reasons(output: str) -> list[str]:
+    return [
         reason
         for reason in _reasons(output)
         # "None. The admin check was removed" is no all-clear.
         if not _NOTHING.match(reason) or _TELLS_MORE.search(reason.partition(".")[2])
         or security_signals(reason.partition(".")[2])
     ]
-    return " ".join(real[-1].split())[:300] if real else None
+
+
+def flagged(output: str) -> str | None:
+    """Return the reason if the agent says that its work affects security."""
+    real = _real_reasons(output)
+    if not real:
+        return None
+    # The more serious one, if there are several.
+    why = next((reason for reason in reversed(real) if not _is_input(reason)), real[-1])
+    return " ".join(why.split())[:300]
+
+
+# What a reason that calls itself INPUT must not be about.
+_ACCESS = re.compile(
+    r"\b(?:who (?:may|can)|access|permissions?|roles?|admin|"
+    r"sign(?:s|ing|ed)?[- ]?in|log(?:s|ging)?[- ]?in|"
+    r"auth\w*|sessions?|passwords?|passwd|tokens?|secrets?|credentials?|keys?|personal|private|"
+    r"privacy|encrypt\w*|decrypt\w*|shell|execut\w*|bypass\w*|disabl\w*|"
+    r"pickle\w*|deseriali[sz]\w*|eval|exec)\b",
+    re.I,
+)
+
+
+def _is_input(why: str) -> bool:
+    # "Untrusted" and "validated" only say again that it is input. A named attack is more.
+    return (
+        re.match(r"^\W*input\b", why, re.I) is not None
+        and _ACCESS.search(why) is None
+        and not names_security(why)
+    )
+
+
+def only_input(output: str) -> bool:
+    """Whether the agent named nothing but input from outside. Then a review is enough.
+
+    Every program that reads a file does that. What decides about access, sign-in, secrets or
+    personal data is different: only a senior writes it. A reason without a kind counts as that.
+    """
+    return all(_is_input(why) for why in _real_reasons(output))
+
+
+def keep_for_seniors(db: Session, task: Task) -> None:
+    """After a senior named a matter of access, no free model writes in this objective any more."""
+    from app.orchestration.contract import contract_of, store_contract
+    from app.orchestration.roles import allocate_plane
+
+    steps = [task]
+    if task.parent_task_id is not None:
+        steps += db.query(Task).filter(
+            Task.parent_task_id == task.parent_task_id, Task.id != task.id
+        ).all()
+    for step in steps:
+        # Also a finished step: it is worked on again if its change is sent back.
+        if step.role_required in READ_ONLY_ROLES or step.status == TaskStatus.CANCELLED.value:
+            continue
+        higher = {"risk": "high", "senior_oversight": True, "draft_allowed": False}
+        store_contract(db, step, allocate_plane(contract_of(step).model_copy(update=higher)))
+    db.commit()
 
 
 def require_security_review(db: Session, task: Task, why: str) -> Task | None:

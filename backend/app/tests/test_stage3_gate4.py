@@ -32,7 +32,7 @@ from app.delegation.service import DelegationRequest, DelegationService
 from app.inference.base import InferenceError
 from app.inference.capability_probe import ProbeRecord, model_identity, probe_capability
 from app.inference.config import InferenceConfig, OllamaConfig
-from app.inference.context_manager import ContextManager
+from app.inference.context_manager import USUAL_TOKENS_PER_BYTE, ContextManager
 from app.inference.mock_provider import MockInferenceProvider
 from app.inference.providers.cloudflare.adapter import CloudflareWorkersAIProvider
 from app.inference.providers.ollama.adapter import OllamaInferenceProvider
@@ -682,6 +682,7 @@ async def test_full_prompt_budget_includes_tools_and_history(
     provider = MockInferenceProvider("ollama", response_text="The add function sums.")
     service = DelegationService(production_db, worker_pool=make_pool(production_db, provider))
     budget = 3500
+    manager = ContextManager(tokens_per_byte=USUAL_TOKENS_PER_BYTE)
     outcome = await service.delegate_and_execute(
         request(parent, supplied_context="add " * 20_000, max_input_tokens=budget)
     )
@@ -905,11 +906,24 @@ async def test_free_model_finishes_a_reading_step_and_drafts_a_change(
     def reply(kind: str) -> str:
         quote = "src/app.py defines VALUE as 1; setting it to 2 raises the limit"
         result = {"criterion": texts[kind], "status": "PASS", "evidence_refs": [f"output:{quote}"]}
+        if kind == "draft":
+            edit = {"path": "src/app.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}
+            return json.dumps({"summary": quote, "edits": [edit]})
         # One canned reply serves both questions: the task, and whether the answer fits it.
+        shown = [{"path": "README.md", "code": "Explains the app module."}]
         return json.dumps(
-            {"answer": quote, "criteria_results": [result], "responds_to_question": True}
+            {
+                "answer": quote,
+                "quotes": shown,
+                "criteria_results": [result],
+                "responds_to_question": True,
+            }
         )
 
+    root = Path(project.root_path)
+    (root / "README.md").write_text("Explains the app module.\n")
+    git(root, "add", "README.md")
+    git(root, "commit", "-qm", "readme")
     reading = make_task(
         production_db,
         project,

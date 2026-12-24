@@ -12,14 +12,14 @@ from app.models.provider import (
     ProviderSession,
     ProviderUsage,
     QuotaConfidence,
-    observed_provider_usage,
 )
 from app.providers.acp_client import (
     ACPError,
     ACPTransport,
     acp_allow_once,
     acp_refuse,
-    acp_turn_status,
+    acp_run_turn,
+    acp_set_effort,
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
@@ -188,7 +188,7 @@ class CopilotACPProvider(AgentProvider):
 
         if config.get("mcp_servers"):
             # AgentOS's own server, whose tools are limited by the token issued for this run.
-            args.append("--allow-tool=agentos")
+            args.extend(f"--allow-tool={server['name']}" for server in config["mcp_servers"])
 
         resolver = _build_copilot_permission_resolver(
             permission_mode,
@@ -210,6 +210,7 @@ class CopilotACPProvider(AgentProvider):
         try:
             await transport.initialize()
             result = await transport.new_session(cwd, config.get("mcp_servers"))
+            await acp_set_effort(transport, result, config.get("effort"))
         except BaseException:
             await transport.close()
             raise
@@ -235,14 +236,7 @@ class CopilotACPProvider(AgentProvider):
         if provider_session_id not in self._transports:
             raise ACPError("Provider session not found")
         transport, _ = self._transports[provider_session_id]
-        result = await transport.prompt(provider_session_id, message)
-        return ProviderExecutionResult(
-            output=str(result.get("response", result.get("output", ""))) or transport.turn_text(),
-            events=transport.turn_events(),
-            usage=observed_provider_usage("acp-prompt-result", result.get("usage")),
-            turn_status=acp_turn_status(result),
-            exit_code=transport.process.returncode if transport.process is not None else None,
-        )
+        return await acp_run_turn(transport, provider_session_id, message)
 
     async def get_events(self, provider_session_id: str):
         if provider_session_id not in self._transports:

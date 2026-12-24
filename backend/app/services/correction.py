@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.dag_scheduler import DAGScheduler
 from app.core.task_state import transition_task
 from app.database.models import (
+    Artifact,
     IntegrationCheck,
     IntegrationProposal,
     Project,
@@ -27,6 +28,8 @@ from app.services.review_state import latest_proposal, review_of
 from app.services.workspace_service import WorkspaceService
 from app.workspaces.proposals import IntegrationProposalService, ProposalStatus
 
+# The kind of artifact in which a change proposed by free models is kept.
+WORKER_PATCH = "worker_patch"
 CORRECTION_CHECKPOINT = "correction"
 MAX_OUTPUT_CHARS = 3000
 
@@ -121,8 +124,30 @@ def reopen_for_correction(db: Session, task: Task) -> str | None:
     return reason
 
 
+def newest_patch(db: Session, task: Task) -> Artifact | None:
+    """What a free model proposed for ``task`` as it stands now.
+
+    A proposal from before the change was sent back is a part of that change already.
+    """
+    asked = _correction_row(db, task)
+    patch = (
+        db.query(Artifact)
+        .filter(Artifact.task_id == task.id, Artifact.artifact_type == WORKER_PATCH)
+        .order_by(Artifact.created_at.desc())
+        .first()
+    )
+    if patch is None or (asked is not None and patch.created_at <= asked.created_at):
+        return None
+    return patch
+
+
 def requested_correction(db: Session, task: Task) -> dict[str, Any] | None:
-    row = (
+    row = _correction_row(db, task)
+    return dict(row.payload_json or {}) if row is not None else None
+
+
+def _correction_row(db: Session, task: Task) -> TaskCheckpoint | None:
+    return (
         db.query(TaskCheckpoint)
         .filter(
             TaskCheckpoint.task_id == task.id,
@@ -131,4 +156,3 @@ def requested_correction(db: Session, task: Task) -> dict[str, Any] | None:
         .order_by(TaskCheckpoint.created_at.desc())
         .first()
     )
-    return dict(row.payload_json or {}) if row is not None else None

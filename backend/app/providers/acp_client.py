@@ -1,9 +1,16 @@
 import asyncio
 import json
+import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from app.models.provider import ProviderEvent, TurnStatus
+from app.models.provider import (
+    ProviderEvent,
+    ProviderExecutionResult,
+    TurnStatus,
+    observed_provider_usage,
+)
 from app.providers.events import normalize_provider_event
 from app.security.env_policy import EnvProfile, SubprocessEnvSanitizer
 from app.security.redaction import SecretRedactor
@@ -58,6 +65,10 @@ class ACPTransport:
         self._turn_text: list[str] = []
         self._used_tool = False
         self.dropped_events = 0
+        # What the agent asked for in this turn and did not get, in its own words.
+        self.refused: list[str] = []
+        self.silent_since_refusal = False
+        self.cancel_sent = False
         self._on_event = on_event
         self._provider_type = provider_type
         self.approval_resolver = approval_resolver
@@ -123,12 +134,14 @@ class ACPTransport:
         self._turn_text.clear()
         self._used_tool = False
         self.dropped_events = 0
+        self.refused = []
         return await self.request(
             "session/prompt",
             {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
         )
 
     async def cancel(self, session_id: str) -> None:
+        self.cancel_sent = True
         await self.notify("session/cancel", {"sessionId": session_id})
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +181,17 @@ class ACPTransport:
             self._turn_text.append(text)
         elif is_tool_event(message):
             self._used_tool = True
+        if text:
+            self.silent_since_refusal = False
+
+    def _note_refusal(self, params: Any, outcome: dict[str, Any]) -> None:
+        params = params if isinstance(params, dict) else {}
+        if _is_allowed(params, outcome):
+            return
+        tool = params.get("toolCall")
+        title = str(tool.get("title") or "") if isinstance(tool, dict) else ""
+        self.refused.append(self.redactor.redact_text(title)[:300] or "a request")
+        self.silent_since_refusal = True
 
     def turn_text(self) -> str:
         """Full agent text for the current turn, independent of the bounded event queue."""
@@ -250,6 +274,7 @@ class ACPTransport:
                 outcome = {"outcome": "cancelled"}
                 if self.approval_resolver is not None:
                     outcome = await self.approval_resolver(message.get("params", {}))
+                self._note_refusal(message.get("params"), outcome)
                 await self._send(
                     {
                         "jsonrpc": "2.0",
@@ -286,6 +311,15 @@ class ACPTransport:
         self.events.put_nowait(message)
 
 
+def _is_allowed(params: dict[str, Any], outcome: dict[str, Any]) -> bool:
+    chosen = [
+        str(option.get("kind", ""))
+        for option in params.get("options") or []
+        if isinstance(option, dict) and option.get("optionId") == outcome.get("optionId")
+    ]
+    return outcome.get("outcome") == "selected" and any(k.startswith("allow") for k in chosen)
+
+
 def _option_of_kind(params: dict[str, Any], kind: str) -> dict[str, Any]:
     options = params.get("options")
     for option in options if isinstance(options, list) else []:
@@ -318,6 +352,112 @@ def acp_refuse(params: dict[str, Any]) -> dict[str, Any]:
 def acp_turn_status(result: dict[str, Any]) -> TurnStatus:
     """Map the ACP ``stopReason``; an absent or unfamiliar reason stays ``unknown``."""
     return _STOP_REASON_STATUS.get(str(result.get("stopReason", "")), "unknown")
+
+
+_LEVELS = ("low", "medium", "high", "xhigh")
+
+
+async def acp_set_effort(
+    transport: ACPTransport, session: dict[str, Any], level: str | None
+) -> str | None:
+    """Choose how much the agent thinks, if it offers a choice. Returns the level that is set.
+
+    Agents start with a high level, also for steps that need little thought. An agent that does
+    not know the option, or refuses it, works as it always did.
+    """
+    if level not in _LEVELS:
+        return None
+    options = session.get("configOptions")
+    for option in options if isinstance(options, list) else []:
+        if not isinstance(option, dict) or option.get("category") != "thought_level":
+            continue
+        choices = option.get("options") or []
+        offered = {item.get("value") for item in choices if isinstance(item, dict)}
+        # The next higher level if this one is not offered: too much thought is only slower.
+        wanted = next((x for x in _LEVELS[_LEVELS.index(level) :] if x in offered), None)
+        if wanted is None or wanted == option.get("currentValue"):
+            return wanted
+        try:
+            await transport.request(
+                "session/set_config_option",
+                {"sessionId": session["sessionId"], "configId": option["id"], "value": wanted},
+            )
+        except (ACPError, TimeoutError):
+            return None
+        return wanted
+    return None
+
+
+# How often a turn that an agent ended because of a refusal is taken up again.
+GOES_ON = 3
+_GAVE_UP = re.compile(r"\boperation cancelled by user\W*$", re.I)
+
+
+def _gave_up(transport: ACPTransport, result: dict[str, Any], output: str) -> bool:
+    """Whether the agent stopped only because something was refused.
+
+    Copilot and Antigravity end their whole turn then, even if they had just mistyped the path of
+    a file. When a person stopped the run, it stays stopped.
+    """
+    if not transport.refused or transport.cancel_sent:
+        return False
+    stopped = acp_turn_status(result) == "cancelled" or _GAVE_UP.search(output) is not None
+    return stopped or transport.silent_since_refusal
+
+
+def _go_on(refused: list[str]) -> str:
+    # The agent wrote these titles itself. They are quoted on one line each, as information.
+    titles = [json.dumps(" ".join(title.split())) for title in dict.fromkeys(refused)]
+    asked = "\n".join(f"- {title}" for title in titles)
+    return (
+        f"AgentOS refused this, and only this:\n{asked}\n"
+        "It lies outside of your working folder or of what this task may do, or the person said "
+        "no. Do not ask for it again. Name files relative to your working folder, and do not run "
+        "commands. Everything else is as before: go on with the task and finish it."
+    )
+
+
+def _added_up(usages: list[Any]) -> dict[str, int] | None:
+    """The tokens of all parts of a turn. One part without a count makes the sum unknown."""
+    total: dict[str, int] = {}
+    for usage in usages:
+        if not isinstance(usage, dict):
+            return None
+        for name, count in usage.items():
+            if isinstance(count, int) and not isinstance(count, bool):
+                total[name] = total.get(name, 0) + count
+    return total
+
+
+async def acp_run_turn(
+    transport: ACPTransport, session_id: str, message: str
+) -> ProviderExecutionResult:
+    """Let the agent work on ``message``, and go on if a refusal made it stop too early."""
+    whole = transport.request_timeout_seconds
+    deadline = time.monotonic() + whole
+    events: list[ProviderEvent] = []
+    usages: list[Any] = []
+    try:
+        for left in range(GOES_ON, -1, -1):
+            result = await transport.prompt(session_id, message)
+            output = str(result.get("response", result.get("output", "")))
+            output = output or transport.turn_text()
+            events.extend(transport.turn_events())
+            usages.append(result.get("usage"))
+            rest = deadline - time.monotonic()
+            if left == 0 or rest < 5 or not _gave_up(transport, result, output):
+                break
+            message = _go_on(transport.refused)
+            transport.request_timeout_seconds = rest
+    finally:
+        transport.request_timeout_seconds = whole
+    return ProviderExecutionResult(
+        output=output,
+        events=tuple(events),
+        usage=observed_provider_usage("acp-prompt-result", _added_up(usages)),
+        turn_status=acp_turn_status(result),
+        exit_code=transport.process.returncode if transport.process is not None else None,
+    )
 
 
 def normalize_acp_event(message: dict[str, Any]) -> dict[str, Any]:

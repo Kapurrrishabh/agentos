@@ -102,12 +102,13 @@ def test_half_finished_work_goes_to_the_next_agent(
     assert (repo / "src" / "calc.py").read_text() == FIXED
 
 
-def test_a_task_that_changes_files_never_goes_to_codex(
+def test_codex_may_lead_a_change_too(
     repo: Path, agents: Path, production_db: Session, monkeypatch
 ) -> None:
     term = Terminal(production_db, repo)
     monkeypatch.setattr(term.shell, "_installed", lambda _agent: True)
-    assert term.shell._capable_agents(read_only=False) == ["antigravity", "copilot"]
+    # It still only reads: it answers with edits, which AgentOS applies (``test_k_tree.py``).
+    assert term.shell._capable_agents(read_only=False) == ["antigravity", "copilot", "codex"]
     assert term.shell._capable_agents(read_only=True) == ["antigravity", "copilot", "codex"]
 
 
@@ -316,6 +317,22 @@ def test_a_sentence_about_limits_is_an_answer() -> None:
     assert account_notice(text, used_tools=False, used_tokens=True) is None
     for notice in ("You hit your usage limit.", "You've reached your weekly quota."):
         assert account_notice(notice, used_tools=False, used_tokens=True)
+
+
+def test_a_monthly_quota_is_back_on_the_first() -> None:
+    """Found with the real Copilot, which was asked again every hour."""
+    from datetime import UTC, datetime
+
+    from app.routing.senior_pool import available_again
+
+    said = "Error: You have exceeded your monthly quota (Request ID: d321172e)"
+    for now, back in (
+        (datetime(2026, 12, 23, 14, 15, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)),
+        (datetime(2027, 1, 31, 23, 59, tzinfo=UTC), datetime(2027, 2, 1, tzinfo=UTC)),
+    ):
+        assert available_again(said, now) == back
+    named = available_again("Monthly limit reached. Resets in 3 days", now)
+    assert named == now + timedelta(days=3), "a time that the agent names itself comes first"
 
 
 def test_the_date_that_codex_names_is_understood() -> None:

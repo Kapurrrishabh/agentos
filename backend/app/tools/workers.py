@@ -13,6 +13,7 @@ the audit log are the same for each:
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -109,11 +110,14 @@ def _register_graph_tools(registry: ToolRegistry, project: Project) -> None:
 
 
 def project_broker(
-    db: Session, project: Project, resources: AdaptiveResourceManager | None = None
+    db: Session,
+    project: Project,
+    resources: AdaptiveResourceManager | None = None,
+    root: Path | None = None,
 ) -> ToolBroker:
     """The one place that decides which tools exist for the workers of ``project``."""
     registry = ToolRegistry()
-    register_reading_tools(registry, SharedDevToolService(project.root_path))
+    register_reading_tools(registry, SharedDevToolService(root or project.root_path))
     _register_graph_tools(registry, project)
     return ToolBroker(
         registry,
@@ -133,6 +137,42 @@ def worker_context(project: Project, task_id: str, worker: str) -> ToolCallConte
         project_id=project.id,
         task_id=task_id,
     )
+
+
+# Some models, such as gpt-oss, know tools of their own from training and call them although
+# nobody offered them. What they want is clear, so they get the look-up that does the same.
+_ALSO_CALLED = {
+    "search": "search_code",
+    "grep": "search_code",
+    "find": "search_code",
+    "open": "read_file",
+    "open_file": "read_file",
+    "view": "read_file",
+    "cat": "read_file",
+    "print_tree": "list_directory",
+    "list_files": "list_directory",
+    "ls": "list_directory",
+}
+_ARGUMENT = {
+    "search_code": ("query", "pattern"),
+    "read_file": ("path", "file", "file_path"),
+    "list_directory": ("path", "directory"),
+    "find_symbol": ("name", "symbol"),
+    "related_files": ("path", "file"),
+}
+
+
+def as_look_up(name: str, arguments: dict[str, object]) -> dict[str, object] | None:
+    """The look-up that a call of an unknown tool stands for. The broker checks it as usual."""
+    plain = name.rsplit(".", 1)[-1].lower()
+    tool = _ALSO_CALLED.get(plain, plain)
+    keys = _ARGUMENT.get(tool)
+    if keys is None:
+        return None
+    value = next((arguments[key] for key in keys if isinstance(arguments.get(key), str)), None)
+    if tool == "list_directory":
+        value = value or "."
+    return {"tool_name": tool, "arguments": {keys[0]: value}} if value else None
 
 
 def tool_definitions() -> list[ToolDefinition]:

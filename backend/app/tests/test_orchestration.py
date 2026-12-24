@@ -13,9 +13,11 @@ from sqlalchemy.orm import Session
 
 from app.core.resources import AdaptiveResourceManager, ExecutionCategory, ResourceLimits
 from app.database.models import Project, RoutingDecision, Task
+from app.inference.context_manager import USUAL_TOKENS_PER_BYTE
 from app.inference.providers.ollama.adapter import OllamaInferenceProvider
 from app.inference.registry import InferenceModelRegistry
 from app.orchestration.contract import Plane, contract_of
+from app.routing.metrics import ASKING
 from app.tests.fake_agent import install_fake_agent, read_log
 from app.tests.test_free_models import FakeGroq, allow, hosted
 from app.tests.test_ordinary_projects import EDIT
@@ -665,7 +667,7 @@ def test_the_contract_is_what_really_applies(
         assert "read a file" in asked or "read one file" in asked or len(sizes) == 1
         assert "find text in the project" not in asked
         sizes.append(len(asked.encode()))
-    assert sizes[1] <= 2000 and sizes[0] > 2 * sizes[1], sizes
+    assert sizes[1] <= 2000 / USUAL_TOKENS_PER_BYTE and sizes[0] > 1.5 * sizes[1], sizes
     git(repo, "checkout", "-q", "src/calc.py")
     term.type("Fix the crash in subtraction in calc.py")
     term.type("/permission AUTO_EDIT")
@@ -873,7 +875,9 @@ def test_bad_results_are_forgotten_after_a_week(
             Artifact(
                 project_id=project.id, task_id=task.id, artifact_type="delegation_result",
                 created_at=datetime.now(UTC) - timedelta(days=days),
-                metadata_json={"task_type": "code_explanation", "answers": [answer]},
+                metadata_json={
+                    "asking": ASKING, "task_type": "code_explanation", "answers": [answer]
+                },
             )
         )  # fmt: skip
     production_db.commit()
@@ -911,19 +915,22 @@ def test_a_delegated_draft_is_no_success_yet(
     job = {"task_type": "code_generation", "relevant_files": ["src/calc.py"]}
     agent = AgentThatDelegates(production_engine, monkeypatch, **job)
     install_fake_agent(agents, "copilot", [EDIT])
-    run_bug_fix(Terminal(production_db, repo))
+    term = Terminal(production_db, repo)
+    term.shell._run_on_free_layer = lambda _steps: set()  # This is about the senior's own jobs.
+    run_bug_fix(term)
     assert agent.replies[0]["structuredContent"]["status"] == "done", agent.replies
     production_db.expire_all()
     samples = [
         ModelMetricsCollector(production_db).stats_for("groq", name, "code_generation").task_samples
         for name in ("a-8b", "b-8b")
     ]
-    assert sum(samples) <= 1, "at most the draft of the step, which the senior has judged"
+    assert sum(samples) == 0, "nobody has judged it yet"
 
 
-def test_an_agent_that_asks_for_each_call_is_offered_it_only_with_a_person(
+def test_every_agent_that_can_reach_its_workers_is_offered_them(
     repo: Path, groq: SlowGroq, production_db: Session
 ) -> None:
+    """Antigravity asks for each call. AgentOS answers for the server of the run itself."""
     from types import SimpleNamespace
 
     from app.providers.antigravity.adapter import AntigravityACPProvider
@@ -933,14 +940,11 @@ def test_an_agent_that_asks_for_each_call_is_offered_it_only_with_a_person(
     Terminal(production_db, repo).type(FEATURE)
     step = plan_step(production_db, "impl")
 
-    def offered(adapter: type, read_only: bool, person: str | None) -> bool:
-        service = SimpleNamespace(db=production_db, human_actor=person)
-        return CodingRunService._has_workers(service, step, adapter("x"), read_only)
-
-    assert offered(CopilotACPProvider, True, None) and offered(CopilotACPProvider, False, None)
-    assert offered(AntigravityACPProvider, False, "tui")
-    assert not offered(AntigravityACPProvider, True, "tui")
-    assert not offered(AntigravityACPProvider, False, None)
+    service = object.__new__(CodingRunService)
+    service.db = production_db
+    for adapter in (CopilotACPProvider("x"), AntigravityACPProvider("x")):
+        assert CodingRunService._has_workers(service, step, adapter)
+    assert not CodingRunService._has_workers(service, step, SimpleNamespace())
 
 
 def test_models_that_are_shut_out_are_not_offered(
@@ -962,7 +966,7 @@ def test_models_that_are_shut_out_are_not_offered(
                 production_db.add(
                     Artifact(
                         project_id=project.id, task_id=task.id, artifact_type="delegation_result",
-                        metadata_json={"task_type": kind, "answers": [answer]},
+                        metadata_json={"asking": ASKING, "task_type": kind, "answers": [answer]},
                     )
                 )  # fmt: skip
     production_db.commit()
@@ -1022,7 +1026,7 @@ def test_trouble_with_free_models_never_stops_an_objective(
         usual = DelegatedStepService._save
 
         def save(self: object, project: object, task: Task, text: str, kind: str, meta: dict):  # noqa: ANN202
-            if kind == "worker_draft":
+            if kind == "worker_patch":
                 broken()
             usual(self, project, task, text, kind, meta)
 
@@ -1031,6 +1035,8 @@ def test_trouble_with_free_models_never_stops_an_objective(
         monkeypatch.setattr("app.inference.discovery.discover_inference_ecosystem", broken)
     else:
         monkeypatch.setattr(DelegatedStepService, "_save", broken)
+    new = {"path": "src/helper.py", "old_text": "", "new_text": "def twice(a):\n    return 2 * a\n"}
+    groq.edits = [new] if problem == "defect in a draft" else []
     log = install_fake_agent(agents, "copilot", [{"say": "Change src/calc.py: add sub."}, EDIT])
     term = Terminal(production_db, repo)
     term.type("/permission AUTO_EDIT")

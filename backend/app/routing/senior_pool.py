@@ -22,6 +22,8 @@ LONGEST_WAIT = timedelta(days=32)
 CONNECTION_WAIT = timedelta(minutes=1)
 BALANCE_WINDOW = timedelta(hours=24)
 _KEY = "unavailable"
+_SHARE = "quota_left"
+LOW_SHARE = 0.15
 _IN = re.compile(
     r"\b(?:resets?|again|available|retry|renews?|wait)\b.{0,20}?\b(?:in|after)\s+(\d.{0,40})", re.I
 )
@@ -38,6 +40,10 @@ _ON = re.compile(
     r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
     r"(?:,?\s+(\d{4}))?(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)?)?",
     re.I,
+)
+# Copilot: "You have exceeded your monthly quota". Such quotas are renewed on the first (UTC).
+_MONTHLY = re.compile(
+    r"\bmonthly\b[\w\s]{0,30}\b(?:quota|limit|allowance|credits?|requests?|usage)\b", re.I
 )
 _MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 _UNIT = {"mo": 30 * 86_400, "d": 86_400, "h": 3_600, "m": 60, "s": 1}
@@ -83,6 +89,9 @@ def available_again(notice: str, now: datetime) -> datetime:
             local = now.astimezone()
             at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
             return (at if at > local else at + timedelta(days=1)).astimezone(UTC)
+    if _MONTHLY.search(notice):
+        first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return (first + timedelta(days=32)).replace(day=1)
     return now + (CONNECTION_WAIT if _CONNECTION.search(notice) else DEFAULT_WAIT)
 
 
@@ -122,6 +131,24 @@ class SeniorPool:
                 key: value for key, value in provider.capabilities_json.items() if key != _KEY
             }
             self.db.commit()
+
+    def note_share(self, agent: str, share: float) -> None:
+        """How much of its quota an agent has left, as it said itself."""
+        provider = self._provider(agent)
+        if provider is not None:
+            noted = {"share": round(share, 3), "at": datetime.now(UTC).isoformat()}
+            provider.capabilities_json = {**(provider.capabilities_json or {}), _SHARE: noted}
+            self.db.commit()
+
+    def runs_low(self, agent: str) -> bool:
+        """Whether little is left, so that another one goes first while there is one."""
+        provider = self._provider(agent)
+        noted = (provider.capabilities_json or {}).get(_SHARE) if provider is not None else None
+        try:
+            fresh = datetime.now(UTC) - datetime.fromisoformat(noted["at"]) < BALANCE_WINDOW  # type: ignore[index]
+            return fresh and float(noted["share"]) < LOW_SHARE  # type: ignore[index]
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def forget_waits(self, beginning: str) -> None:
         """Use all agents again whose name begins like this, such as the models of one key."""

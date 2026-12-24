@@ -112,7 +112,7 @@ def test_a_flagged_change_gets_a_security_review_at_no_extra_turn(
     term.type("/permission AUTO_EDIT")
     term.type("/run copilot")
     out = term.type("/run copilot --scope src/")
-    assert all("write SECURITY: followed by" in text for text in prompts(log))
+    assert all("write SECURITY: ACCESS and the reason" in text for text in prompts(log))
     assert "affects security: strangers can call sub" in out, out
     review = production_db.query(Task).filter_by(role_required="security_reviewer").one()
     assert "strangers can call sub" in review.description

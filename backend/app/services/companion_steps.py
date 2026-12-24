@@ -26,6 +26,8 @@ from app.database.models import (
     TaskStatus,
 )
 from app.orchestration.intent import security_signals
+from app.orchestration.parts import Part, read_parts
+from app.orchestration.tree import plan_before, read_tree, tree_of
 from app.security.git import run_git
 
 COVERED_CHECKPOINT = "covers_steps"
@@ -85,8 +87,70 @@ def _kind(name: str) -> tuple[bool, bool]:
     return is_test, is_doc
 
 
+def planned_parts(db: Session, task: Task) -> list[Part]:
+    """How the senior who planned ``task`` divided it. Nobody else may hand out work."""
+    plan = plan_before(db, task)
+    if plan is None:
+        return []
+    tree = read_tree(plan)
+    return tree.parts if tree is not None else read_parts(plan)
+
+
+_UNWISHED = re.compile(
+    r"\b(?:not|never|no|leave|without|except|avoid|ignore|keep|untouched|unchanged|cannot)\b|"
+    r"n['\u2019]t\b",
+    re.I,
+)
+
+
+def may_be_named(name: str) -> bool:
+    """Whether a file may be suggested. A special one needs a decision of its own."""
+    path = PurePosixPath(name)
+    special = path.is_absolute() or any(part.startswith(".") for part in path.parts)
+    special = special or name.endswith("/") or re.search(r"[*?\[\]]", name) is not None
+    return not special and "," not in name and name.isprintable()
+
+
+def _wished(text: str) -> str:
+    """``text`` without the sentences and lists that say what should stay as it is."""
+    sentences = re.split(r"(?<=[.!?;])\s+|\n\s*\n", text)
+    return "\n".join(sentence for sentence in sentences if not _UNWISHED.search(sentence))
+
+
+def _named_files(db: Session, task: Task, listed: list[str], places: list[str]) -> list[str]:
+    """Files that the plan or the person names and that ``places`` do not cover yet."""
+    if task.role_required in _COMPANION_ROLES:
+        return []
+    planned = [name for part in planned_parts(db, task) for name in part.files]
+    short = {name: PurePosixPath(name).name for name in listed}
+    often = Counter(short.values())
+    said = _wished(task.description.rpartition("\nObjective:")[2])
+    words = set(re.findall(r"[\w./-]*\w", said))
+    asked = [n for n in listed if n in words or (short[n] in words and often[short[n]] == 1)]
+    if re.search(r"\breadme\b", said, re.I):
+        asked += [name for name in listed if re.fullmatch(r"readme(\.\w+)?", name, re.I)][:1] or [
+            "README.md"
+        ]
+    found = []
+    for name in [*planned, *asked]:
+        if not may_be_named(name):
+            continue
+        if name in places or name.startswith(tuple(p for p in places if p.endswith("/"))):
+            continue
+        found.append(name)
+    return found
+
+
 def suggested_scope(db: Session, task: Task, root: Path) -> str:
     """Name the folders of this project that ``task`` and the steps it covers will need."""
+    if task.role_required == "maker" and (tree := tree_of(db, task)) is not None:
+        # The lead named every file, so nothing else has to be released.
+        named = [n for part in tree.parts for n in part.files if may_be_named(n)]
+        if named:
+            text = ",".join(dict.fromkeys(named))
+            return shlex.quote(text) if re.search(r"[^\w./,-]", text) else text
+        if tree.parts:
+            return ""  # Only special files. The person has to name them.
     try:
         listed = run_git(root, "ls-files", "-z", check=False).stdout.split("\0")
     except (OSError, subprocess.SubprocessError):
@@ -119,6 +183,7 @@ def suggested_scope(db: Session, task: Task, root: Path) -> str:
         places += test_places
     if "documentation_writer" in wanted:
         places += sorted(set(docs)) or ["README.md"]
+    places += _named_files(db, task, [name for name in listed if name], places)
     text = ",".join(dict.fromkeys(places))
     return shlex.quote(text) if re.search(r"[^\w./,-]", text) else text
 

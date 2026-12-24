@@ -40,6 +40,9 @@ SCOPE_MEMORY_READ = "memory:read"
 SCOPE_MEMORY_WRITE = "memory:write"
 SCOPE_DELEGATION_WRITE = "delegation:write"
 SCOPE_MODEL_READ = "model:read"
+# Let AgentOS put checked changes of free models into the worktree of a run. Only issued for a
+# run whose agent may edit the same files without asking each time.
+SCOPE_WORKTREE_PATCH = "worktree:patch"
 
 ALL_MCP_SCOPES: frozenset[str] = frozenset(
     {
@@ -53,6 +56,7 @@ ALL_MCP_SCOPES: frozenset[str] = frozenset(
         SCOPE_MEMORY_WRITE,
         SCOPE_DELEGATION_WRITE,
         SCOPE_MODEL_READ,
+        SCOPE_WORKTREE_PATCH,
     }
 )
 

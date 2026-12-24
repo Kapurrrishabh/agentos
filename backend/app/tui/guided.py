@@ -16,7 +16,15 @@ from sqlalchemy import func
 from app.core.dag_scheduler import DAGScheduler
 from app.core.roles import REVIEWER_ROLES
 from app.credentials.registry import ProviderCategory, ProviderConnectionRegistry
-from app.database.models import IntegrationProposal, ProviderCredential, Task, WorkerRun
+from app.database.models import (
+    IntegrationCheck,
+    IntegrationProposal,
+    ProposalStatus,
+    ProviderCredential,
+    Task,
+    WorkerRun,
+    Workspace,
+)
 from app.database.session import create_session_factory
 from app.inference.free_models import is_api_senior
 from app.inference.registry import InferenceModelRegistry
@@ -27,12 +35,21 @@ from app.security.git import run_git
 from app.services.coding_run_service import CodingRunError, is_read_only_task
 from app.services.correction import can_be_corrected, has_conflicts
 from app.services.delegated_step_service import FREE_COSTS
+from app.services.history import can_start, start_history
 from app.services.id_lookup import short_id
+from app.services.outcomes import (
+    about_result,
+    loads_something,
+    open_for_person,
+    pages_of,
+    to_look_at,
+)
+from app.services.project_service import repository_problem
 from app.services.review_state import latest_proposal, proposal_under_review
 from app.tui.board import Board
 from app.tui.menu import Choice, choose
 from app.tui.prompt import TerminalPromptDriver
-from app.tui.render import print_change, print_diff
+from app.tui.render import print_answer, print_change, print_diff
 from app.workforce.permissions import PermissionMode
 from app.workspaces.integration import GitIntegrationError
 
@@ -41,6 +58,19 @@ if TYPE_CHECKING:
 
 DONE, FAILED, STOPPED = 0, 1, 2
 SHOWN_LINES = 80  # Of a change. The rest is one key away.
+# "Make it funnier", "now translate this into German".
+_MEANS_THE_LAST = re.compile(
+    r"\W*(?:(?:now|please|and|also|then|ok|can you|could you)\W+)*"
+    r"(?:make|shorten|lengthen|rewrite|rephrase|reword|translate|turn|convert|improve|fix|change|"
+    r"extend|expand|simplify|polish|proofread|correct|update|redo|summari[sz]e|add to|remove from)"
+    # "Update this folder's README" and "fix this error: ..." name something else.
+    r"\s+(?:(?:it|them)\b|(?:this|that)(?=\s*(?:$|[.,!?])|\s+(?:in|into|to|for|with|more|less|a|"
+    r"shorter|longer|funnier|warmer|simpler|clearer|friendlier|nicer|better|smaller|bigger|softer|"
+    r"stronger|easier)\b))",
+    re.I,
+)
+_MAKES_FROM = re.compile(r"\W*(?:\w+\W+){0,3}?(?:translate|turn|convert|summari[sz]e)\b", re.I)
+SHOWN_RESULT = 6_000  # Bytes of a text that a program made.
 OPEN = frozenset({"READY_FOR_REVIEW", "APPROVED"})
 WAITING = OPEN | {"CHECKS_FAILED"}
 _MODE_KEY_ORDER = (PermissionMode.ASK, PermissionMode.AUTO_EDIT, PermissionMode.PLAN)
@@ -299,10 +329,31 @@ class GuidedWork:
             return True
         return print_change(self.console, diff, limit=SHOWN_LINES)
 
+    def _show_results(self, change: IntegrationProposal) -> tuple[Path | None, list[str]]:
+        """What the programs of this change made: a person decides about that, not a script."""
+        folder, names = to_look_at(self.db, change)
+        if folder is not None and names:
+            self._say("This came out. It goes into your folder when you merge:", style="bold")
+            for name in names:
+                self._say(f"  {about_result(folder, name)}")
+            for name in names:
+                path = folder / name
+                if path.suffix.lower() in {".md", ".txt"} and path.stat().st_size <= SHOWN_RESULT:
+                    self._say(f"{name}:", style="bold")
+                    print_answer(self.console, path.read_text(encoding="utf-8", errors="replace"))
+            return folder, names
+        workspace = self.db.get(Workspace, change.workspace_id) if change.workspace_id else None
+        copy = Path(workspace.worktree_path) if workspace is not None else None
+        if copy is None or not copy.is_dir():
+            return None, []
+        return copy, pages_of(change, copy)
+
     def _checks(self, change: IntegrationProposal) -> tuple[bool, str]:
         facts = change.verification_json or {}
         if facts.get("all_passed") is True:
             return True, "Checks passed"
+        if unknown := facts.get("not_measured"):
+            return False, f"Nothing is wrong, but this was not measured: {', '.join(unknown)}"
         if facts.get("status") == "NOT_CONFIGURED":
             return False, "No checks are set up"
         return False, "The checks have not passed"
@@ -319,6 +370,12 @@ class GuidedWork:
         whole = self._seen_change[1]
         if change.status == "CHECKS_FAILED":
             return self._after_failed_checks(change)
+        place, names = self._show_results(change)
+        if place is not None and (loads := loads_something(place, names)):
+            self._say(
+                f"{', '.join(loads)} may load something from the internet when you open it.",
+                style="yellow",
+            )
         while True:
             review = self._review_step(change, planned)
             passed, checks = self._checks(change)
@@ -327,6 +384,9 @@ class GuidedWork:
             choices = [Choice("merge", merge, weighty=True)]
             if not whole:
                 choices.insert(0, Choice("whole", "Show all of it first"))
+            if place is not None and names:
+                listed = ", ".join(names[:3]) + (" and more" if len(names) > 3 else "")
+                choices.insert(0, Choice("open", "Look at the result", listed))
             if review is not None:
                 choices.append(self._review_choice(review))
             if change.status == "READY_FOR_REVIEW":
@@ -335,7 +395,7 @@ class GuidedWork:
             # Enter alone must never merge anything.
             harmless = next(
                 number
-                for value in ("whole", "review", "later")
+                for value in ("open", "whole", "review", "later")
                 for number, choice in enumerate(choices)
                 if choice.value == value
             )
@@ -345,7 +405,11 @@ class GuidedWork:
             if change.diff_hash != seen or change.status not in OPEN:
                 self._say("The change is not the one shown above any more.", style="yellow")
                 return change.status in OPEN
-            if answer == "whole":
+            if answer == "open" and place is not None:
+                closed = [name for name in names[:6] if not open_for_person(place, name)]
+                if closed:
+                    self._say(f"Not opened: {', '.join(closed)}. It is in {place}", style="yellow")
+            elif answer == "whole":
                 whole = self._show_change(change, whole=True)
                 self._seen_change = (seen, whole)
             elif answer == "review" and review is not None:
@@ -396,6 +460,10 @@ class GuidedWork:
     def _after_failed_checks(self, change: IntegrationProposal) -> bool:
         """The checks said no, or did not run. True to go on."""
         identifier = short_id(change.id)
+        if why := self._why_it_stopped(change):
+            self._say(f"The program did not work: {why}", style="bold")
+        else:
+            self._show_results(change)
         can_correct = can_be_corrected(self.db, change)
         if can_correct:
             question = "The checks did not pass. What should happen with this change?"
@@ -416,6 +484,17 @@ class GuidedWork:
             return self._run_step(task.id) != STOPPED
         self._say(f"Nothing was merged. /diff {identifier} brings this question back.")
         return False
+
+    def _why_it_stopped(self, change: IntegrationProposal) -> str:
+        """The last line of an error names the cause. The rest is for the one who repairs it."""
+        row = (
+            self.db.query(IntegrationCheck)
+            .filter_by(proposal_id=change.id, check_type="program", status="FAILED")
+            .order_by(IntegrationCheck.executed_at.desc())
+            .first()
+        )
+        lines = [line.strip() for line in (row.stderr or "").splitlines()] if row else []
+        return next((line[:300] for line in reversed(lines) if line), "")
 
     def _have_corrected(self, change: IntegrationProposal, wish: str) -> bool:
         self._cmd_deny(f"{short_id(change.id)} {wish}")
@@ -450,6 +529,66 @@ class GuidedWork:
         if answer != "yes":
             self._say("Not started. Say in a sentence what you want done, or type /help.")
         return answer == "yes"
+
+    def _about_the_last(self, wish: str) -> tuple[str, str | None]:
+        """"Make it shorter" is about what was merged last. Nobody else could know that.
+
+        Returns the wish with the files it is about, and the way it has to go, if that is certain.
+        """
+        project = self.project
+        if project is None or not _MEANS_THE_LAST.match(wish) or len(wish.split()) > 25:
+            return wish, None
+        last = (
+            self.db.query(IntegrationProposal)
+            .filter_by(project_id=project.id, status=ProposalStatus.MERGED.value)
+            .order_by(IntegrationProposal.created_at.desc())
+            .first()
+        )
+        if last is None:
+            return wish, None
+
+        def there(names: object) -> list[str]:
+            listed = [str(name) for name in names] if isinstance(names, list) else []
+            return [name for name in listed if (self.project_root / name).is_file()][:3]
+
+        files = there(last.changed_files_json)
+        made = there((last.verification_json or {}).get("delivered"))
+        if not files or any(name in wish for name in [*files, *made]):
+            return wish, None
+        named = ", ".join(files)
+        self._say(f"Taken to be about {', '.join(made) or named}.", style="dim")
+        if made:
+            # The next run of the script would undo a change in its result.
+            return f"Change {named}, which makes {', '.join(made)}: {wish}", "general_task"
+        verb = "From" if _MAKES_FROM.match(wish) else "Change"
+        return f"{verb} {named}: {wish}", None
+
+    def _has_history(self) -> bool:
+        """Without a history nothing could be undone. Offer to start one for this folder."""
+        problem = repository_problem(self.project_root)
+        new = not (self.project_root / ".git").exists() or (problem or "").find("no commits") >= 0
+        if problem is None or not new or not can_start(self.project_root):
+            return True  # What is missing, if anything, is said after the plan.
+        answer = choose(
+            "This folder has no history yet. AgentOS needs one, so that you can see and undo "
+            "every change. It stays on this Mac. Start one now?",
+            [
+                Choice("yes", "Yes, start one", "records the files as they are, with Git"),
+                Choice("no", "No"),
+            ],
+        )
+        if answer != "yes":
+            self._say("Nothing was started. Up brings your text back.")
+            return False
+        try:
+            left_out = start_history(self.project_root)
+        except ValueError as exc:
+            self._error(str(exc))
+            return False
+        self._say("The history is started. Clips, pictures and large files are not copied into it.")
+        if left_out:
+            self._say(f"Also left out: {', '.join(left_out[:5])}", style="dim")
+        return repository_problem(self.project_root) is None
 
     def _waiting_changes_first(self) -> bool:
         """A waiting change may be about the same files. True to go on with the new wish."""

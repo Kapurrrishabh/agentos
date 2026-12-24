@@ -21,9 +21,12 @@ import shlex
 import shutil
 import signal
 import stat
+import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Coroutine
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +39,7 @@ from app.database.models import IntegrationCheck, IntegrationProposal
 from app.security.env_policy import EnvProfile, SubprocessEnvSanitizer
 from app.security.file_policy import _contains_parent_traversal_component, _PathWalkStatus
 from app.security.redaction import SecretRedactor
+from app.security.sandbox import sandboxed, with_own_temp
 from app.workspaces.verification_approval import (
     REASON_APPROVAL_DENIED,
     REASON_APPROVAL_REQUIRED,
@@ -63,6 +67,8 @@ CheckType = Literal[
     "build",
     "security",
     "custom",
+    # Makes a part of the result. A plan names it, never the configuration of a project.
+    "program",
 ]
 
 VALID_CHECK_TYPES: frozenset[str] = frozenset(
@@ -80,6 +86,9 @@ VALID_CHECK_TYPES: frozenset[str] = frozenset(
 
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 120
+MAX_PROGRAM_SECONDS = 600  # Cutting a video takes longer than a test.
+PROGRAM_SCOPE = "program"
+VERSION_SCOPE = "version-"
 MAX_COMBINED_OUTPUT_BYTES = 1_048_576  # 1 MiB hard cap across stdout + stderr
 _STREAM_CHUNK_BYTES = 4096
 
@@ -102,7 +111,10 @@ class VerificationCommand(BaseModel):
     argv: list[str] | None = None
     working_dir: str | None = None
     scopes: list[str] | None = None
-    timeout_seconds: int = Field(default=DEFAULT_TIMEOUT_SECONDS, ge=1, le=MAX_TIMEOUT_SECONDS)
+    # A clone of the working folder in which a program runs. Only AgentOS sets this.
+    # It is no part of what a yes is for, because a new one is made for each run.
+    runs_in: str | None = Field(default=None, exclude=True)
+    timeout_seconds: int = Field(default=DEFAULT_TIMEOUT_SECONDS, ge=1, le=MAX_PROGRAM_SECONDS)
     shell: bool = False
 
 
@@ -253,6 +265,21 @@ def _resolve_executable(executable_token: str, trusted_path: str) -> tuple[str |
     return str(resolved), None
 
 
+def _as_named(token: str, executable_path: str) -> str:
+    """How to start a program that was approved as ``executable_path``.
+
+    The Python of a virtual environment is a link. Started as the file behind it, it would not
+    know its own packages. So it is started by its name, if that still leads to the same file.
+    """
+    named = Path(os.path.abspath(token)) if "/" in token else None
+    if named is None or not (named.parent.parent / "pyvenv.cfg").is_file():
+        return executable_path
+    try:
+        return str(named) if str(named.resolve(strict=True)) == executable_path else executable_path
+    except OSError:
+        return executable_path
+
+
 def _safe_redact(redactor: SecretRedactor, text: str) -> tuple[str | None, bool]:
     try:
         return redactor.redact_text(text), True
@@ -303,6 +330,12 @@ def _parse_config_entry(
     if isinstance(raw_val, dict):
         if raw_val.get("shell") is True:
             return None, REASON_SHELL_EXECUTION_FORBIDDEN
+        # These say that AgentOS runs a program in the sandbox. A project cannot claim that.
+        scopes = raw_val.get("scopes")
+        if isinstance(scopes, list) and any(
+            str(item) == PROGRAM_SCOPE or str(item).startswith(VERSION_SCOPE) for item in scopes
+        ):
+            return None, REASON_INVALID_COMMAND_CONFIG
         # Reject untrusted env overrides in repository config.
         if "env" in raw_val:
             return None, REASON_INVALID_COMMAND_CONFIG
@@ -550,6 +583,9 @@ async def _execute_bounded_exec(
         await asyncio.shield(_cleanup_all())
     else:
         _consume_task_exceptions(all_tasks)
+        # What it started and left behind must not go on working in the copy.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
 
     if output_exceeded or collector.exceeded:
         return (
@@ -595,6 +631,10 @@ def _run_coro_sync(coro: Coroutine[Any, Any, Any]) -> Any:
             for loop, task in running:
                 loop.call_soon_threadsafe(task.cancel)
             raise
+
+
+def _said(check: IntegrationCheck) -> str:
+    return "\n".join(text for text in (check.stdout, check.stderr) if text)
 
 
 class VerificationRunner:
@@ -726,10 +766,18 @@ class VerificationRunner:
             return []
         return cmds
 
+    def _keep_check(self, check: IntegrationCheck) -> None:
+        """Save it with its proposal. A first run, before the review, has none yet."""
+        if check.proposal_id is None:
+            check.id = str(uuid.uuid4())
+            return
+        self.db.add(check)
+        self.db.flush()
+
     def _record_non_executed(
         self,
         *,
-        proposal_id: str,
+        proposal_id: str | None,
         check_type: str,
         preview: str,
         working_dir: str,
@@ -757,8 +805,7 @@ class VerificationRunner:
             stderr=reason_code,
             executed_at=datetime.now(UTC),
         )
-        self.db.add(check)
-        self.db.flush()
+        self._keep_check(check)
         approval_obj = None
         if approval_id is not None:
             from app.database.models import VerificationCommandApproval
@@ -776,7 +823,7 @@ class VerificationRunner:
 
     def _run_command(
         self,
-        proposal_id: str,
+        proposal_id: str | None,
         spec: VerificationCommand,
         *,
         repo_root: str | Path,
@@ -984,17 +1031,26 @@ class VerificationRunner:
                 return _non_exec_outcome(row, code, digest=binding.command_binding_digest)
 
         # Step 6, 7, 8: Shell-free argv execution with sanitized env & bounded timeout/output.
-        effective_timeout = max(1, min(spec.timeout_seconds, MAX_TIMEOUT_SECONDS))
-        status, exit_code, raw_stdout, raw_stderr, exec_reason = _run_coro_sync(
-            _execute_bounded_exec(
-                executable_path,
-                argv[1:],
-                cwd=canonical_cwd,
-                env=sanitized_env,
-                timeout_seconds=effective_timeout,
-                max_output_bytes=self.max_output_bytes,
+        longest = MAX_PROGRAM_SECONDS if spec.check_type == "program" else MAX_TIMEOUT_SECONDS
+        effective_timeout = max(1, min(spec.timeout_seconds, longest))
+        with tempfile.TemporaryDirectory(prefix="agentos-program-") as scratch:
+            started_as, env = [_as_named(argv[0], executable_path), *argv[1:]], sanitized_env
+            place = canonical_cwd
+            if spec.check_type == "program":
+                # Agents wrote it, so macOS keeps it in a clone of the copy and off the network.
+                place = Path(spec.runs_in) if spec.runs_in else canonical_cwd
+                env = with_own_temp(sanitized_env, Path(scratch))
+                started_as = sandboxed(started_as, [place, Path(scratch)])
+            status, exit_code, raw_stdout, raw_stderr, exec_reason = _run_coro_sync(
+                _execute_bounded_exec(
+                    started_as[0],
+                    started_as[1:],
+                    cwd=place,
+                    env=env,
+                    timeout_seconds=effective_timeout,
+                    max_output_bytes=self.max_output_bytes,
+                )
             )
-        )
         duration = round(time.monotonic() - started, 4)
 
         # Step 9: Redact stdout/stderr BEFORE persistence (fail closed on redaction error).
@@ -1019,8 +1075,7 @@ class VerificationRunner:
             stderr=safe_stderr,
             executed_at=datetime.now(UTC),
         )
-        self.db.add(check)
-        self.db.flush()
+        self._keep_check(check)
         self.approval_service.record_execution_audit(
             approval,
             binding=binding,
@@ -1042,7 +1097,7 @@ class VerificationRunner:
 
     def run_for_proposal(
         self,
-        proposal: IntegrationProposal,
+        proposal: IntegrationProposal | None,
         *,
         working_dir: str | Path,
         repo_root: str | Path | None = None,
@@ -1087,7 +1142,7 @@ class VerificationRunner:
 
         if discover_err is not None:
             row, code = self._record_non_executed(
-                proposal_id=proposal.id,
+                proposal_id=proposal.id if proposal is not None else None,
                 check_type="custom",
                 preview="[blocked:config]",
                 working_dir=str(working_dir),
@@ -1138,7 +1193,7 @@ class VerificationRunner:
         for spec in configured_commands:
             command_outcomes.append(
                 self._run_command(
-                    proposal.id,
+                    proposal.id if proposal is not None else None,
                     spec,
                     repo_root=effective_root,
                     working_dir=working_dir,
@@ -1202,6 +1257,8 @@ class VerificationRunner:
                     "status": outcome.status,
                     "executed": outcome.executed,
                     "reason_code": outcome.reason_code,
+                    # Kept with the proposal otherwise.
+                    **({"said": _said(outcome.check)} if proposal is None else {}),
                     "duration_seconds": outcome.check.duration_seconds,
                     "approval_id": outcome.approval_id,
                 }

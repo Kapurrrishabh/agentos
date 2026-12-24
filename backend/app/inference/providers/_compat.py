@@ -57,6 +57,8 @@ def build_chat_payload(request: InferenceRequest, *, stream: bool) -> dict[str, 
         "temperature": request.temperature,
         "stream": stream,
     }
+    if request.think_little and "gpt-oss" in request.model_id:
+        payload["reasoning_effort"] = "low"
     if request.response_format is not None:
         if request.response_format == "json":
             payload["response_format"] = {"type": "json_object"}

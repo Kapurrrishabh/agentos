@@ -57,6 +57,8 @@ class InferenceRequest(BaseModel):
     tools: list[ToolDefinition] = Field(default_factory=list)
     # Set by the worker pool from the registry, where an unexpired capability probe is stored.
     tool_calling_verified: bool = False
+    # For models that think before they answer, where the thoughts use up the room for the answer.
+    think_little: bool = False
     stream: bool = False
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
     keep_alive: str | int | None = None
@@ -69,6 +71,13 @@ class RoutingRequirement(BaseModel):
     task_id: str | None = None
     parent_task_id: str | None = None
     task_type: str = "general_reasoning"
+    # Models to leave out as long as another one can do it, such as the author of a text that is
+    # to be judged, or those that write another draft of it.
+    avoid: list[tuple[str, str]] = Field(default_factory=list)
+    # The work is described exactly, so the model needs its room for the answer.
+    think_little: bool = False
+    # Set if ``max_output_tokens`` is a wish: a model that can give this much is good enough.
+    least_output_tokens: int | None = None
     task_tier: TaskTier | None = None
     profile: TaskProfile | None = None
     complexity: Literal["low", "medium", "high"] = "medium"

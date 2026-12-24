@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.core.roles import WORKS_BY_PATCH
 from app.database.models import Provider, ProviderTurn, RoutingDecision, Task, TaskStatus
 from app.database.models import Session as SessionRow
 from app.inference.free_models import is_api_senior
@@ -54,6 +55,10 @@ class CodingAgentCandidate(BaseModel):
     reason: str
     wrote_what_is_reviewed: bool = False
     recent_turns: int = 0
+    # Little of its quota is left, so it is kept for when nobody else can do it.
+    runs_low: bool = False
+    # It can change files, but this step only reads.
+    needed_for_changes: bool = False
 
 
 class CodingAgentRoutePlan(BaseModel):
@@ -102,8 +107,9 @@ class CodingAgentRouter:
     ) -> CodingAgentRoutePlan:
         """Rule out who cannot do ``task`` now, rank the others, and write the choice down.
 
-        Order: not the author of what is reviewed, then the fewest turns in the last day, so that
-        no single quota is used up first, then the score.
+        Order: not the author of what is reviewed; for steps that only read, one that cannot change
+        files, so that the quota of those that can is kept for changes; then the fewest turns in
+        the last day, so that no single quota is used up first; then the score.
         """
         req = requirement or CodingTaskRequirement()
         preferred_order = list(req.preferred_provider_types)
@@ -164,7 +170,8 @@ class CodingAgentRouter:
                 continue
 
             # Explicit capability matrix checks
-            if req.requires_file_write and matrix_dict:
+            by_patch = provider.provider_type in WORKS_BY_PATCH
+            if req.requires_file_write and matrix_dict and not by_patch:
                 fw = str(matrix_dict.get("file_write", CapabilityState.UNKNOWN.value))
                 if fw in {
                     CapabilityState.UNSUPPORTED.value,
@@ -294,6 +301,9 @@ class CodingAgentRouter:
                     reason=", ".join(reasons),
                     wrote_what_is_reviewed=provider.provider_type in authors,
                     recent_turns=self.pool.recent_turns(provider.provider_type),
+                    runs_low=self.pool.runs_low(provider.provider_type),
+                    needed_for_changes=not req.requires_file_write
+                    and matrix_dict.get("file_write") != CapabilityState.BLOCKED_BY_POLICY.value,
                 )
             )
 
@@ -303,6 +313,8 @@ class CodingAgentRouter:
             key=lambda c: (
                 c.wrote_what_is_reviewed,
                 is_api_senior(c.provider_type),
+                c.runs_low,
+                c.needed_for_changes,
                 c.recent_turns,
                 -c.score,
                 c.provider_type,

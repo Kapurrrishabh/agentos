@@ -8,7 +8,7 @@ It runs locally and needs no server, no Docker and no paid API.
 
 - A Mac with Apple silicon and Python 3.13
 - Git
-- At least one coding agent, signed in: Google Antigravity (`agy`) or GitHub Copilot CLI (`copilot`). OpenAI Codex also works, for read-only steps such as planning and review.
+- At least one coding agent, signed in: Google Antigravity (`agy`) or GitHub Copilot CLI (`copilot`). OpenAI Codex works too: it only reads, and AgentOS applies the edits that it dictates.
 - Optional: [Ollama](https://ollama.com) with a small model such as `gemma3:1b`, for the free layer
 
 ## Install

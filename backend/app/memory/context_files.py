@@ -545,7 +545,7 @@ class ContextFiles:
             .join(Task, Artifact.task_id == Task.id)
             .filter(
                 Artifact.project_id == self.project.id,
-                Artifact.artifact_type.in_(("worker_result", "worker_draft")),
+                Artifact.artifact_type.in_(("worker_result", "worker_patch")),
             )
             .order_by(Artifact.created_at.desc())
             .limit(20)
@@ -553,7 +553,7 @@ class ContextFiles:
         for made, task in by_models:
             facts = made.metadata_json or {}
             if facts.get("source") == "free_model_layer":
-                kind = "first draft" if made.artifact_type == "worker_draft" else "answer"
+                kind = "proposed change" if made.artifact_type == "worker_patch" else "answer"
                 lines.append(
                     f"- {_line(_name(task))} ({task.status}): {kind} by the free model "
                     f"{_line(str(facts.get('model_id')))}, not checked by a senior"

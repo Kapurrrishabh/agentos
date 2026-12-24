@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +14,14 @@ from app.models.provider import (
     ProviderSession,
     ProviderUsage,
     QuotaConfidence,
-    observed_provider_usage,
 )
 from app.providers.acp_client import (
     ACPError,
     ACPTransport,
     acp_allow_once,
     acp_refuse,
-    acp_turn_status,
+    acp_run_turn,
+    acp_set_effort,
     normalize_acp_event,
 )
 from app.providers.base import AgentProvider
@@ -30,9 +31,79 @@ from app.providers.process import run_provider_command
 from app.security.env_policy import EnvProfile
 
 
+def in_known_words(params: dict[str, Any]) -> dict[str, Any]:
+    """Say a request of Antigravity 1.6 in the words that the permission guard knows.
+
+    It sends the input twice, and calls the old text of a file "Target", which elsewhere is a
+    path. Only requests of exactly this shape are put differently. Any other one stays as it is,
+    and the guard refuses what it does not understand.
+    """
+    tool = params.get("toolCall")
+    raw = tool.get("rawInput") if isinstance(tool, dict) else None
+    if not isinstance(tool, dict) or not isinstance(raw, dict) or tool.get("args") != raw:
+        return params
+    # The name of the message itself. It is sent along and says nothing about the request.
+    if tool.get("sessionUpdate", "tool_call") != "tool_call":
+        return params
+    plain = {key: value for key, value in tool.items() if key not in {"args", "sessionUpdate"}}
+    if tool.get("name") == "edit_file":
+        # One place in a file, or a list of several.
+        several = set(raw) == {"Path", "Edits"} and isinstance(raw["Edits"], list)
+        single = {key: value for key, value in raw.items() if key != "Path"}
+        edits = raw["Edits"] if several else [single]
+        exact = all(
+            isinstance(edit, dict)
+            and set(edit) == {"Replacement", "Target"}
+            and all(isinstance(text, str) for text in edit.values())
+            for edit in edits
+        )
+        if not exact or not edits or not isinstance(raw.get("Path"), str):
+            return params
+        shown = [
+            {
+                "type": "diff",
+                "path": raw["Path"],
+                "oldText": edit["Target"],
+                "newText": edit["Replacement"],
+            }
+            for edit in edits
+        ]
+        if tool.get("kind") != "edit" or tool.get("content") != shown:
+            return params
+        texts = [{"old_text": e["Target"], "new_text": e["Replacement"]} for e in edits]
+        plain["rawInput"] = {"path": raw["Path"], "edits": texts}
+    elif tool.get("name") == "run_command" and isinstance(raw.get("CommandLine"), str):
+        if tool.get("kind") != "execute" or {"command", "cmd"} & {key.lower() for key in raw}:
+            return params
+        rest = {key: value for key, value in raw.items() if key != "CommandLine"}
+        plain["rawInput"] = {"command": raw["CommandLine"], **rest}
+    return {**params, "toolCall": plain}
+
+
+def _calls_own_workers(params: dict[str, Any], servers: frozenset[str]) -> bool:
+    """Whether this only hands a job to free models, through the server made for this run.
+
+    Its name is new for every run, and the server checks by itself what may be done.
+    """
+    tool = params.get("toolCall")
+    raw = tool.get("rawInput") if isinstance(tool, dict) else None
+    return (
+        isinstance(tool, dict)
+        and isinstance(raw, dict)
+        and tool.get("name") == "call_mcp_tool"
+        and tool.get("kind") == "execute"
+        and tool.get("args") == raw
+        and set(raw) == {"Arguments", "ServerName", "ToolName"}
+        and raw["ToolName"] == "delegate_subtask"
+        and isinstance(raw["ServerName"], str)
+        and raw["ServerName"] in servers
+    )
+
+
 def _build_acp_permission_resolver(
     mode: Any,
     *,
+    own_servers: frozenset[str] = frozenset(),
     allowed_write_root: str,
     owned_paths: list[str] | None,
     upstream_resolver: Any | None,
@@ -43,6 +114,9 @@ def _build_acp_permission_resolver(
     guard = PermissionGuard(mode)
 
     async def _resolver(params: dict[str, Any]) -> dict[str, Any]:
+        if _calls_own_workers(params, own_servers):
+            return acp_allow_once(params)
+        params = in_known_words(params)
         check = guard.evaluate_acp_permission(
             params,
             allowed_write_root=allowed_write_root,
@@ -61,8 +135,6 @@ def _build_acp_permission_resolver(
 class AntigravityACPProvider(AgentProvider):
     # A run can bring the AgentOS server, with which the agent hands jobs to free models.
     accepts_mcp_servers = True
-    # It cannot be told to trust that server, so it may ask for each call. Then a person answers.
-    asks_before_mcp = True
 
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or find_provider_executable("agy")
@@ -123,6 +195,28 @@ class AntigravityACPProvider(AgentProvider):
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return AccountAuthInfo(authenticated=False, auth_type="unknown")
+
+    async def quota_left(self) -> tuple[float, datetime | None] | None:
+        """The share of the quota that is left and when it is renewed. Uses no turn."""
+        if self.executable is None:
+            return None
+        result = await run_provider_command(
+            self.executable, "usage", "--json", profile=EnvProfile.ANTIGRAVITY
+        )
+        try:
+            groups = json.loads(result[1])["command"]["data"]["groups"] if result else []
+            # A group is a family of models. One with something left is enough to work.
+            shares = [
+                min(
+                    ((float(b["remaining_fraction"]), str(b["reset_time"])) for b in g["buckets"]),
+                    default=(0.0, ""),
+                )
+                for g in groups
+            ]
+            share, resets = max(shares)
+            return share, datetime.fromisoformat(resets) if resets else None
+        except (ValueError, KeyError, TypeError):
+            return None
 
     async def get_capability_matrix(self) -> CodingAgentCapabilityMatrix:
         return declared_capabilities("antigravity", available=self.executable is not None)
@@ -192,6 +286,9 @@ class AntigravityACPProvider(AgentProvider):
             owned_paths=owned_list,
             upstream_resolver=config.get("approval_resolver"),
             read_root=cwd,
+            own_servers=frozenset(
+                str(server["name"]) for server in config.get("mcp_servers") or []
+            ),
         )
         agentos_session_id = str(config["agentos_session_id"])
         transport = ACPTransport(
@@ -207,6 +304,7 @@ class AntigravityACPProvider(AgentProvider):
         try:
             await transport.initialize()
             result = await transport.new_session(cwd, config.get("mcp_servers"))
+            await acp_set_effort(transport, result, config.get("effort"))
         except BaseException:
             await transport.close()
             raise
@@ -232,14 +330,7 @@ class AntigravityACPProvider(AgentProvider):
         if provider_session_id not in self._transports:
             raise ACPError("Provider session not found")
         transport, _ = self._transports[provider_session_id]
-        result = await transport.prompt(provider_session_id, message)
-        return ProviderExecutionResult(
-            output=str(result.get("response", result.get("output", ""))) or transport.turn_text(),
-            events=transport.turn_events(),
-            usage=observed_provider_usage("acp-prompt-result", result.get("usage")),
-            turn_status=acp_turn_status(result),
-            exit_code=transport.process.returncode if transport.process is not None else None,
-        )
+        return await acp_run_turn(transport, provider_session_id, message)
 
     async def get_events(self, provider_session_id: str):
         if provider_session_id not in self._transports:

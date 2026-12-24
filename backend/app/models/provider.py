@@ -147,8 +147,8 @@ def _plain_mapping(value: Any) -> dict[str, Any] | None:
 def extract_token_counts(raw: Any) -> TokenCounts | None:
     """Return recognized provider-returned counts, or ``None`` when there are none.
 
-    Codex reports ``{"last": ..., "total": ...}`` where ``last`` is the most recent turn;
-    ``total`` accumulates across the thread and must not be recorded as one turn's usage.
+    Codex reports ``{"last": ..., "total": ...}``. ``total`` accumulates across the thread, and
+    ``last`` is only its latest request to the model. ``of_one_turn`` puts a whole turn there.
     """
     data = _plain_mapping(raw)
     if data is None:
@@ -168,6 +168,31 @@ def extract_token_counts(raw: Any) -> TokenCounts | None:
     return TokenCounts(**found) if found else None
 
 
+_REPORTED = ("last", "total")
+
+
+def of_one_turn(first: Any, final: Any) -> dict[str, Any] | None:
+    """What a turn of Codex used, from its first and its last report.
+
+    A turn can ask the model several times. What the thread had used before is the first total
+    without the first request.
+    """
+    start, end = _plain_mapping(first), _plain_mapping(final)
+    counts = []
+    for report in (start, end):
+        last_request, thread = (extract_token_counts((report or {}).get(k)) for k in _REPORTED)
+        if last_request is None or thread is None:
+            return end  # Another form of report. It is read as it is.
+        counts.append((last_request.model_dump(), thread.model_dump()))
+    (last, total), (_last, whole) = counts
+    used = {
+        name: max(0, whole[name] - (total[name] or 0) + (last[name] or 0))
+        for name in whole
+        if whole[name] is not None
+    }
+    return {"last": used, "total": (end or {}).get("total")}
+
+
 class ProviderUsage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -177,6 +202,23 @@ class ProviderUsage(BaseModel):
     quota_remaining: int | None = Field(default=None, ge=0)
     quota_confidence: QuotaConfidence = QuotaConfidence.UNKNOWN
     quota_status: str = "UNKNOWN"
+
+
+def together(*spent: Any) -> ProviderUsage | None:
+    """The tokens of several answers in one run. ``None`` where nobody reported any."""
+    known = [item for item in spent if isinstance(item, ProviderUsage) and item.tokens is not None]
+    if not known:
+        return next((item for item in spent if isinstance(item, ProviderUsage)), None)
+    sums: dict[str, int] = {}
+    for item in known:
+        assert item.tokens is not None
+        for name, count in item.tokens.model_dump().items():
+            if count is not None:
+                sums[name] = sums.get(name, 0) + count
+    whole = known[-1].model_copy(update={"tokens": TokenCounts(**sums)})
+    if len(known) < len(spent):  # One answer did not say what it cost.
+        return whole.model_copy(update={"quota_status": "TOKEN_USAGE_INCOMPLETE"})
+    return whole
 
 
 def observed_provider_usage(source: str, raw: Any) -> ProviderUsage:
