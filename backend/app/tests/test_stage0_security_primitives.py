@@ -1246,7 +1246,8 @@ class TestSubprocessEnvSanitizer:
         sanitizer = SubprocessEnvSanitizer()
 
         out = sanitizer.sanitize(EnvProfile.CODEX)
-        assert set(out.keys()).issubset(BASE_ALLOWED_KEYS)
+        # And the mark that says "you were started by AgentOS", which is no secret.
+        assert set(out.keys()) - {"AGENTOS_INSIDE_AGENT"} <= set(BASE_ALLOWED_KEYS)
         assert "OPENAI_API_KEY" not in out
         assert "GH_TOKEN" not in out
 

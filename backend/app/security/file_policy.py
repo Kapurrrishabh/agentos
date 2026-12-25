@@ -1208,8 +1208,9 @@ class SafeFilePolicy:
 _STEERS = re.compile(
     r"(?:agents|claude|gemini|copilot-instructions)(?:\.[\w-]+)?\.mdc?|\.?(?:cursor|windsurf)rules|"
     r"conftest\.py|pytest\.ini|tox\.ini|setup\.(?:cfg|py)|noxfile\.py|"
+    r"node_modules|\.?venv|"
     r"makefile|gnumakefile|justfile|cmakelists\.txt|requirements[\w.-]*\.txt|package\.json|(?:site|user)customize\.py|.*\.pth|"
-    r"\.(?:github|gitlab-ci\.yml|gitattributes|gitmodules|mcp\.json|vscode|idea|cursor|claude|"
+    r"\.(?:github|gitlab-ci\.yml|gitattributes|gitignore|gitmodules|mcp\.json|vscode|idea|cursor|claude|"
     r"gemini|copilot|codex|agents?|agentos(?:\.json)?|pre-commit-config\.yaml|husky|envrc)",
 )
 

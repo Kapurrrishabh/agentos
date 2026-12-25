@@ -11,10 +11,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -33,7 +36,14 @@ from app.database.models import (
     ProposalStatus,
     Task,
 )
-from app.orchestration.outcome import Finding, Program, measure, script_of
+from app.orchestration.outcome import (
+    TWICE,
+    Finding,
+    Program,
+    measure,
+    said_twice,
+    script_of,
+)
 from app.orchestration.tree import Tree, tree_of
 from app.paths import resolve_project_state_dir
 from app.security.display import visible
@@ -45,11 +55,12 @@ from app.security.pages import (
     points_outside,
     style_is_quiet,
 )
-from app.security.sandbox import missing_imports
+from app.security.sandbox import has_sandbox, missing_imports
 from app.services.surroundings import python_of
 from app.workspaces.verification import (
     MAX_PROGRAM_SECONDS,
     PROGRAM_SCOPE,
+    SINCE_SCOPE,
     VERSION_SCOPE,
     VerificationCommand,
     VerificationRunner,
@@ -96,11 +107,11 @@ def check_outcome(
         made = {name for item in tree.outcome.programs for name in item.creates}
 
         def read(name: str) -> Path | None:
-            return _plain_file(folder if name in made else working_dir, name)
+            return plain_file(folder if name in made else working_dir, name)
 
         findings = measure(tree.outcome.conditions, read)
         findings += _made_nothing(tree, read)
-        results = {name: _digest(path) for name in sorted(made) if (path := read(name))}
+        results = {name: digest_of(path) for name in sorted(made) if (path := read(name))}
     changed = list(proposal.changed_files_json or [])
     rows = [_record(db, proposal, item, working_dir) for item in findings]
     settings = {".agentos.json", "pyproject.toml"}
@@ -114,7 +125,7 @@ def check_outcome(
     return {**verdict, "results": results}
 
 
-def _plain_file(root: Path, name: str) -> Path | None:
+def plain_file(root: Path, name: str) -> Path | None:
     """The file itself, not one that a link in its path leads to."""
     path = root
     for part in PurePosixPath(name).parts:
@@ -137,6 +148,7 @@ class Tried:
     facts: list[str] = field(default_factory=list)
     texts: dict[str, str] = field(default_factory=dict)
     program: Program | None = None  # The one that has to be repaired.
+    checks: bool = False  # These were the checks of the project, not a program of the plan.
 
 
 def try_programs(
@@ -177,7 +189,7 @@ def try_programs(
     makers = {name: program for program in programs for name in program.creates}
 
     def read(name: str) -> Path | None:
-        return _plain_file(folder, name)
+        return plain_file(folder, name)
 
     mine = [item for item in tree.outcome.conditions if item.file in makers]
     for finding in [*measure(mine, read), *_made_nothing(tree, read)]:
@@ -194,12 +206,155 @@ def try_programs(
         elif path.stat().st_size <= MAX_SHOWN:
             with suppress(OSError, UnicodeDecodeError):
                 tried.texts[name] = path.read_text(encoding="utf-8")
+                if line := said_twice(name, tried.texts[name]):
+                    # A question and no fault: only a reader knows whether it is meant.
+                    tried.facts.append(f'{name}: {TWICE}: "{line[:120]}". Is that meant?')
     return tried
+
+
+# Such an error is about the closed copy and says nothing about the change.
+_NOT_THE_CHANGE = re.compile(
+    r"operation not permitted|permission denied|\b(?:EPERM|EACCES|ENOTFOUND|EAI_AGAIN)\b"
+    r"|no such host|nodename nor servname|network is unreachable|could not resolve"
+    r"|command not found|not a git repository|no tests ran",
+    re.I,
+)
+_MODULE = re.compile(r"[A-Za-z_@][\w@-]{0,80}")
+_MISSING = re.compile(r"no module named '?([\w.]+)|cannot find module '([^'\n]+)'", re.I)
+
+
+def _asks_for_nothing_there(said: str, working_dir: Path, since: str) -> bool | None:
+    """Whether a change imports what does not exist. ``None`` if no module is missing.
+
+    The closed copy cannot reach every package that this Mac has. So a module only counts as a
+    fault if the change itself names it first, and nothing in the project is called like that.
+    """
+    found = _MISSING.search(said)
+    if found is None:
+        return None
+    module = (found[1] or found[2]).strip()
+    changed = changed_since_commit(working_dir, since)
+    texts = [(working_dir / item).read_text(encoding="utf-8", errors="replace") for item in changed]
+    if module.startswith("."):  # A path inside the project. No package of this Mac is meant.
+        return any(module in text for text in texts)
+    name = PurePosixPath(module).stem if "/" in module else module.split(".")[0]
+    if _MODULE.fullmatch(name) is None:
+        return None  # A test printed this. Nothing of it may look like an option to Git.
+    listed = run_git(working_dir, "ls-files", "--cached", "--others", "-z", check=False).stdout
+    paths = [PurePosixPath(item) for item in listed.split("\0") if item]
+    if any(name == path.stem or name in path.parts for path in paths):
+        return False
+    if run_git(working_dir, "grep", "-qwF", "-e", name, since, "--", check=False).returncode == 0:
+        return False
+    return any(re.search(rf"\b{re.escape(name)}\b", text) for text in texts)
+_TESTS = ("unit_tests", "integration_tests")
+
+
+def try_checks(
+    runner: VerificationRunner,
+    project: Project,
+    working_dir: Path,
+    *,
+    since: str,
+    human_actor: str,
+    by: str,
+) -> Tried | None:
+    """Run the project's own checks on a change before a senior spends credit on it.
+
+    No senior has read this code yet, so it runs like a program: after a yes for exactly this
+    version, in the sandbox, in a clone that is thrown away. The checks after the review stay. This
+    proves nothing for them. The change is everything after the commit ``since``. ``None`` if
+    there is nothing to run.
+    """
+    root = Path(project.root_path)
+    # From the project, not from the copy: a change must not choose what checks it.
+    specs = [item for item in runner.discover_commands(root) if item.working_dir is None]
+    # One question before the review is enough. Tests find most, and all checks follow after it.
+    specs = sorted(specs, key=lambda item: item.check_type not in _TESTS)[:1]
+    if not specs or not has_sandbox() or working_dir.resolve() == root.resolve():
+        return None
+    tried = Tried(checks=True)
+    version = version_of(working_dir)
+    for spec in specs:
+        argv = list(spec.argv or shlex.split(spec.command or ""))
+        folder = results_folder(project.id, "checks", create=True)
+        for old in folder.glob(".run-*"):  # Of a run that was killed, not of another window.
+            with suppress(OSError):
+                if time.time() - old.lstat().st_mtime > 3600:
+                    _sweep(old)
+        clone = folder / f".run-{uuid.uuid4().hex}"
+        try:
+            _clone(working_dir, clone)
+            text = f"{by} The tests of the project can run now, so that no senior looks for faults"
+            sys.stdout.write(f"\n{visible(text)} that they find.\n")
+            outcome = runner.run_for_proposal(
+                None,
+                working_dir=working_dir,
+                commands=[
+                    VerificationCommand(
+                        check_type="program",
+                        argv=argv,
+                        timeout_seconds=spec.timeout_seconds,
+                        scopes=[
+                            PROGRAM_SCOPE,
+                            f"{VERSION_SCOPE}{version}",
+                            f"{SINCE_SCOPE}{since}",
+                        ],
+                        runs_in=str(clone),
+                    )
+                ],
+                interactive_tty=True,
+                human_actor=human_actor,
+            )
+        except OSError:
+            return None
+        finally:
+            _sweep(clone)
+        checks = outcome.get("checks")
+        check = checks[0] if isinstance(checks, list) and checks else {}
+        if not check.get("executed"):
+            return Tried(allowed=False, checks=True)
+        shown = visible(" ".join(argv))
+        if check.get("status") == "PASSED":
+            tried.facts.append(f"{shown}: passed")
+            continue
+        said = str(check.get("said") or "").strip()[-MAX_SAID:]
+        its_own = _asks_for_nothing_there(said, working_dir, since)
+        closed = its_own is False or (its_own is None and _NOT_THE_CHANGE.search(said))
+        if closed or check.get("exit_code") is None:
+            # Said, so that nobody takes the silence for a pass, and with the reason.
+            tried.facts.append(
+                f"{shown}: did not get to an end in the closed copy, which has no network and not "
+                f"every package. So it says nothing yet. The end of its output:\n{said[-600:]}"
+            )
+            continue
+        tried.problems.append(f"{shown} failed:\n{said}")
+        return tried
+    return tried if tried.facts else None
+
+
+def _sweep(clone: Path) -> None:
+    """Remove a clone, also if a program took away the rights to do so."""
+    if clone.is_symlink() or not clone.is_dir():
+        clone.unlink(missing_ok=True)
+        return
+    opened = ["/bin/chmod", "-RP", "u+rwx"]  # First, or nothing in a closed folder is reached.
+    for fixed in (opened, ["/usr/bin/chflags", "-RP", "nouchg"], opened):
+        subprocess.run(  # noqa: S603 - fixed programs, no shell, a folder of AgentOS
+            [*fixed, str(clone)], capture_output=True, check=False
+        )
+    for path, folders, _files in os.walk(clone):
+        for name in folders:
+            place = Path(path) / name
+            if not place.is_symlink():
+                with suppress(OSError):
+                    place.chmod(0o700)
+    shutil.rmtree(clone, ignore_errors=True)
 
 
 def _cannot_start(working_dir: Path, program: Program) -> str:
     script, python = script_of(program.argv), python_of(program.argv[0])
-    path = _plain_file(working_dir, script) if script else None
+    path = plain_file(working_dir, script) if script else None
     if path is None or python is None or path.suffix != ".py":
         return ""
     try:
@@ -225,7 +380,7 @@ def version_of(working_dir: Path) -> str:
         if path.is_symlink():
             what = f"link {os.readlink(path)}"
         elif path.is_file():
-            what = f"{path.stat().st_mode & 0o111:o} {_digest(path)}"
+            what = f"{path.stat().st_mode & 0o111:o} {digest_of(path)}"
         else:
             continue  # Taken away. Once that is saved, Git does not name it any more.
         whole.update(f"{name}\0{what}\0".encode())
@@ -292,7 +447,7 @@ def _run_programs(
             break
         finally:
             for old in folder.parent.glob(f".run-{folder.name}-*"):
-                shutil.rmtree(old, ignore_errors=True)
+                _sweep(old)
     return ran
 
 
@@ -512,7 +667,7 @@ def _only_says_something(root: Path, name: str) -> bool:
         return False
     if kind not in _PAGES:
         return kind in _FOR_READERS
-    path = _plain_file(root, name)
+    path = plain_file(root, name)
     try:
         text = path.read_text(encoding="utf-8") if path is not None else None
     except (OSError, UnicodeDecodeError):
@@ -551,6 +706,33 @@ def _not_covered(
     return open_files
 
 
+_CACHES = frozenset("__pycache__ .pytest_cache .ruff_cache .mypy_cache node_modules .venv".split())
+
+
+def changed_since_commit(folder: Path, commit: str) -> list[str]:
+    """All files of a change, for someone who has to allow that the project's tests run with them.
+
+    Also those that are saved already, that Git was told to ignore, and texts, because tests can
+    run what stands in them.
+    """
+    saved = run_git(folder, "diff", "--name-only", "-z", commit, check=False).stdout
+    new = run_git(folder, "ls-files", "--others", "-z", check=False).stdout
+    names = sorted({name for name in f"{saved}\0{new}".split("\0") if name})
+    return [
+        name
+        for name in names
+        if _CACHES.isdisjoint(PurePosixPath(name).parts)
+        and PurePosixPath(name).suffix.lower() not in MEDIA_SUFFIXES
+        and plain_file(folder, name) is not None
+    ]
+
+
+def tracks_secrets(folder: Path) -> bool:
+    """Whether a program in a clone of this folder could read a file that no model may see."""
+    listed = run_git(folder, "ls-files", "-z", check=False).stdout.split("\0")
+    return any(is_sensitive_name(name) for name in listed if name)
+
+
 def shown_with(folder: Path, script: str) -> list[str]:
     """A script and the modules of the same folder that it imports, for someone who looks at it."""
     modules = {
@@ -566,7 +748,7 @@ def _with_imports(scripts: set[str], changed: set[str], working_dir: Path) -> se
     known, todo = set(scripts), list(scripts)
     while todo:
         name = todo.pop()
-        path = _plain_file(working_dir, name)
+        path = plain_file(working_dir, name)
         if path is None or path.suffix != ".py":
             continue
         try:
@@ -669,7 +851,7 @@ def deliver(
     given = []
     for name, digest in sorted(results.items()):
         made = folder / name
-        if not made.is_file() or made.is_symlink() or _digest(made) != digest:
+        if not made.is_file() or made.is_symlink() or digest_of(made) != digest:
             continue
         path, number = PurePosixPath(name), 2
         try:
@@ -679,7 +861,7 @@ def deliver(
                     continue
                 aside = f".{uuid.uuid4().hex}"
                 gives_way = bool(
-                    own and _plain_file(root, name) is not None and _digest(there) in own
+                    own and plain_file(root, name) is not None and digest_of(there) in own
                 )
                 waiting = folder / f".{uuid.uuid4().hex}"
                 _copy(made, waiting)
@@ -748,8 +930,8 @@ def to_look_at(db: Session, change: IntegrationProposal) -> tuple[Path | None, l
     folder = results_folder(project.id, task.id)
     names = []
     for name, digest in sorted(results.items()):
-        path = _plain_file(folder, str(name))
-        if path is not None and _digest(path) == digest:
+        path = plain_file(folder, str(name))
+        if path is not None and digest_of(path) == digest:
             names.append(str(name))
     return folder, names
 
@@ -761,7 +943,7 @@ def pages_of(change: IntegrationProposal, copy: Path) -> list[str]:
     return [
         name
         for name in names
-        if PurePosixPath(name).suffix.lower() in kinds and _plain_file(copy, name) is not None
+        if PurePosixPath(name).suffix.lower() in kinds and plain_file(copy, name) is not None
     ]
 
 
@@ -770,7 +952,7 @@ def open_for_person(folder: Path, name: str) -> bool:
 
     Never something that runs, and nothing that could fetch or send something when it is opened.
     """
-    path = _plain_file(folder, name)
+    path = plain_file(folder, name)
     kind = path.suffix.lower() if path is not None else ""
     if path is None or kind not in _OPENED | _ONLY_SHOWN:
         return False
@@ -815,9 +997,9 @@ def about_result(root: Path, name: str) -> str:
 def _alike(one: Path, other: Path) -> bool:
     if one.stat().st_size != other.stat().st_size:
         return False
-    return _digest(one) == _digest(other)
+    return digest_of(one) == digest_of(other)
 
 
-def _digest(path: Path) -> str:
+def digest_of(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

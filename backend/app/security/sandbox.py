@@ -39,8 +39,12 @@ def has_sandbox() -> bool:
     return os.access(SANDBOX, os.X_OK)
 
 
-def sandboxed(argv: list[str], writable: list[Path]) -> list[str]:
-    """``argv`` inside the sandbox. Without a sandbox on this system it stays as it is."""
+def sandboxed(argv: list[str], writable: list[Path], *, scratch: bool = False) -> list[str]:
+    """``argv`` inside the sandbox. Without a sandbox on this system it stays as it is.
+
+    ``scratch`` is for programs of macOS that insist on the temporary folder of the person: they
+    may use hidden files there and those whose name is nothing but a random number, no others.
+    """
     if not has_sandbox():
         return argv
     own = " ".join(f"(subpath {_quoted(place)})" for place in writable)
@@ -73,12 +77,22 @@ def sandboxed(argv: list[str], writable: list[Path]) -> list[str]:
         "(deny network*)(deny file-link)(deny appleevent-send)(deny lsopen)(deny job-creation)"
         '(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open")'
         ' (literal "/bin/launchctl") (literal "/usr/bin/security"))'
+        f"{_scratch() if scratch else ''}"
         f"(deny file-write* {links})"
         # A child in a session of its own would go on after the program has ended. There are other
         # ways to get one, so a program also has nothing in reach that is still used then.
         "(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))"
     )
     return [SANDBOX, "-p", profile, *argv]
+
+
+def _scratch() -> str:
+    place = re.escape(os.path.realpath(os.confstr(65537) or "/nowhere"))
+    names = " ".join(
+        f'(require-all (regex #"^{place}/{name}$") (vnode-type REGULAR-FILE))'
+        for name in ("[0-9A-F-]+", "[.][^/]*")
+    )
+    return f"(allow file-read* file-write* {names})"
 
 
 _SYSTEM = (

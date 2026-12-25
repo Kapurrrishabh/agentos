@@ -1093,9 +1093,9 @@ def test_db_upgrade_creates_verified_snapshot_and_rollback_restores_prior_revisi
     assert len(backups) == 1
     assert (backups[0].stat().st_mode & 0o777) == 0o600
 
-    # Confirm upgraded to e2b7a9c4d815 (head).
+    # Confirm upgraded to f3c8a1d5b926 (head).
     con = sqlite3.connect(f"file:{paths.database_path}?mode=ro", uri=True)
-    assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "e2b7a9c4d815"
+    assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "f3c8a1d5b926"
     con.close()
 
     # Roll back via DatabaseBackupService.restore().

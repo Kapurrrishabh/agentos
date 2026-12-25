@@ -78,6 +78,14 @@ def make_event(
     )
 
 
+def task_moved(project_id: str, task_id: str, status: str) -> MemoryOutbox | None:
+    """The event for a step whose state was written without its object, as ``alone.py`` does."""
+    if status not in _TASK_STATES:
+        return None
+    key = f"task:{task_id}:{status}:{new_uuid()[:8]}"
+    return make_event(project_id, TASK_CHANGED, "task", task_id, key, state=status)
+
+
 def _changed(row: object, name: str) -> bool:
     return inspect(row).attrs[name].history.has_changes()
 

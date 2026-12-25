@@ -217,7 +217,8 @@ async def test_scheduler_stops_when_failed_dependency_blocks_remaining_tasks(tmp
     db.refresh(parent)
     db.refresh(child)
     assert parent.status == TaskStatus.FAILED.value
-    assert child.status == TaskStatus.PLANNED.value
+    assert child.status == TaskStatus.BLOCKED.value
+    assert "provider failure" in str(child.error_message), "with the reason of the failure"
 
 
 def test_project_graph_cycle_is_detected(tmp_path):

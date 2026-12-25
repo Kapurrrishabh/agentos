@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.liveness import is_owner_alive
+from app.core.owners import RUNS, close_dead_sessions, owner_of
 from app.core.task_state import transition_task
 from app.database.models import (
     Agent,
@@ -150,23 +151,15 @@ class WorkforceManager:
         return agent
 
     def _ensure_provider(self, provider_type: str) -> Provider:
-        prov = (
-            self.db.query(Provider)
-            .filter(Provider.provider_type == provider_type)
-            .first()
-        )
-        if prov is None:
-            prov = Provider(
-                provider_type=provider_type,
-                display_name=provider_type.replace("_", " ").title(),
-                health_status="UNKNOWN",
-                authentication_status="UNKNOWN",
-                enabled=True,
-            )
-            self.db.add(prov)
-            self.db.commit()
-            self.db.refresh(prov)
-        return prov
+        from app.core.provider_rows import db_get_or_create_provider
+
+        row = db_get_or_create_provider(
+            self.db, provider_type=provider_type,
+            display_name=provider_type.replace("_", " ").title(), health_status="UNKNOWN",
+            authentication_status="UNKNOWN", capabilities_json={},
+        )  # fmt: skip
+        self.db.commit()
+        return row
 
     def _audit(self, action: str, worker_id: str, metadata: dict[str, object]) -> None:
         self.db.add(
@@ -497,20 +490,12 @@ class WorkforceManager:
                 session.closed_at = _utc_now()
         if orphans:
             self.db.commit()
+        close_dead_sessions(self.db)
         return orphans
 
     def _has_live_owner(self, task: Task) -> bool:
         """Another AgentOS window may be running this task right now; leave that one alone."""
-        started = (
-            self.db.query(TaskCheckpoint)
-            .filter(
-                TaskCheckpoint.task_id == task.id,
-                TaskCheckpoint.checkpoint_type.in_(("started", "coding_run_started")),
-            )
-            .order_by(TaskCheckpoint.created_at.desc())
-            .first()
-        )
-        return started is not None and is_owner_alive((started.payload_json or {}).get("owner"))
+        return is_owner_alive(owner_of(self.db, task.id, RUNS))
 
     def list_workers(self, *, project_id: str | None = None) -> list[WorkerRecord]:
         items = list(self._workers.values())

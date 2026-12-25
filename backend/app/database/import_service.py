@@ -43,6 +43,7 @@ REVISION_ORDER: tuple[str, ...] = (
     "b8c6d3e5f709",
     "c9d7e4f6a810",
     "e2b7a9c4d815",
+    "f3c8a1d5b926",
 )
 
 KNOWN_ALEMBIC_REVISIONS: frozenset[str] = frozenset(REVISION_ORDER)
@@ -130,6 +131,7 @@ REVISION_SCHEMA_DELTAS: dict[str, tuple[tuple[str, ...], dict[str, frozenset[str
             "memory_outbox": frozenset({"event_key", "sequence"}),
         },
     ),
+    "f3c8a1d5b926": (("lessons",), {}),
 }
 
 

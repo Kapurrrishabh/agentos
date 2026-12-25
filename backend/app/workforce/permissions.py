@@ -45,6 +45,8 @@ _ALWAYS_APPROVAL_ACTIONS = frozenset(
     {
         "protected_branch_merge",
         "integration_apply",
+        "file_move",
+        "show_photo",  # Something of the person itself, not only what a task has made.
         "credential_ops",
         "secret_access",
         "paid_api_call",
@@ -882,6 +884,10 @@ class PermissionGuard:
                 reason_code="CONFIRMATION_REQUIRED",
             )
         # AUTO_EDIT: allow scoped workspace edits within owned paths; still confirm shell_exec.
+        if action == "show_picture":
+            return PermissionCheckResult(
+                allowed=True, reason="Only what AgentOS made in this task, to an allowed model."
+            )
         if action in {"file_write", "patch_apply"} and actor_kind != "inference_worker":
             return PermissionCheckResult(
                 allowed=True,

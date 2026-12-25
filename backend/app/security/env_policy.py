@@ -87,8 +87,13 @@ _PROFILE_ALLOWLISTS: dict[EnvProfile, frozenset[str]] = {
     EnvProfile.VERIFICATION: BASE_ALLOWED_KEYS | frozenset({"PYTHONDONTWRITEBYTECODE"}),
 }
 
+# Seen by the commands that only a person may give, such as ``agentos files``.
+INSIDE_AN_AGENT = "AGENTOS_INSIDE_AGENT"
 _PROFILE_DEFAULTS: dict[EnvProfile, dict[str, str]] = {
-    EnvProfile.VERIFICATION: {"PYTHONDONTWRITEBYTECODE": "1"},
+    EnvProfile.CODEX: {INSIDE_AN_AGENT: "1"},
+    EnvProfile.ANTIGRAVITY: {INSIDE_AN_AGENT: "1"},
+    EnvProfile.COPILOT: {INSIDE_AN_AGENT: "1"},
+    EnvProfile.VERIFICATION: {"PYTHONDONTWRITEBYTECODE": "1", INSIDE_AN_AGENT: "1"},
 }
 
 

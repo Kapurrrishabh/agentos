@@ -1,5 +1,77 @@
 # Project State
 
+# Current state (AgentOS - Coder, 2026-12-25, 06:35)
+
+- **Installed:** `ac09cc8b05010118` (25 December, 06:30), run `g21a`: 4,287 passed, 2 skipped, 0 failed; clean install, upgrade, ruff, pip check and pip-audit fine; database intact (46 tasks), schema `f3c8a1d5b926`. Way back: `~/agentos-live/backups/version-night-c897e242`, `agentos-before-g21a-20261225.db`.
+- **New in it:** a length belongs to the text that it is about, and what is not measured stands on the screen (F-384). Two versions were refused by the acceptance reviewer. For the third they asked for no further look, only for my own comparison with their requests: 49 of 52 as they wanted, two more named as not measured, one difference from a made-up answer in their script. One real run is right (`y1-len1`).
+- **Before it:** `c897e2422f8d92f7` at 06:09, run `g20e`: 4,241 passed; security accepted it. A clear "do not use orders.csv" keeps a file here at every door (F-378, E-22), F-380, F-382.
+- **Before that in the same night:** `8d29f5b4133024de` at 04:07 (run `g19c`: 4,070 passed), `81fb1b1db6ca020f` at 02:37 (run `g18f`: 3,997 passed), `d5076ddc36836b88` at 00:19 (run `g17a`: 3,622 passed).
+- **Branch, HEAD:** `main`, `1a5a637`. Nothing since then is committed; the owner wants commit and push when the product is ready.
+- **Built in this night:** Phase 5 on the owner's decision (`docs/PHASE_5_DECISIONS.md`): pictures (`core/pictures.py`, `services/pictures.py`), photos of a request (`services/photos.py`), browser (`core/page_view.py`, `services/pages.py`, `research/browsing.py`), moving files (`services/file_moves.py`, `tui/files.py`). No table, package or download added. Boundaries 4 to 6 in `PRODUCTION_ARCHITECTURE.md`.
+- **Internal reviews (never Codex):** architecture look before building; security five looks, acceptance six looks. Final: pictures, photos, browser and moving files ACCEPTED by security; acceptance accepted after J1 and J2 with their tests. Evidence: `/private/tmp/claude-501/s/176661091874/scratchpad/review-p4/` (temporary).
+- **Open:** criterion 10 for pictures (8 of 10 broken ones found, at most 2 false alarms): needs a model that the owner allows, then `~/agentos-live/tools/quality/see.py`. `several_results` (E-20) and `find_lost_rules` (E-17) stay off.
+- **Running:** `night3.sh` (see below), `caffeinate` until 07:20.
+- **New in `8d29f5b4`:** the words of a page are compared with the facts (F-372 to F-376, E-21). The first version was refused by both reviewers, and a replay with a real model confirmed it: a missing address was found in 0 of 3 looks. With the new question 3 of 3 (9 of 9 with its variants). The final wording itself is replayed after 05:30, when free quota is back.
+- **Night measurement without a result:** the free models had no quota, so eight real runs say nothing about E-20 (F-385). `night3.sh` now asks Cloudflare every 20 minutes and then measures with free models only: the replay of page words, E-23, E-18, E-17.
+- **Next piece:** F-379, who may read a file that the person names. Design after the architecture look: `docs/WHO_MAY_READ_A_FILE.md`. Nothing of it is built.
+- **Correction:** the three flyer runs cost 10,818, 10,366 and 9,591 senior tokens in all (single runs, no saving shown). In the third one no second free model had quota, so its record without false alarms proves nothing.
+- **Next:** results of the night, criteria 5 to 7 of phase 1 when the Gemini quota is back (about 13:30), blind judge.
+
+---
+
+## Current state (2026-12-24, 23:05)
+
+- **Installed at 23:02:** source fingerprint `fa1664fbfec16f96` (run `g16b`): 3,470 tests passed, 2 skipped, 0 failed; lint, dependency check and audit clean; clean install and upgrade exit 0. Schema unchanged, database intact. Way back: `~/agentos-live/backups/version-night-d1b81f19`, `agentos-before-g16b-20261224.db`. Pinned copy: `~/agentos-live/versions/fa1664fb`.
+- **Phases 3 and 4:** acceptance, two looks: accepted with conditions, twice; all conditions (P1 to P8, N1 to N3) are repaired with tests. Security: accepted, its condition is met. Gate 4 **met**. Gate 3 met for the simulated cases; "no limit is exceeded" holds within one window. Open: real wordings of refusals are not recorded yet.
+- **In work (copy `dev/p4`):** F-350, several results in one request become parts without a plan (E-20, switched off): 24 of 24 requests right, 16 fresh ones are being measured. F-351, no private content in the prompt of an API model at senior level: built, tested.
+- **Next exact task:** finish E-20 and F-351, then the runs for criteria 5 to 7 of phase 1.
+- **Not committed:** everything since `1a5a637`.
+
+## Current state (2026-12-24, 22:40)
+
+- **Installed at 22:29:** source fingerprint `d1b81f199395c3df` (run `g15h`): 3,331 tests passed, 2 skipped (opt-in live tests), 0 failed; lint, dependency check and audit clean; clean install and upgrade exit 0. Schema unchanged (`f3c8a1d5b926`), database intact, 46 tasks as before. Way back: `~/agentos-live/backups/version-evening-0326de8f`, `agentos-before-g15h-20261224.db`. Pinned copy: `~/agentos-live/versions/d1b81f19`. Two real runs with it: `x2-t1a`, `x6-t1a`, all certain checks passed.
+- **Phase 1 (quality intelligence):** acceptance, four looks: rejected, rejected, accepted with conditions, accepted with conditions, **may be installed**. Repaired after that: R2, R3, R4, Q3. Open: criteria 5 to 7 (runs old against new), F-350. Security, six looks: the last one **ACCEPTED** with one condition, which is met.
+- **Private files (F-342 to F-344, F-349):** what sounds private could reach free models through ten doors, in the installed versions before as well. One check for all of them now: `services/private_files.py`, `test_private_files.py`. Each rule was taken out once in a copy, and a test failed each time.
+- **E-16 (no plan for a single text):** accepted after a repair (F-346). Senior quota −56% on four small texts, two runs each. Blind judge proven with 79 solutions: 66 of 66 planted faults, no false alarm in 34 right ones.
+- **Phases 3 and 4:** in the working tree since 22:38, full check `g16a` running. Security: accepted, condition met. Acceptance: accepted with conditions (P1 to P8), all repaired, second look under way.
+- **Measured at night, when free quotas are back:** `~/agentos-live/tools/quality/night.sh` (E-17, E-18, and what the last look of the old and the new version finds in 36 known solutions).
+- **Quotas:** Codex 84%, Antigravity 2% until 30 December, Copilot used up until 1 January 2027. Free: Groq used up for today, Cloudflare until 05:30, Gemini until about 13:30 on 25 December.
+- **Next exact task:** result of `g16a` and the second look, then install; F-351 is built in a copy; then the runs for criteria 5 to 7.
+- **Not committed:** everything since `1a5a637`. Commit and push wait until the product is ready (the owner's decision).
+
+## Current state (2026-12-24, 20:40)
+
+- **Installed:** source fingerprint `0326de8f31f75cbf` (run `g14c`): 2,928 tests passed, 2 skipped, 0 failed; lint, dependency check and audit clean; clean install and upgrade exit 0. Database schema unchanged (`f3c8a1d5b926`), intact. Installed on the owner's standing permission of 24 December ("installing new version is ok always but commit and push will be done when product is redy"). Way back: `~/agentos-live/backups/version-evening-3a1f052a`, `agentos-before-g14c-20261224.db`.
+- **The owner's three fixes (F-320, F-321, F-322):** done. First look: security accepted with conditions, acceptance rejected F-321 and F-322 with nine serious findings, reproduced with real processes. All repaired; second look: acceptance **ACCEPTED**, security accepted with one condition, both follow-ups repaired with tests. New: `core/alone.py`, `core/dependents.py`, `core/owners.py`, `core/switched_off.py`, `routing/switches.py`; tests `test_dependents.py`, `test_one_owner.py`, `test_switched_off.py`, `test_two_windows.py` (real windows in processes of their own).
+- **F-335:** a key over several lines in a draft could go to a free model in pieces. In all versions before this one. Repaired in the installed version.
+- **Phase 1:** built in a separate copy. Security: accepted with conditions, repaired. Acceptance: **REJECTED** (24 December, 20:35): the hidden checks of the ten cases accepted wrong results and refused right ones, and the display called things "right" that nobody had proven. Yardstick rebuilt: programs check only what they can decide, a blind judge decides about meaning (19 of 19 planted faults found, no false alarm in 30 right solutions). The rework of the display is under way.
+- **Phases 3, 4 and 6:** built in a second copy, not reviewed yet.
+- **Not committed:** everything since `1a5a637`. Commit and push wait until the product is ready (the owner's decision).
+
+## Current state (2026-12-24, evening)
+
+The owner has given a roadmap for AgentOS 2.0: `docs/ROADMAP_2_0.md`, open items at the end of `PLAN_OF_ACTIONS.md` (M0 to M5). It keeps the review by a senior, so 11.17 and 12.7 are closed.
+
+- **Git:** branch `main`, HEAD `1a5a637`. Phase 12, the lessons and the roadmap are uncommitted and wait for the owner's approval. `docs/benchmark/` belongs to another session of the owner: never add or change it.
+- **New:** `services/lessons.py`, table `lessons` (migration `f3c8a1d5b926`), `_note_correction` and `_correction` in `services/coding_run_service.py`, `learn_from_corrections` in `services/delegated_step_service.py`, `LESSONS.md` in the project memory, `agentos memory lessons`, tests in `tests/test_lessons.py`. Results: `docs/AGENTOS_LEARNING_MEMORY.md`.
+- **Repaired, also in the version installed at midday:** a key on a line of its own could reach a free model (F-314), "at least 30 seconds" was measured as "at most" (F-329).
+- **Reviews (internal, never Codex):** security, five looks: refused, accepted with conditions, accepted, accepted with conditions, accepted. It also looked at the four changes of midday that nobody had reviewed. Acceptance, three looks: refused, refused, accepted with conditions; the conditions are repaired with tests, and the reviewer asked for no further look if the repairs stay small. The architecture auditor compared the roadmap with the code.
+- **Evidence:** run `g13b`, 24 December, wheel sha256 `e18841fe8c3c925e...`, source fingerprint `3a1f052a2e3af1a3` (in `backend`: `find app -name "*.py" | sort | xargs shasum | shasum | cut -c1-16`). Full suite against the installed wheel in a clean environment: 2,828 passed, 2 skipped (opt-in live tests), 0 failed. `ruff`, `pip check`, `pip-audit` for both lock files: no findings. Clean installation and upgrade ended with 0. **Installed** in `~/.agentos-venv` on 24 December, 18:51, with the owner's yes: code identical to the tested one, `agentos db upgrade` to `f3c8a1d5b926`, 2 projects, 46 tasks, 13 credentials entries and 67 audit entries as before, integrity ok, `agentos doctor`: no problems (notes: 205 older items with wide permissions inside a private folder; little free memory). Way back: `~/agentos-live/backups/agentos-before-lessons-20261224.db` and `version-midday-4fc0a01c/`. Two real tasks with the installed version ended well (`w1-installed3`); in the second, no free model was there to learn, and the correction waits as intended.
+- **Not yet seen in a whole real run:** sending a table with missing files back once a senior had to correct one, and trying again to learn at the next step. All free quotas of the day were used up (Gemini 500, Groq 100, Cloudflare).
+- **Quotas:** Codex about 86%, Antigravity 2% until 30 December, Copilot used up until 1 January 2027.
+- **Next exact task:** the owner's OK for commit and push; then phase 1 of the roadmap: a record for each check (M1.1) and ten harder cases (M1.2). Summary of all improvements for the owner: `docs/IMPROVEMENTS_SO_FAR.md`.
+
+## Current state (2026-12-24, midday)
+
+Phase 12 of `PLAN_OF_ACTIONS.md` ("better and cheaper") is built. Reasons, results and open points: `docs/IMPROVEMENT_REPORT.md`.
+
+- **Git:** branch `main`, HEAD `1a5a637`, pushed on 2026-12-24 with the owner's approval. Phase 12 is uncommitted and waits for a new approval. `docs/benchmark/` belongs to another session of the owner: never add or change it.
+- **New:** `services/earlier.py`; `_claims`, `_second_opinion`, `last_look` in `services/tree_work.py`; `_first_checks`, `_last_look` in `services/coding_run_service.py`; `try_checks` in `services/outcomes.py`; `_LEAN` in the Codex adapter; `quota_units`; tests in `tests/test_better_and_cheaper.py`.
+- **Reviews (internal, never Codex):** security, four looks: refused, accepted with conditions, refused (one critical fault), accepted with conditions. Acceptance, three looks: refused, refused, accepted with conditions. All conditions are repaired with tests. Four small changes after the last looks were not reviewed again: speaking times (the last condition), results of programs left out of the sentence check, no raw edits in the live view, no early tests while a part is missing.
+- **Evidence:** run `g12c`, 24 December 12:01, wheel sha256 `4fc0a01c7e478632...`, source fingerprint `c16cd7b4495e47f3` (in `backend`: `find app -name "*.py" | sort | xargs shasum | shasum | cut -c1-16`). Full suite against the installed wheel: 2,706 passed, 2 skipped (opt-in live tests), 0 failed. `ruff`, `pip check`, `pip-audit` for both lock files: no findings. Clean installation and upgrade ended with 0. This version is installed in `~/.agentos-venv`; `agentos doctor` reports no problems. One real task with the installed program: `w1-installed2`, 4,341 senior tokens.
+- **Quotas:** Codex about 88%, Antigravity 2% until 30 December, Copilot used up until 1 January 2027. The free daily quota at Groq and Cloudflare was used up by the real runs of 24 December.
+- **Next exact task:** owner's OK for commit and push; owner's decision about 12.7 (senior reviews only when needed); then 12.8, the memory of lessons.
+
 ## Current state (2026-12-24, night)
 
 A summary for the owner is in `docs/K_TREE_REPORT.md` and `CURRENT_STATE.md`, the plan in `PLAN_OF_ACTIONS.md` (Phase 11), all defects in `FIXES_TO_PERFORM.md` (F-1 to F-281).

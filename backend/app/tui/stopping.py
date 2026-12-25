@@ -17,17 +17,22 @@ class _Stop:
     def __init__(self, previous: Any) -> None:
         self.previous = previous
         self.at: float | None = None
+        self.quiet_until = 0.0
         self.task: asyncio.Task[Any] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.blocking = False  # A project's check runs, and nothing else can until it is over.
 
     def stop(self) -> None:
         if self.task is not None and self.loop is not None and self.at is None:
+            if time.monotonic() < self.quiet_until:
+                return
             self.at = time.monotonic()
             self.loop.call_soon_threadsafe(self.task.cancel)
 
     def __call__(self, signum: int, frame: Any) -> None:
         now = time.monotonic()
+        if now < self.quiet_until:
+            return  # Still the press that skipped something.
         if self.task is not None and self.loop is not None and not self.task.done():
             if self.at is None and self.blocking:
                 self.at = now
@@ -55,6 +60,12 @@ def stop_the_run() -> None:
 def is_stopping() -> bool:
     """Whether the person stopped the run. An agent may still ask something until it has ended."""
     return _current is not None and _current.at is not None
+
+
+def go_on() -> None:
+    """The last Ctrl+C only skipped something small. The next one has to stop the run again."""
+    if _current is not None and _current.at is not None:
+        _current.quiet_until, _current.at = _current.at + SAME_PRESS, None
 
 
 def now_blocking() -> None:

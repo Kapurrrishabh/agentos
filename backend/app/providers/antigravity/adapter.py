@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +132,16 @@ def _build_acp_permission_resolver(
     return _resolver
 
 
+_LATEST = datetime.max.replace(tzinfo=UTC)
+
+
+def _when(text: object) -> datetime | None:
+    if not text:
+        return None
+    at = datetime.fromisoformat(str(text))
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
 class AntigravityACPProvider(AgentProvider):
     # A run can bring the AgentOS server, with which the agent hands jobs to free models.
     accepts_mcp_servers = True
@@ -206,15 +216,19 @@ class AntigravityACPProvider(AgentProvider):
         try:
             groups = json.loads(result[1])["command"]["data"]["groups"] if result else []
             # A group is a family of models. One with something left is enough to work.
-            shares = [
-                min(
-                    ((float(b["remaining_fraction"]), str(b["reset_time"])) for b in g["buckets"]),
-                    default=(0.0, ""),
-                )
-                for g in groups
-            ]
-            share, resets = max(shares)
-            return share, datetime.fromisoformat(resets) if resets else None
+            shares = []
+            for buckets in (group["buckets"] for group in groups):
+                if not buckets:
+                    continue  # One without any says nothing. That is not "used up".
+                told = [(float(b["remaining_fraction"]), _when(b["reset_time"])) for b in buckets]
+                empty = [item for item in told if item[0] < 0.02]
+                # It can work again when the last of the empty ones is renewed.
+                shares.append(max(empty, key=lambda i: i[1] or _LATEST) if empty else min(
+                    told, key=lambda item: (item[0], item[1] or _LATEST)))
+            best = max(share for share, _resets in shares)
+            # If all families are used up, the first one that is renewed is enough.
+            resets = [when or _LATEST for share, when in shares if share == best]
+            return best, first if (first := min(resets)) is not _LATEST else None
         except (ValueError, KeyError, TypeError):
             return None
 

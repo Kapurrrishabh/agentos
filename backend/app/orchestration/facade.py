@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.orchestration.context_packager import SeniorContextPackage, SeniorContextPackager
 from app.orchestration.optimizer import ResourceOptimizer
@@ -16,9 +16,7 @@ from app.orchestration.roles import (
     IntelligentTaskAllocator,
     TaskClassification,
 )
-from app.research.engine import ResearchEngine
 from app.research.schemas import ResearchBrief, ResearchType, SearchQuery, SearchResponse
-from app.research.search import WebSearchService
 from app.tools.broker import ToolBroker
 from app.tools.schemas import (
     ToolCallContext,
@@ -27,6 +25,10 @@ from app.tools.schemas import (
     ToolSpec,
     ToolUsageSummary,
 )
+
+if TYPE_CHECKING:  # Research needs this package itself, so whoever imports it first gets stuck.
+    from app.research.engine import ResearchEngine
+    from app.research.search import WebSearchService
 
 
 class Phase3ServiceFacade:

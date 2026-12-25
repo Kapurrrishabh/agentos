@@ -21,6 +21,9 @@ Change it with `/permission <mode>`. AgentOS asks before keeping a setting that 
 - Inference workers only read, through the same file rules. They cannot choose a web address, and what comes from the web is marked as data.
 - A coding agent gets its own variables, never your keys for other providers.
 - AgentOS does not run Git hooks from your repository.
+- Moving files outside a project (`agentos files`) always asks, after the whole list. Only a person at a terminal can say yes, and an agent that AgentOS started is refused.
+- A picture goes only to a model at Groq or Cloudflare that you allowed. What can show your own photos needs your yes each time.
+- The browser that AgentOS opens has no network, no account and no memory. It is closed after one page.
 
 ## What this is not
 

@@ -2,7 +2,8 @@ import asyncio
 import os
 import re
 import shlex
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -11,7 +12,9 @@ from rich.text import Text
 from sqlalchemy.orm import Session
 
 from app.core.dag_scheduler import DAGScheduler
+from app.core.dependents import step_name
 from app.core.provider_registry import ProviderRegistry
+from app.core.switched_off import how_to_switch_on, is_off, switched_off
 from app.credentials import (
     ConnectionState,
     CredentialManager,
@@ -28,6 +31,7 @@ from app.database.models import (
     Approval,
     GraphSyncState,
     IntegrationProposal,
+    Lesson,
     MemoryOutbox,
     MemoryProposal,
     Project,
@@ -56,6 +60,7 @@ from app.diagnostics import run_checks
 from app.inference.base import InferenceError
 from app.inference.capability_probe import (
     PROBE_CAPABILITIES,
+    ProbeCapability,
     ProbeRecord,
     probe_capability,
 )
@@ -67,6 +72,7 @@ from app.inference.discovery import (
 from app.inference.free_models import (
     APPROVAL_DAYS,
     HOSTED_PROVIDERS,
+    SEES_PICTURES,
     approve_models,
     approve_search,
     senior_models,
@@ -80,6 +86,7 @@ from app.inference.schemas.capability import (
     PrivacyPolicy,
     RoutingMode,
 )
+from app.inference.schemas.model import ModelProfileInfo
 from app.inference.schemas.request import ChatMessage, RoutingRequirement
 from app.inference.schemas.response import InferenceResponse
 from app.inference.usage_tracker import UsageTracker
@@ -99,15 +106,19 @@ from app.observability.performance import Performance, compare, measure
 from app.paths import DatabaseConfigError, resolve_database_url, resolve_project_state_dir
 from app.providers.discovery import discover_providers
 from app.research.access import SEARCH_PROVIDERS
+from app.routing.quota import about_quota, quota_of
+from app.routing.switches import UnknownProviderError, at_work, switch
 from app.security.plain_error import plain_error
 from app.security.policy_service import PolicyService
 from app.security.redaction import SecretRedactor
+from app.services import lessons
 from app.services.approval_service import ApprovalService
 from app.services.correction import reopen_for_correction
 from app.services.id_lookup import IdLookupError, resolve_record, short_id
 from app.services.message_service import MessageService
 from app.services.mock_run import rehearse
 from app.services.project_service import canonical_project_root, ensure_project, find_project
+from app.services.quality import NOT_ALL, in_short, indented, one_by_one, quality_of
 from app.services.review_state import review_notice
 from app.services.workspace_service import WorkspaceService
 from app.tui.prompt import TerminalPromptDriver
@@ -147,6 +158,7 @@ verification_approvals_app = typer.Typer(
 db_app = typer.Typer(help="Canonical database inspection and explicit legacy import")
 state_app = typer.Typer(help="External project runtime state and explicit legacy migration")
 policy_app = typer.Typer(help="Durable AgentOS security policy inspection and updates")
+files_app = typer.Typer(help="Sort or rename files in a folder of yours, and bring them back")
 app.add_typer(providers_app, name="providers")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(tasks_app, name="tasks")
@@ -166,6 +178,7 @@ app.add_typer(verification_approvals_app, name="verification-approvals")
 app.add_typer(db_app, name="db")
 app.add_typer(state_app, name="state")
 app.add_typer(policy_app, name="policy")
+app.add_typer(files_app, name="files")
 
 console = make_console()
 
@@ -536,6 +549,8 @@ def policy_show() -> None:
     )
     table.add_row("allow_paid_api", str(cfg.allow_paid_api))
     table.add_row("permission_mode", cfg.permission_mode)
+    table.add_row("show_pictures", str(cfg.show_pictures and warn is None))
+    table.add_row("open_pages", str(cfg.open_pages and warn is None))
     table.add_row("verification_default_deny", str(cfg.verification_default_deny))
     table.add_row("require_shell_approval", f"{cfg.require_shell_approval} (immutable Stage 0)")
     table.add_row(
@@ -561,6 +576,20 @@ def policy_set(
             help="What each API model at senior level may use in 24 hours (10000 to 10000000).",
         ),
     ] = None,
+    show_pictures: Annotated[
+        bool | None,
+        typer.Option(
+            "--show-pictures/--no-show-pictures",
+            help="Whether an allowed free model may look at pictures that a task made.",
+        ),
+    ] = None,
+    open_pages: Annotated[
+        bool | None,
+        typer.Option(
+            "--open-pages/--no-open-pages",
+            help="Whether AgentOS opens pages in an invisible browser, if Chrome is installed.",
+        ),
+    ] = None,
     confirm: Annotated[
         bool,
         typer.Option("--confirm", help="Confirm authority-widening policy changes."),
@@ -578,7 +607,10 @@ def policy_set(
     from app.tui.prompt import TerminalPromptDriver
 
     svc = PolicyService()
-    current, _warn = svc.load_with_status()
+    current, damaged = svc.load_with_status()
+    if damaged:
+        # Nobody knows what was switched off, so it stays off until a person says otherwise.
+        current = current.model_copy(update={"show_pictures": False, "open_pages": False})
     updates: dict[str, object] = {}
     if permission_mode is not None:
         updates["permission_mode"] = permission_mode.upper()
@@ -586,6 +618,10 @@ def policy_set(
         updates["routing_mode"] = routing_mode.upper()
     if senior_daily_tokens is not None:
         updates["senior_daily_tokens"] = senior_daily_tokens
+    if show_pictures is not None:
+        updates["show_pictures"] = show_pictures
+    if open_pages is not None:
+        updates["open_pages"] = open_pages
 
     try:
         proposed = PolicyConfig.model_validate({**current.model_dump(), **updates})
@@ -600,7 +636,8 @@ def policy_set(
             f"Widen security policy (permission={proposed.permission_mode}, "
             f"routing={proposed.routing_mode}, shell_approval={proposed.require_shell_approval}, "
             f"protected_approval={proposed.require_protected_action_approval}, "
-            f"senior_daily_tokens={proposed.senior_daily_tokens})?"
+            f"senior_daily_tokens={proposed.senior_daily_tokens}, "
+            f"show_pictures={proposed.show_pictures}, open_pages={proposed.open_pages})?"
         )
         if not confirmed:
             console.print(
@@ -618,9 +655,67 @@ def policy_set(
     _say(
         f"Policy updated: permission {result.policy.permission_mode}, "
         f"routing {result.policy.routing_mode}, "
-        f"{result.policy.senior_daily_tokens:,} tokens a day for each API model at senior level",
+        f"{result.policy.senior_daily_tokens:,} tokens a day for each API model at senior level, "
+        f"pictures {'may be shown' if result.policy.show_pictures else 'are never shown'}, "
+        f"pages {'may be opened' if result.policy.open_pages else 'are never opened'}",
         style="green",
     )
+
+
+def _files(what: str, folder: str, **options: Any) -> None:
+    from app.security.policy_service import PolicyService
+    from app.services.file_moves import FileMoveError
+    from app.tui import files
+    from app.tui.commands import UsageError
+    from app.workforce.permissions import PermissionGuard, PermissionMode
+
+    guard = PermissionGuard(PermissionMode(PolicyService().load().permission_mode))
+    try:
+        if what == "undo":
+            files.undo(db(), folder, guard, _say)
+        else:
+            files.move_files(db(), what, folder, guard, _say, **options)
+    except (FileMoveError, UsageError) as exc:
+        _fail(str(exc))
+
+
+@files_app.command("sort")
+def files_sort(
+    folder: str = typer.Argument(..., help="For example ~/Downloads"),
+    by: str = typer.Option("kind", "--by", help="kind, month or year"),
+    only: str = typer.Option("", "--only", help="Only these, for example '*.pdf,*.docx'"),
+    other: bool = typer.Option(False, "--other", help='Put unknown kinds into a folder "Other"'),
+) -> None:
+    """Put the files of a folder into folders in it. Shows the whole list and asks first."""
+    _files("sort", folder, by=by, only=only, other=other)
+
+
+@files_app.command("rename")
+def files_rename(
+    folder: str = typer.Argument(..., help="For example ~/Pictures/Trip"),
+    to: str = typer.Option(..., "--to", help="New name: {n} number, {date} day, {name} old name"),
+    only: str = typer.Option("", "--only", help="Only these, for example '*.jpg'"),
+) -> None:
+    """Give the files of a folder new names. The ending stays. Shows the list and asks first."""
+    _files("rename", folder, to=to, only=only)
+
+
+@files_app.command("aside")
+def files_aside(
+    folder: str = typer.Argument(..., help="For example ~/Downloads"),
+    only: str = typer.Option(..., "--only", help="Which files, for example '*.dmg'"),
+    days: int = typer.Option(0, "--days", min=0, help="Only files older than this many days"),
+) -> None:
+    """Put files into a folder "To delete" that you empty yourself. AgentOS deletes nothing."""
+    _files("aside", folder, only=only, days=days)
+
+
+@files_app.command("undo")
+def files_undo(
+    folder: str = typer.Argument("", help="Only the last run in this folder"),
+) -> None:
+    """Bring back what the last run has moved or renamed, or finish one that was stopped."""
+    _files("undo", folder)
 
 
 def _terminal() -> AgentOSTerminal:
@@ -800,15 +895,28 @@ def providers_discover() -> None:
 
 
 @providers_app.command("usage")
-def providers_usage(provider: str | None = None) -> None:
-    """Explain what is known about remaining quota."""
-    if provider:
-        console.print(f"[yellow]{provider}: quota information unavailable[/yellow]")
-        return
-    console.print(
-        "[yellow]Quota information unavailable[/yellow]: "
-        "no verified remaining-subscription source is configured."
-    )
+def providers_usage(
+    provider: str | None = None,
+    ask: bool = typer.Option(False, "--ask", help="Ask Antigravity and Codex now. Costs no turn"),
+) -> None:
+    """Show what is known about the quota of each coding agent, and since when."""
+    terminal = _terminal()
+    if ask:
+        terminal._look_at_quota(now_please=True)
+    names = [name for name in terminal._agents() if provider in {None, name}]
+    if not names:
+        _fail(f"There is no coding agent '{provider}'.", code=2)
+    table = _table("Quota of the coding agents", "Agent", "Quota", "Known since", "How")
+    for name in names:
+        quota = quota_of(terminal.db, name)
+        since = f"{quota.at.astimezone():%d %b %H:%M}" if quota.at is not None else "-"
+        said = about_quota(terminal.db, name)
+        if is_off(terminal.db, name):
+            said = "switched off by you" + (", not asked" if ask else "")
+        elif not terminal._installed(name):
+            said = "not installed"
+        table.add_row(name, said, since, quota.source or "-")
+    console.print(table)
 
 
 @providers_app.command("doctor")
@@ -860,6 +968,8 @@ def providers_test(
             console.print(f"[red]Unknown coding-agent provider: {provider}[/red]")
             raise typer.Exit(code=2)
 
+        if is_off(db(), provider):
+            _fail(how_to_switch_on(db(), provider))
         provider_adapter = adapter()
 
         async def real_smoke() -> dict[str, str]:
@@ -1153,6 +1263,17 @@ def tasks_retry(task_id: str) -> None:
     console.print(f"Task {task.id}: {task.status}")
 
 
+@tasks_app.command("replan")
+def tasks_replan(
+    task_id: str | None = typer.Argument(None, help="A step of the request; else the newest one"),
+) -> None:
+    """Plan a request another way after a step has failed. The agents hear what went wrong."""
+    terminal = _terminal()
+    if terminal.project is None:
+        _current_project(terminal.db)
+    terminal.handle_line(f"/replan {task_id or ''}".rstrip())
+
+
 @tasks_app.command("reassign")
 def tasks_reassign(task_id: str, provider_id: str) -> None:
     """Set the coding agent for a task."""
@@ -1386,6 +1507,21 @@ def integration_diff(proposal_id: str) -> None:
     )
 
 
+@integration_app.command("quality")
+def integration_quality(proposal_id: str) -> None:
+    """Show what was checked about a proposal, against which source, and what nobody looked at."""
+    session = db()
+    entries = quality_of(session, _find(session, IntegrationProposal, proposal_id, "proposal"))
+    for dimension, lines in one_by_one(entries):
+        console.print(Text(dimension, style="bold"))
+        for line in lines:
+            _say(indented(line, console.width))
+    _say("")
+    for line in in_short(entries) or ["Nothing is known about this change yet."]:
+        _say(line)
+    _say(NOT_ALL)
+
+
 @integration_app.command("verify")
 def integration_verify(proposal_id: str) -> None:
     """Run a proposal's checks again, for example after approving a command."""
@@ -1439,6 +1575,8 @@ def integration_approve(
             f"Approve {proposal_id}: {summary['source_branch']} -> {summary['target_branch']} "
             f"(v{summary['version']}, diff={str(summary['diff_hash'])[:12]})"
         )
+        for line in in_short(quality_of(session, service.get_proposal(proposal_id))):
+            _say(f"  {line}")
         if not typer.confirm("Confirm approval?", default=False):
             console.print("[yellow]Approval aborted[/yellow]")
             raise typer.Exit(code=1)
@@ -1762,6 +1900,44 @@ def models_allow(
         _fail("Nothing was allowed.")
     ends = approve_models(session, chosen, terms_url=terms, senior=senior)
     _say(f"Allowed until {ends:%Y-%m-%d}: {', '.join(model.model_id for model in chosen)}")
+    if name in SEES_PICTURES and not is_off(session, name):
+        _find_out_who_sees(session, chosen)
+
+
+def _find_out_who_sees(session: Session, models: list[ModelProfileInfo]) -> None:
+    """Show each model a small test picture of AgentOS. The lists of the providers do not say it."""
+    _say("Asking with a small test picture whether they can see. Nothing of your project is sent.")
+    registry = InferenceModelRegistry(session)
+    records = _probe(session, models, "vision")
+    for info, record in zip(models, records, strict=True):
+        registry.record_probe(info, record)
+    if seeing := [m.model_id for m, r in zip(models, records, strict=True) if r.supported]:
+        _say(
+            f"Can see pictures: {', '.join(seeing)}. They look at charts and other pictures that a "
+            "task has made. In ASK mode AgentOS asks you before the first one. In AUTO_EDIT mode "
+            "it does not ask. To switch it off: agentos policy set --no-show-pictures"
+        )
+    elif all(record.supported is None for record in records):
+        _say("None of them has shown that it sees pictures, so they get none.")
+
+
+def _probe(
+    session: Session, models: list[ModelProfileInfo], capability: ProbeCapability
+) -> list[ProbeRecord]:
+    """One request to each model, one after the other. They share one small free plan."""
+    adapters = build_default_inference_providers(credential_manager=CredentialManager(session))
+
+    async def ask() -> list[ProbeRecord]:
+        try:
+            return [
+                await probe_capability(adapters[info.provider_type], info, capability)
+                for info in models
+            ]
+        finally:
+            for adapter in adapters.values():
+                await adapter.close()
+
+    return asyncio.run(ask())
 
 
 @models_app.command("allow-search")
@@ -1798,11 +1974,16 @@ def models_allow_search(
 @models_app.command("probe")
 def models_probe(
     model: str,
-    capability: str = typer.Option("tool_calling", "--capability", help="Or structured_output"),
+    capability: str = typer.Option(
+        "tool_calling", "--capability", help="Or structured_output, or vision"
+    ),
     provider: str | None = typer.Option(None, "--provider"),
     confirm: bool = typer.Option(False, "--confirm", help="Send one real request to the model"),
 ) -> None:
-    """Test once whether a model supports a capability. The answer is kept for 24 hours."""
+    """Test once whether a model supports a capability.
+
+    The answer is kept for 24 hours, or for 30 days if it is about seeing pictures (vision).
+    """
     if capability not in PROBE_CAPABILITIES:
         _fail(f"Unknown capability. Choose: {', '.join(PROBE_CAPABILITIES)}", code=2)
     session = db()
@@ -1817,19 +1998,12 @@ def models_probe(
             f"plan includes it: agentos models allow {info.provider_type} {model}",
             code=2,
         )
+    if is_off(session, info.provider_type):
+        _fail(how_to_switch_on(session, info.provider_type), code=2)
     question = f"Send one small request to {info.provider_type}:{info.model_id}?"
     if not confirm and not TerminalPromptDriver().confirm_ask(question):
         _fail("Not sent. Add --confirm to allow one real request.", code=2)
-    adapters = build_default_inference_providers(credential_manager=CredentialManager(session))
-
-    async def probe() -> ProbeRecord:
-        try:
-            return await probe_capability(adapters[info.provider_type], info, capability)
-        finally:
-            for adapter in adapters.values():
-                await adapter.close()
-
-    record = asyncio.run(probe())
+    [record] = _probe(session, [info], capability)
     registry.record_probe(info, record)
     answer = {True: "supported", False: "not supported", None: "still unknown"}[record.supported]
     _say(f"{info.model_id} {capability}: {answer} ({record.evidence})")
@@ -1949,6 +2123,8 @@ def inference_run(
     try:
         resp = asyncio.run(_run())
     except NoEligibleModelError as exc:
+        if is_off(session, name):
+            _fail(how_to_switch_on(session, name), code=2)
         reasons = {
             item["reason"]
             for item in (exc.route_plan.excluded if exc.route_plan else [])
@@ -2137,9 +2313,19 @@ def usage_compare(
     _say(f"Shared: {found.shared.text()}")
     if found.saved is None:
         _say(f"Saved: UNKNOWN. {found.why_unknown}")
-    else:
-        share = found.saved / found.baseline.tokens if found.baseline.tokens else 0.0
-        _say(f"Saved: {found.saved:,} tokens ({share:.0%}), OBSERVED")
+        return
+    share = found.saved / found.baseline.tokens if found.baseline.tokens else 0.0
+    raw = "Saved" if found.saved >= 0 else "Cost more"
+    if found.saved_quota is None:
+        _say(f"{raw}: {abs(found.saved):,} tokens ({abs(share):.0%}), OBSERVED")
+        return
+    real = found.saved_quota / found.baseline.quota if found.baseline.quota else 0.0
+    word = "Saved" if found.saved_quota >= 0 else "Cost more"
+    _say(
+        f"{word}, as the quota counts: {abs(found.saved_quota):,} ({abs(real):.0%}), ESTIMATED "
+        "from the rates of the provider: output counts five times, input it knows a tenth"
+    )
+    _say(f"{raw} in raw tokens: {abs(found.saved):,} ({abs(share):.0%}), OBSERVED")
 
 
 @usage_app.command("providers")
@@ -2503,6 +2689,53 @@ def memory_share(
         _say("No longer updated. The copy that is there was not deleted.")
 
 
+@memory_app.command("lessons")
+def memory_lessons(
+    add: str = typer.Option("", "--add", help="A rule of your own, for free models"),
+    work: str = typer.Option("text", "--for", help="With --add: text, table or code"),
+    remove: str = typer.Option("", "--remove", help="The ID of a rule that is wrong or unwanted"),
+) -> None:
+    """Show what free models have learned from corrections. Add or remove a rule."""
+    session = db()
+    project = _resolve_active_project(session)
+    if add:
+        if work not in lessons.KINDS:
+            _fail("--for is text, table or code.", code=2)
+        if not TerminalPromptDriver().confirm_ask(f"Give free models this rule: {add}?"):
+            _fail("Not added: it needs a yes at the terminal.", code=2)
+        try:
+            row = lessons.add_own(session, project.id, add, work)
+        except ValueError as exc:
+            _fail(exc)
+        _say(f"Free models now get this rule for {work}: {row.rule}")
+    if remove:
+        row = _find(session, Lesson, remove, "lesson")
+        if row.project_id != project.id:
+            _fail("That lesson belongs to another project.")
+        if not TerminalPromptDriver().confirm_ask(f"No longer give this rule: {row.rule}?"):
+            _fail("Not removed: it needs a yes at the terminal.", code=2)
+        row.state = lessons.REMOVED
+        session.commit()
+        _say(f"No longer given: {row.rule}")
+    if add or remove:
+        ContextFiles(session, project).refresh()
+        return
+    used = {row.id for row in lessons.in_use(session, project.id)}
+    rows = session.query(Lesson).filter_by(project_id=project.id).order_by(Lesson.created_at)
+    kept = [row for row in rows if row.state != lessons.REMOVED]
+    if not kept:
+        _say("Nothing learned yet. Rules come from what seniors and you correct.")
+    if not lessons.switched_on():
+        _say("Lessons are switched off (AGENTOS_LESSONS).")
+    for row in kept:
+        state = lessons.state_of(row, used)
+        origin = "yours" if row.task_id is None else f"corrected {row.seen} time(s)"
+        wrong = f' Wrong was: "{row.evidence}"' if row.evidence else ""
+        _say(f"{row.id[:8]}  {row.work}: {row.rule}{wrong}")
+        vain = f", {row.missed} time(s) in a row without effect" if row.missed else ""
+        _say(f"          {origin}, given {row.given} time(s){vain}, {state}", style="dim")
+
+
 @memory_app.command("history")
 def memory_history() -> None:
     """List earlier versions of memory files."""
@@ -2791,7 +3024,9 @@ def _print_found(title: str, reports: list[ProviderStatusReport], none: str) -> 
         _say(f"  Not set up: {', '.join(rest)}", style="dim")
 
 
-def _render_provider_group_table(title: str, reports: list[ProviderStatusReport]) -> Table:
+def _render_provider_group_table(
+    title: str, reports: list[ProviderStatusReport], off: Collection[str] = ()
+) -> Table:
     table = Table(title=title, title_justify="left")
     table.add_column("ID", no_wrap=True)
     table.add_column("State", overflow="fold")
@@ -2809,7 +3044,7 @@ def _render_provider_group_table(title: str, reports: list[ProviderStatusReport]
         ]
         table.add_row(
             report.provider_type,
-            Text(", ".join(states[:3])),
+            Text("switched off by you" if report.provider_type in off else ", ".join(states[:3])),
             Text("; ".join(fact for fact in facts if fact)),
         )
     return table
@@ -2824,8 +3059,11 @@ def providers_list_cmd() -> None:
     """List all known coding-agent, inference, and research providers grouped by category."""
     session = db()
     report = asyncio.run(_get_provider_onboarding(session).discover_all())
-    console.print(_render_provider_group_table("Senior Coding Agents", report.coding_agents))
-    console.print(_render_provider_group_table("Inference Providers", report.inference_providers))
+    off = switched_off(session)
+    console.print(_render_provider_group_table("Senior Coding Agents", report.coding_agents, off))
+    console.print(
+        _render_provider_group_table("Inference Providers", report.inference_providers, off)
+    )
     console.print(
         _render_provider_group_table(
             "Web search (allow it with `agentos models allow-search <name>`)",
@@ -2836,6 +3074,51 @@ def providers_list_cmd() -> None:
         console.print("\n[bold]Suggestions[/bold]")
         for suggestion in report.suggestions:
             console.print(f"  - {suggestion}")
+
+
+def _switch_provider(name: str, *, on: bool, yes: bool) -> None:
+    from app.workspaces.verification_approval import _has_interactive_terminal
+
+    session, person = db(), _has_interactive_terminal()
+    if on and not person:
+        # A test that an agent wrote can start this program, too.
+        _fail(f"Only a person at a terminal can switch {name} on again.", code=2)
+    busy = [] if on else at_work(session, name)
+    if busy and not yes:
+        steps = ", ".join(step_name(task) for task in busy)
+        question = f"{name} is working on: {steps}. Stop it now? Its files are kept."
+        if not TerminalPromptDriver().confirm_ask(question):
+            _fail(f"{name} stays on. Stopping its work needs a yes, or --yes.", code=2)
+    try:
+        stopped = switch(session, name, on=on, actor="cli", at_terminal=person)
+    except UnknownProviderError as exc:
+        _fail(exc)
+    if on:
+        _say(f"{name} is switched on and can be chosen again.")
+        return
+    _say(f"{name} is switched off. It gets no new work until: agentos providers enable {name}")
+    for task in stopped:
+        _say(f"Stopped: {step_name(task)} ({short_id(task.id)}). Its files are kept.")
+    if left := at_work(session, name):
+        names = ", ".join(f"{step_name(task)} ({short_id(task.id)})" for task in left)
+        _fail(f"Still running, it could not be stopped: {names}. Try agentos tasks cancel <id>.")
+
+
+@providers_app.command("disable")
+def providers_disable(
+    name: str = typer.Argument(..., help="For example codex, copilot, antigravity or groq"),
+    yes: bool = typer.Option(False, "--yes", help="Also stop what it is working on"),
+) -> None:
+    """Switch a provider off. It gets nothing new, and other agents take over its work."""
+    _switch_provider(name.lower(), on=False, yes=yes)
+
+
+@providers_app.command("enable")
+def providers_enable(
+    name: str = typer.Argument(..., help="For example codex, copilot, antigravity or groq"),
+) -> None:
+    """Switch a provider on again."""
+    _switch_provider(name.lower(), on=True, yes=True)
 
 
 @providers_app.command("inspect")
@@ -3163,6 +3446,8 @@ def doctor(
 
 def main() -> None:
     """Entry point of the ``agentos`` command."""
+    # Python warns about the code of others while AgentOS only looks whether it can be read.
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
     try:
         app()
     except (KeyboardInterrupt, EOFError):

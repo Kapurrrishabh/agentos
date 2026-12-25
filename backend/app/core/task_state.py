@@ -8,7 +8,8 @@ class InvalidTaskTransition(ValueError):
 TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.CREATED: frozenset({TaskStatus.PLANNED, TaskStatus.CANCELLED}),
     TaskStatus.PLANNED: frozenset({TaskStatus.READY, TaskStatus.BLOCKED, TaskStatus.CANCELLED}),
-    TaskStatus.READY: frozenset({TaskStatus.QUEUED, TaskStatus.CANCELLED}),
+    # Back to PLANNED: a step was put before it, such as a plan for more than one result.
+    TaskStatus.READY: frozenset({TaskStatus.QUEUED, TaskStatus.PLANNED, TaskStatus.CANCELLED}),
     TaskStatus.QUEUED: frozenset(
         {TaskStatus.ASSIGNED, TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.RETRY_PENDING}
     ),
@@ -36,8 +37,9 @@ TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.PAUSED: frozenset(
         {TaskStatus.READY, TaskStatus.QUEUED, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
     ),
+    # Back to PLANNED: the step for which it was blocked runs again.
     TaskStatus.BLOCKED: frozenset(
-        {TaskStatus.READY, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
+        {TaskStatus.READY, TaskStatus.PLANNED, TaskStatus.CANCELLED, TaskStatus.RETRY_PENDING}
     ),
     TaskStatus.REVIEW_REQUIRED: frozenset(
         {TaskStatus.VERIFYING, TaskStatus.BLOCKED, TaskStatus.CANCELLED}

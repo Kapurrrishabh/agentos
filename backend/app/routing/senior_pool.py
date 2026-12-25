@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.roles import READ_ONLY_ROLES
 from app.database.models import Provider, ProviderTurn, Task, TaskDependency
 from app.database.models import Session as SessionRow
+from app.routing.quota import WORKED, note, quota_of, told
 
 # Used when an agent does not say when it can work again.
 DEFAULT_WAIT = timedelta(hours=1)
@@ -22,8 +23,6 @@ LONGEST_WAIT = timedelta(days=32)
 CONNECTION_WAIT = timedelta(minutes=1)
 BALANCE_WINDOW = timedelta(hours=24)
 _KEY = "unavailable"
-_SHARE = "quota_left"
-LOW_SHARE = 0.15
 _IN = re.compile(
     r"\b(?:resets?|again|available|retry|renews?|wait)\b.{0,20}?\b(?:in|after)\s+(\d.{0,40})", re.I
 )
@@ -71,7 +70,15 @@ def _on_a_date(notice: str, now: datetime) -> datetime | None:
 
 
 def available_again(notice: str, now: datetime) -> datetime:
-    """When the agent can work again, read from what it said, such as "Resets in 100h42m4s"."""
+    """When the agent can work again. If it did not say so, after a while that AgentOS chooses."""
+    named = when_it_said(notice, now)
+    if named is not None:
+        return named
+    return now + (CONNECTION_WAIT if _CONNECTION.search(notice) else DEFAULT_WAIT)
+
+
+def when_it_said(notice: str, now: datetime) -> datetime | None:
+    """The time in what an agent said, such as "Resets in 100h42m4s". ``None`` if there is none."""
     if (on := _on_a_date(notice, now)) is not None:
         return on
     parts = _PART.findall(found.group(1)) if (found := _IN.search(notice)) else []
@@ -92,7 +99,7 @@ def available_again(notice: str, now: datetime) -> datetime:
     if _MONTHLY.search(notice):
         first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return (first + timedelta(days=32)).replace(day=1)
-    return now + (CONNECTION_WAIT if _CONNECTION.search(notice) else DEFAULT_WAIT)
+    return None
 
 
 class SeniorPool:
@@ -116,7 +123,7 @@ class SeniorPool:
     ) -> datetime:
         """Leave ``agent`` out until it can work again. Kept for later sessions too."""
         now = datetime.now(UTC)
-        until = now + wait if wait is not None else available_again(notice, now)
+        until = now + min(wait, LONGEST_WAIT) if wait is not None else available_again(notice, now)
         provider = self._provider(agent)
         if provider is not None:
             noted = {"until": until.isoformat(), "reason": notice[:300]}
@@ -124,7 +131,16 @@ class SeniorPool:
             self.db.commit()
         return until
 
-    def mark_working(self, agent: str) -> None:
+    def crashed_last(self, agent: str) -> bool:
+        """Whether it rests because it crashed. Its quota says nothing about that."""
+        provider = self._provider(agent)
+        noted = (provider.capabilities_json or {}).get(_KEY) if provider is not None else None
+        return isinstance(noted, dict) and bool(noted.get("crashes"))
+
+    def mark_working(self, agent: str, why: str = WORKED) -> None:
+        """Use it again, because it has worked, or because a person knows better."""
+        if quota_of(self.db, agent).state == "zero":
+            note(self.db, agent, told(None, source=why))
         provider = self._provider(agent)
         if provider is not None and _KEY in (provider.capabilities_json or {}):
             provider.capabilities_json = {
@@ -132,30 +148,48 @@ class SeniorPool:
             }
             self.db.commit()
 
-    def note_share(self, agent: str, share: float) -> None:
-        """How much of its quota an agent has left, as it said itself."""
+    def crashed(self, agent: str, notice: str) -> datetime:
+        """Longer each time it happens in a row. After a success it begins anew."""
+        provider = self._provider(agent)
+        noted = (provider.capabilities_json or {}).get(_KEY) if provider is not None else None
+        before = noted.get("crashes") if isinstance(noted, dict) else None
+        crashes = before if isinstance(before, int) and before > 0 else 0
+        wait = min(CONNECTION_WAIT * 2 ** min(crashes, 6), DEFAULT_WAIT)
+        until = self.mark_unavailable(agent, notice, wait=wait)
+        if provider is not None:
+            facts = dict(provider.capabilities_json or {})
+            facts[_KEY] = {**facts[_KEY], "crashes": crashes + 1}
+            provider.capabilities_json = facts
+            self.db.commit()
+        return until
+
+    def signed_out(self, agent: str) -> bool:
+        """Whether it could not work because nobody is signed in there. True until it has worked."""
+        provider = self._provider(agent)
+        noted = (provider.capabilities_json or {}).get(_KEY) if provider is not None else None
+        return isinstance(noted, dict) and noted.get("signed_out") is True
+
+    def mark_signed_out(self, agent: str, notice: str) -> datetime:
+        """It waits for the person, not for a time. It is tried again now and then."""
+        until = self.mark_unavailable(agent, notice, wait=DEFAULT_WAIT)
         provider = self._provider(agent)
         if provider is not None:
-            noted = {"share": round(share, 3), "at": datetime.now(UTC).isoformat()}
-            provider.capabilities_json = {**(provider.capabilities_json or {}), _SHARE: noted}
+            facts = dict(provider.capabilities_json or {})
+            facts[_KEY] = {**facts[_KEY], "signed_out": True}
+            provider.capabilities_json = facts
             self.db.commit()
+        return until
 
     def runs_low(self, agent: str) -> bool:
         """Whether little is left, so that another one goes first while there is one."""
-        provider = self._provider(agent)
-        noted = (provider.capabilities_json or {}).get(_SHARE) if provider is not None else None
-        try:
-            fresh = datetime.now(UTC) - datetime.fromisoformat(noted["at"]) < BALANCE_WINDOW  # type: ignore[index]
-            return fresh and float(noted["share"]) < LOW_SHARE  # type: ignore[index]
-        except (KeyError, TypeError, ValueError):
-            return False
+        return quota_of(self.db, agent).low
 
     def forget_waits(self, beginning: str) -> None:
         """Use all agents again whose name begins like this, such as the models of one key."""
         for provider in self.db.query(Provider).filter(
             Provider.provider_type.startswith(beginning, autoescape=True)
         ):
-            self.mark_working(provider.provider_type)
+            self.mark_working(provider.provider_type, "a new key was connected")
 
     def recent_turns(self, agent: str) -> int:
         return (

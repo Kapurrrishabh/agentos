@@ -272,7 +272,7 @@ class OllamaInferenceProvider(InferenceProvider):
         return payload
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
 
         payload = self._build_payload(request, stream=False)
         await self._ensure_memory_for(request.model_id)
@@ -359,7 +359,7 @@ class OllamaInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         payload = self._build_payload(request, stream=True)
         await self._ensure_memory_for(request.model_id)
         client = self._get_client()

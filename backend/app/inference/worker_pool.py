@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 
 import httpx
 from sqlalchemy.orm import Session
 
+from app.core.photo_notes import has_photo_notes
 from app.core.resources import AdaptiveResourceManager, ExecutionCategory
+from app.core.switched_off import is_off
 from app.database.models import RoutingDecision
 from app.inference.base import InferenceError, InferenceProvider
 from app.inference.budget_manager import BudgetManager
+from app.inference.capacity import PLACES
 from app.inference.config import InferenceConfig
 from app.inference.context_manager import ContextManager
-from app.inference.free_models import withdraw_approvals
+from app.inference.free_models import may_see, withdraw_approvals
 from app.inference.queue import InferenceQueue
-from app.inference.rate_limiter import RateLimiter
+from app.inference.rate_limiter import NOT_THERE, NOT_THERE_SECONDS, RateLimiter
 from app.inference.registry import InferenceModelRegistry
 from app.inference.router import InferenceRouter, RoutePlan
 from app.inference.schemas.model import ModelProfileInfo, WorkerStatus
@@ -72,6 +76,10 @@ def is_retryable(info: InferenceErrorInfo) -> bool:
     if info.status_code is not None and info.status_code not in RETRYABLE_STATUS_CODES:
         return False
     return info.retryable or info.rate_limited
+
+
+# A limit of the day is not over in half a minute.
+_FOR_TODAY = re.compile(r"\bdaily\b|\bper[ _-]?day\b|PerDay", re.I)
 
 
 class NoEligibleModelError(RuntimeError):
@@ -176,6 +184,17 @@ class InferenceWorkerPool:
             )
         return statuses
 
+    def _route(
+        self,
+        requirement: RoutingRequirement,
+        models: list[ModelProfileInfo] | None,
+        request_id: str | None,
+        exclude: set[tuple[str, str]],
+    ) -> RoutePlan:
+        return self.router.route(
+            requirement, models=models, request_id=request_id, persist=True, exclude_pairs=exclude
+        )
+
     async def execute_routed(
         self,
         *,
@@ -203,20 +222,44 @@ class InferenceWorkerPool:
             }
         )
 
-        for attempt_idx in range(max_fallbacks):
-            plan = self.router.route(
-                requirement,
-                models=models,
-                request_id=request_id,
-                persist=True,
-                exclude_pairs=tried,
+        if any(has_photo_notes(self.db, t) for t in (requirement.task_id, requirement.texts_of)):
+            # What a model has read in a photo goes no further than the photo itself could.
+            tried |= {
+                (model.provider_type, model.model_id)
+                for model in known_models
+                if model.execution_location == "hosted"
+                and not may_see(model.provider_type, model.model_id)
+            }
+        if any(message.pictures for message in messages):
+            # Here, so that no caller can forget it.
+            tried |= {
+                (model.provider_type, model.model_id)
+                for model in known_models
+                if not may_see(model.provider_type, model.model_id)
+            }
+            needed = [*requirement.required_capabilities, "vision"]
+            requirement = requirement.model_copy(
+                update={"required_capabilities": list(dict.fromkeys(needed))}
             )
+
+        for attempt_idx in range(max_fallbacks):
+            # An account that is busy already comes last, not first again.
+            busy = {
+                (model.provider_type, model.model_id)
+                for model in known_models
+                if PLACES.is_full(self.db, model.provider_type)
+            }
+            plan = self._route(requirement, models, request_id, tried | busy)
+            if plan.selected is None and busy:
+                plan = self._route(requirement, models, request_id, tried)
             last_plan = plan
             if plan.selected is None:
                 break
 
             candidate = plan.selected
             tried.add((candidate.provider_type, candidate.model_id))
+            if is_off(self.db, candidate.provider_type):
+                continue  # Switched off since the models were listed.
             adapter = self.adapters.get(candidate.provider_type)
             if adapter is None:
                 continue
@@ -266,11 +309,12 @@ class InferenceWorkerPool:
             )
 
             try:
-                response = await self._execute_single(
-                    adapter=adapter,
-                    request=req,
-                    routing_mode=plan.mode.value,
-                )
+                with PLACES.chosen(candidate.provider_type):
+                    response = await self._execute_single(
+                        adapter=adapter,
+                        request=req,
+                        routing_mode=plan.mode.value,
+                    )
                 self.note_outcome(
                     plan.decision_id,
                     status="answered",
@@ -281,13 +325,26 @@ class InferenceWorkerPool:
             except InferenceError as exc:
                 last_error = exc
                 self.note_outcome(plan.decision_id, status="failed", error=exc.info.code)
-                if exc.info.rate_limited:
+                if exc.info.code == "insufficient_memory":
+                    # Else it takes one of the few tries of each request, and fails again.
                     self.rate_limiter.record_rate_limit(
                         provider_type=candidate.provider_type,
                         model_id=candidate.model_id,
-                        limit_type="429",
+                        limit_type="memory",
+                        response_code=None,
+                        retry_after_seconds=120.0,
+                    )
+                elif exc.info.rate_limited:
+                    # A limit of the day belongs to one model. As a "429" it would count as a sign
+                    # that the whole account has to rest.
+                    today = _FOR_TODAY.search(exc.info.message) is not None
+                    self.rate_limiter.record_rate_limit(
+                        provider_type=candidate.provider_type,
+                        model_id=candidate.model_id,
+                        limit_type="today" if today else "429",
                         response_code=exc.info.status_code,
-                        retry_after_seconds=exc.info.retry_after_seconds,
+                        retry_after_seconds=exc.info.retry_after_seconds
+                        or (3600.0 if today else None),
                         snapshot=exc.info.rate_limit,
                     )
                 elif is_overloaded(exc.info) and candidate.provider_type != "ollama":
@@ -297,7 +354,14 @@ class InferenceWorkerPool:
                         model_id=candidate.model_id,
                         limit_type="overloaded",
                         response_code=exc.info.status_code,
-                        retry_after_seconds=300.0 if exc.info.code == "timeout" else 30.0,
+                        # Who got only a few seconds may just be slow today.
+                        retry_after_seconds=(
+                            30.0
+                            if exc.info.code != "timeout"
+                            else 300.0
+                            if requirement.timeout_seconds >= 60
+                            else 60.0
+                        ),
                     )
                 elif exc.info.status_code in PROVIDER_WIDE_STATUS_CODES:
                     # The account is refused, for example without a payment method. Asking again
@@ -314,6 +378,15 @@ class InferenceWorkerPool:
                         withdraw_approvals(
                             self.db, candidate.provider_type, reason="asks for payment"
                         )
+                elif exc.info.code == "model_not_found" or exc.info.status_code == 404:
+                    # It was taken off the list. Asking for it at every step finds nothing.
+                    self.rate_limiter.record_rate_limit(
+                        provider_type=candidate.provider_type,
+                        model_id=candidate.model_id,
+                        limit_type=NOT_THERE,
+                        response_code=exc.info.status_code,
+                        retry_after_seconds=NOT_THERE_SECONDS,
+                    )
                 if is_provider_wide_failure(exc.info):
                     tried.update(
                         (m.provider_type, m.model_id)
@@ -379,12 +452,21 @@ class InferenceWorkerPool:
                 lease.release()
                 raise
             try:
-                async with self._global_sem:
+                async with PLACES.turn(self.db, provider_type), self._global_sem:
                     async with provider_sem:
                         self._active_counts[provider_type] = (
                             self._active_counts.get(provider_type, 0) + 1
                         )
                         try:
+                            if is_off(self.db, provider_type):
+                                # It may have waited minutes for its place.
+                                raise InferenceError(
+                                    InferenceErrorInfo(
+                                        provider_type=provider_type,
+                                        code="switched_off",
+                                        message=f"{provider_type} was switched off.",
+                                    )
+                                )
                             # Not every provider's own package has a time limit.
                             response = await asyncio.wait_for(
                                 adapter.generate(request), request.timeout_seconds + GRACE_SECONDS
@@ -431,6 +513,7 @@ class InferenceWorkerPool:
                     # Both concurrency leases have been released before sleeping.
                     await asyncio.sleep(delay)
             except Exception as exc:
+                lease.release()  # Also if it failed before its turn came, such as at the database.
                 # A malformed reply must not leave the run recorded as still running.
                 late = isinstance(exc, (TimeoutError, httpx.TimeoutException))
                 info = InferenceErrorInfo(

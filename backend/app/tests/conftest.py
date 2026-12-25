@@ -56,6 +56,9 @@ def _isolate(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> Iterator[None
 
     monkeypatch.setattr("app.providers.discovery._codex_authentication", signed_out)
     monkeypatch.setattr("app.core.resources.default_free_memory_mb", lambda: 8192.0)
+    # Only the tests of the browser start one. All others go on as on a Mac without Chrome.
+    monkeypatch.setattr("app.core.page_view.installed", lambda: None)
+    monkeypatch.setattr("app.core.page_view.default_free_memory_mb", lambda: 8192.0)
     yield
 
 

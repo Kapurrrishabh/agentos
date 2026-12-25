@@ -7,17 +7,20 @@ and every exit, including Ctrl+C, leaves the task, session and worker in a final
 from __future__ import annotations
 
 import asyncio
+import csv
 import difflib
+import fnmatch
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Container, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,14 +29,21 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.core.alone import BusyError, ChangedElsewhereError, alone, move
+from app.core.dependents import failures_before, note_failure, settle_dependents
 from app.core.liveness import is_owner_alive, process_token
+from app.core.owners import close_dead_sessions
+from app.core.page_view import why_not
+from app.core.photo_notes import has_photo_notes
+from app.core.pictures import Picture
 from app.core.resources import (
     AdaptiveResourceManager,
     ExecutionCategory,
     ResourceLease,
 )
 from app.core.roles import READ_ONLY_ROLES, REVIEWER_ROLES, WORKS_BY_PATCH
-from app.core.task_state import transition_task
+from app.core.switched_off import how_to_switch_on, is_off
+from app.core.task_state import InvalidTaskTransition, transition_task
 from app.database.models import (
     Artifact,
     FileOwnership,
@@ -64,7 +74,7 @@ from app.delegation.patch import (
 )
 from app.delegation.quality import senior_answer_issues
 from app.inference.config import InferenceConfig
-from app.inference.free_models import is_api_senior
+from app.inference.free_models import StaysHereError, is_api_senior, may_hear_of_photos, may_see
 from app.inference.router import InferenceRouter
 from app.inference.schemas.capability import BudgetPolicy, RoutingMode
 from app.inference.schemas.request import RoutingRequirement
@@ -80,19 +90,26 @@ from app.models.provider import (
 )
 from app.observability.logger import log_event
 from app.observability.performance import is_senior_only
+from app.orchestration.agreement import MAY_DISAGREE, lines_of, suspicions
 from app.orchestration.contract import contract_of, may_hold_code, store_contract
 from app.orchestration.intent import security_signals
 from app.orchestration.outcome import (
+    TWICE,
     Condition,
+    absent_files,
+    count_words,
     is_code,
     is_media,
     measure,
+    said_twice,
     script_of,
     with_target,
 )
 from app.orchestration.parts import PARTS_REQUEST, without_parts
 from app.orchestration.tree import (
     TREE_REQUEST,
+    Tree,
+    plan_before,
     read_tree,
     readable_plan,
     tree_of,
@@ -101,7 +118,7 @@ from app.orchestration.tree import (
 from app.paths import resolve_project_state_dir
 from app.providers.acp_client import acp_allow_once, acp_refuse
 from app.providers.executable import find_provider_executable
-from app.research.browser import quarantine_injection_text
+from app.research.browser import detect_prompt_injections, quarantine_injection_text
 from app.routing.metrics import ASKING, DRAFT_OUTCOME
 from app.security.display import columns, rows, visible
 from app.security.file_policy import steers
@@ -119,13 +136,59 @@ from app.services.agent_notices import account_notice, stopped_by_limit
 from app.services.companion_steps import companion_steps, produced, record_covered
 from app.services.correction import WORKER_PATCH, newest_patch, requested_correction
 from app.services.delegated_step_service import DelegatedStepService, use_new_answer
+from app.services.earlier import STILL_HOLDS, asked_before, wish_of
+from app.services.lessons import (
+    NO_MISSING_FILES,
+    begun_with,
+    forget,
+    packet_for,
+    remember,
+    switched_on,
+    what_changed,
+)
 from app.services.message_service import MessageService
-from app.services.outcomes import Tried, try_programs, version_of
+from app.services.outcomes import (
+    Tried,
+    digest_of,
+    plain_file,
+    results_folder,
+    shown_with,
+    tracks_secrets,
+    try_checks,
+    try_programs,
+    version_of,
+)
+from app.services.pages import OPENED, Opened, at_first, is_page, open_pages
+from app.services.photos import about_photos
+from app.services.pictures import (
+    MAX_FILE_BYTES,
+    MAX_LOOKED_AT,
+    ask_to_show,
+    can_be_seen,
+    decided,
+    how_to_see,
+    keep_decision,
+    note_sent,
+    own_pictures,
+    read_pictures,
+    who_sees,
+)
+from app.services.private_files import PrivateFiles, carries
 from app.services.project_checks import about_checks
 from app.services.project_service import (
     find_relevant_files,
     no_branch_problem,
     repository_problem,
+)
+from app.services.quality import (
+    Entry,
+    Looked,
+    blob_id,
+    is_text,
+    keep_record,
+    not_asked,
+    not_read_together,
+    text_id,
 )
 from app.services.review_state import proposal_under_review, record_review
 from app.services.security_flag import (
@@ -144,12 +207,20 @@ from app.services.surroundings import (
     about_programs,
     facts_and_rest,
     facts_shown,
+    how_to_release,
+    is_refused,
     may_be_shown,
+    needs_a_word,
     project_files,
+    says_how_it_is_built,
     text_of,
 )
 from app.services.workspace_service import WorkspaceService
-from app.workforce.manager import WorkerRecord, WorkforceManager, WorkforceRole
+from app.workforce.manager import (
+    WorkerRecord,
+    WorkforceManager,
+    WorkforceRole,
+)
 from app.workforce.permissions import (
     PermissionGuard,
     PermissionMode,
@@ -197,10 +268,30 @@ CHANGES_FILES = (
     "With make_change=true AgentOS checks the worker's change, puts it into your working folder "
     "and gives you the diff, so you do not write or read it again."
 )
+_NOT_DONE_YET = [
+    status.value
+    for status in (
+        TaskStatus.CREATED, TaskStatus.PLANNED, TaskStatus.READY, TaskStatus.QUEUED,
+        TaskStatus.ASSIGNED, TaskStatus.STARTING, TaskStatus.RUNNING, TaskStatus.VERIFYING,
+        TaskStatus.INTERRUPTED, TaskStatus.PAUSED, TaskStatus.BLOCKED, TaskStatus.REVIEW_REQUIRED,
+        TaskStatus.RETRY_PENDING,
+    )
+]  # fmt: skip
+NAMES_WHAT_IS_MISSING = (
+    "If the person asked for something that is in none of your files, such as a second text, add a "
+    "line that begins with MISSING: and names it. Without such a thing, write no such line."
+)
+_NOTHING = re.compile(
+    r"(?:no|none|nothing|n/a|nichts|keine?\w?)(?:$|\s+(?:is|was|ist|fehlt|second|other|further|more|"
+    r"additional|weitere\w*|zweite\w*|andere\w*)\b)",
+    re.I,
+)
+_MISSING = re.compile(r"^[^\w\n]*MISSING:[ \t]*(.+)$", re.M)
 JUDGE_TEXTS = (
     "Make it as good as you would hand it in under your own name. Keep the life and the voice of "
     "a good draft: change what is wrong, unclear or weak, and do not smooth out the rest. A "
-    "script may hold no finding as fixed text: it has to work it out from the data. "
+    "script may hold no finding as fixed text: it has to work it out from the data. Where only a "
+    "sentence is wrong, edit that sentence and not the whole text. "
 )
 EDITS_REQUEST = (
     "You work by dictation. That your folder is read-only is meant so: AgentOS writes every edit "
@@ -283,6 +374,8 @@ class CodingRunResult(BaseModel):
     covered_steps: list[str] = Field(default_factory=list)
     left_out: list[str] = Field(default_factory=list)
     security_note: str | None = None
+    # What a last look at the result found doubtful. Nobody has changed anything for that.
+    doubts: list[str] = Field(default_factory=list)
     # The agent did not say whether its work affects security.
     security_unanswered: bool = False
     commit: str | None = None
@@ -546,6 +639,34 @@ def _file_texts(root: Path, names: list[str], *, limit: int = 24_000) -> str:
     return "\n\n".join(parts) or "There is none of these files yet."
 
 
+def _table_in_short(name: str, text: str) -> str | None:
+    """The head of a long table and every row that looks different, or ``None`` to show it all."""
+    rows = text.splitlines()
+    if len(text) <= MAX_TABLE_CHARS or len(rows) <= 20:
+        return None
+    mark = "\t" if name.lower().endswith(".tsv") else max(",;\t", key=rows[0].count)
+
+    def kind(cell: str) -> str:
+        if re.fullmatch(r"[^\w]*\d[\d\s.,:/€$£₹%+-]*", cell.strip()):
+            return re.sub(r"\d[\d.,]*", "9", cell.strip())  # A date, an amount, a negative one.
+        return "text" if cell.strip() else ""
+
+    def form(row: str) -> tuple[str, ...]:
+        return tuple(kind(cell) for cell in next(csv.reader([row], delimiter=mark), []))
+
+    try:
+        usual = {form(row) for row in rows[:9]}
+        others = [(n, row) for n, row in enumerate(rows[9:], 10) if form(row) not in usual]
+    except csv.Error:
+        return None
+    if len(others) > MAX_OTHER_ROWS:
+        return None  # It has no form that a few rows could show.
+    listed = "".join(f"\nrow {number}: {row}" for number, row in others)
+    head = "\n".join(rows[:9])
+    more = f"[{len(rows) - 9 - len(others)} more rows are left out here]"
+    return f"{head}\n{more}" + (f"\n[These look different:]{listed}" if others else "")
+
+
 def _edits_object(said: str) -> tuple[str, dict[str, Any] | None, str]:
     """What stands before the object with the edits, the object, and what follows it."""
     marks = list(re.finditer(r"^\W*EDITS\W*:", said, re.M))
@@ -604,6 +725,21 @@ def split_edits(said: str) -> tuple[str, list[Edit] | None]:
     return words or "The change is right as it is.", edits
 
 
+def _named_missing(said: str) -> list[str]:
+    """What the senior says that the person asked for and nobody has made."""
+    found = (" ".join(item.split()).strip("-*. ")[:200] for item in _MISSING.findall(said))
+    # "None", and also "No second text was asked for."
+    return [item for item in found if item and _NOTHING.match(item) is None][:4]
+
+
+def _nobody_looked(names: Iterable[str], why: str) -> list[Entry]:
+    return [
+        Entry(dimension="presentation", file=name, what="how it looks", result="open",
+              why=f"nobody has looked at it: {why}")
+        for name in names
+    ]  # fmt: skip
+
+
 def still_wrong(said: str) -> list[str]:
     """What a reading lead says is wrong and not put right by its edits."""
     named = (_edits_object(said)[1] or {}).get("still_wrong")
@@ -615,14 +751,38 @@ def _unmet(conditions: list[Condition], name: str, text: str) -> list[str]:
     return [str(item) for item in found if item.met is False]
 
 
+_NOTED = ("measured", "open", "others", "proven")
+
+
+def _by_how_much(conditions: list[Condition], name: str, text: str) -> list[str]:
+    """What to take out or add, with some room. "Take out two words" left 111 of 110 (F-340)."""
+    wanted = []
+    for unit, count in (("words", count_words(text)), ("characters", len(text.strip()))):
+        least = max([int(item.value) for item in conditions if item.rule == f"min_{unit}"] or [0])
+        limits = [int(item.value) for item in conditions if item.rule == f"max_{unit}"]
+        most = min(limits) if limits else None
+        if most is not None and least > most:
+            continue  # Nothing can meet both.
+        if most is not None and count > most:
+            many = count - max(least, most - max(1, most // 20))
+            wanted.append(f"{name}: Take out {many} {unit if many > 1 else unit[:-1]}.")
+        elif count < least:
+            aim = least + max(1, least // 20)
+            many = (aim if most is None else min(most, aim)) - count
+            wanted.append(f"{name}: Add {many} {unit if many > 1 else unit[:-1]}.")
+    return wanted
+
+
 def _what_gates_found(notes: dict[str, Any]) -> list[str]:
     """What AgentOS measured and another free model said, so that the lead need not look."""
     parts = []
     if tried := notes.get("tried"):
         parts.append(
             (
-                "AgentOS already ran the program, with a yes of the person. Judge what it made, "
-                "not only the code. It runs again after you.\n"
+                "AgentOS ran a check of the project on this version, before you.\n"
+                if tried.checks
+                else "AgentOS already ran the program, with a yes of the person. Judge what it "
+                "made, not only the code. It runs again after you.\n"
                 if tried.ran
                 else "The program was not run yet, because it cannot start.\n"
             )
@@ -639,6 +799,13 @@ def _what_gates_found(notes: dict[str, Any]) -> list[str]:
         parts.append(
             "AgentOS measured this on the files. You can rely on it, and it is measured again "
             "after you:\n" + "\n".join(f"- {item}" for item in measured)
+        )
+    if (proven := notes.get("proven")) and get_settings().keep_right_sentences:
+        parts.append(
+            "Another free model traced these sentences back to a line of the facts or the request. "
+            "Change a sentence only if it is wrong, breaks a rule of the project or the request, "
+            "or a reader would stumble over it. Another wording of a right sentence uses up the "
+            "person's quota and gains nothing.\n" + "\n".join(f"- {item}" for item in proven)
         )
     if open_points := notes.get("open"):
         parts.append(
@@ -664,6 +831,11 @@ def _message_text(message: Message) -> str:
     if len(text) <= MAX_REVIEW_CHARS - 100:
         return text
     return f"{text[: MAX_REVIEW_CHARS - 100]}\n[shortened, {len(text)} characters in all]"
+
+
+def _without_orders(text: str) -> str:
+    """Lines of a model that read like instructions to the next one are taken out."""
+    return quarantine_injection_text(text)[0]
 
 
 def as_data(label: str, text: str, by: str = "a small free model") -> str:
@@ -706,8 +878,30 @@ def normalize_scope(patterns: list[str]) -> list[str]:
 
 # The task, the file, its text and what is wrong with it. The better text comes back.
 Mend = Callable[[Task, str, str, list[str]], Awaitable[str | None]]
+Look = Callable[..., Awaitable[Looked | None]]  # The task, its texts and its pictures.
+LOOK_SECONDS = 60.0
+LAST_LOOK = "last_look"
+MAX_DOUBTS = 6
+
+
+def doubts_about(db: Session, task_id: str) -> list[str]:
+    """What the newest last look at the result of this task found doubtful."""
+    row = (
+        db.query(TaskCheckpoint)
+        .filter_by(task_id=task_id, checkpoint_type=LAST_LOOK)
+        .order_by(TaskCheckpoint.created_at.desc())
+        .first()
+    )
+    found = (row.payload_json or {}).get("doubts") if row is not None else None
+    return [str(item) for item in found] if isinstance(found, list) else []
+
+
+MAX_TABLE_CHARS = 3000
+MAX_OTHER_ROWS = 12
 MAX_MENDS = 2
 MEND_SECONDS = 75.0
+
+KEYS = "a file with keys"  # Why a result stays here, if it is nothing to be named.
 
 
 class CodingRunService:
@@ -726,6 +920,8 @@ class CodingRunService:
         resources: AdaptiveResourceManager | None = None,
         timeout_seconds: float | None = None,
         mend: Mend | None = None,
+        look: Look | None = None,
+        local_only: bool = False,
         in_terminal: Callable[[Callable[[], Any]], Any] | None = None,
     ) -> None:
         self.db = db
@@ -739,6 +935,13 @@ class CodingRunService:
         self.on_notice = on_notice
         # Sends one file back down to a free model, with the reasons.
         self.mend = mend
+        # Lets a free model read the finished texts once more. It changes nothing.
+        self.look = look
+        # The person let only models on this Mac see it. The next task may allow others.
+        self.local_only = local_only
+        # The files as the free models left them, and what went wrong when they were run.
+        self._drafted: dict[str, str] = {}
+        self._stumbled: list[str] = []
         # Frees the terminal for a question, or for a program that nothing can interrupt.
         self.in_terminal = in_terminal or (lambda work: work())
         self._tool_calls = 0
@@ -756,11 +959,19 @@ class CodingRunService:
         self._by_patch = False
         # Why the answer of such an agent could not be used.
         self._not_reviewed: str | None = None
+        # The commit from which the change of a free model starts.
+        self._since = "HEAD"
         self._spent: list[Any] = []
         # The files that the agent was shown from the first to the last letter.
         self._seen_whole: dict[str, str] = {}
         # The version of the files that the programs of the plan ran with, and how that went.
         self._tried: tuple[str, Tried] | None = None
+        # The pictures that a free model has looked at, by their content, and what it saw.
+        self._eyes: tuple[dict[str, str], Looked] | None = None
+        self._page_texts: dict[str, str] = {}  # What a browser shows of the pages, as text.
+        self._by_scripts: dict[str, set[str]] = {}  # Lines in them that a script worked out.
+        self._own_shown = False  # Whether photos of the person could be in them.
+        self._judged = False  # Whether the senior is done with this step.
         # Another agent began the task and could not go on.
         self.takes_over = takes_over
         self.resources = resources or AdaptiveResourceManager()
@@ -784,6 +995,19 @@ class CodingRunService:
         )
         return [row.path_pattern for row in rows]
 
+    def scope_before(self, task: Task) -> list[str]:
+        """The files a person allowed for this step, if they were freed for others meanwhile."""
+        rows = self.db.query(FileOwnership.path_pattern).filter_by(
+            task_id=task.id, access_mode="write", status="released"
+        )
+        return list(dict.fromkeys(path for (path,) in rows))
+
+    def _copy_of(self, project: Project, task: Task) -> Workspace:
+        try:
+            return self.workspaces.create_or_resume(project, task)
+        except BusyError as exc:
+            raise CodingRunError("RESOURCES_BUSY", str(exc)) from exc
+
     def declare_scope(self, project: Project, task: Task, patterns: list[str]) -> list[str]:
         """Record which files a person allows this task to change."""
         scope = normalize_scope(patterns)
@@ -791,7 +1015,7 @@ class CodingRunService:
         if problem is not None:
             raise CodingRunError("REPOSITORY_NOT_READY", problem)
         self._refuse_other_branch(project, task)
-        workspace = self.workspaces.create_or_resume(project, task)
+        workspace = self._copy_of(project, task)
         _root, validated, code, message = validate_write_root_and_scope(
             workspace.worktree_path, scope
         )
@@ -809,12 +1033,16 @@ class CodingRunService:
             raise CodingRunError("INVALID_WRITE_SCOPE", str(exc)) from exc
         except OwnershipConflictError as exc:
             raise CodingRunError("SCOPE_IN_USE", str(exc)) from exc
+        if self.ownership.freed:
+            names = ", ".join(self.ownership.freed)
+            self._tell(f"Freed files that an ended step still held: {names}.")
         contract = contract_of(task).model_copy(update={"write_paths": list(validated)})
         store_contract(self.db, task, contract)
         self.db.commit()
         return list(validated)
 
     def _active_write_paths(self, project: Project, task: Task, workspace: Workspace) -> list[str]:
+        close_dead_sessions(self.db)
         claims = (
             self.db.query(FileOwnership)
             .filter(
@@ -896,12 +1124,29 @@ class CodingRunService:
             daily_tokens=policy.senior_daily_tokens,
         )
 
-    async def _admit(self, provider_type: str, project: Project) -> ResourceLease:
-        if is_api_senior(provider_type):
-            # No program runs on this Mac. Each request takes a place for hosted models instead.
-            return ResourceLease(lambda: None)
-        running = self.db.query(Task).filter(Task.status == TaskStatus.RUNNING.value).all()
-        for other in running:
+    def _refuse_while_another_works(self, task: Task) -> None:
+        """Another window begins this step, or was stopped and still saves its files."""
+        open_ones = self.db.query(SessionRow).filter(
+            SessionRow.task_id == task.id, SessionRow.status.in_(("created", "running", "blocked"))
+        )
+        started = (
+            self.db.query(TaskCheckpoint)
+            .filter_by(task_id=task.id, checkpoint_type="coding_run_started")
+            .order_by(TaskCheckpoint.created_at.desc())
+            .first()
+        )
+        owner = (started.payload_json or {}).get("owner") if started is not None else None
+        if open_ones.count() and owner != process_token() and is_owner_alive(owner):
+            raise CodingRunError(
+                "RESOURCES_BUSY",
+                "Another window is still busy with this step. Try again in a few seconds.",
+            )
+
+    def _agents_at_work(self) -> dict[object, str]:
+        """The processes that have a coding agent at work, with the step that it does."""
+        running = self.db.query(Task).filter(Task.status == TaskStatus.RUNNING.value)
+        found: dict[object, str] = {}
+        for other in running.populate_existing():
             started = (
                 self.db.query(TaskCheckpoint)
                 .filter(
@@ -911,12 +1156,115 @@ class CodingRunService:
                 .order_by(TaskCheckpoint.created_at.desc())
                 .first()
             )
-            if started is not None and is_owner_alive((started.payload_json or {}).get("owner")):
+            owner = (started.payload_json or {}).get("owner") if started is not None else None
+            if owner is not None:
+                found[owner] = other.id
+        return found
+
+    def _refuse_second_agent(self, gone: Container[object] | None = None) -> None:
+        """``gone`` are processes known to have ended. Without it, each one is asked about."""
+        for owner, step in self._agents_at_work().items():
+            if owner not in gone if gone is not None else is_owner_alive(owner):
                 raise CodingRunError(
                     "RESOURCES_BUSY",
-                    f"Another coding agent is already running (task {other.id[:8]}). "
+                    f"Another coding agent is already running (task {step[:8]}). "
                     "AgentOS runs one at a time on this Mac.",
                 )
+
+    def _begin(self, task: Task, worker: WorkerRecord, turn: ProviderTurn) -> None:
+        """Take the step, or refuse. Two windows can ask for it at the same moment.
+
+        Everything that was looked at before is looked at again, and in the same moment the step
+        is taken. Whoever switches the agent off after that finds it at work.
+        """
+        gone = {owner for owner in self._agents_at_work() if not is_owner_alive(owner)}
+        mine = process_token()  # Asked now: nothing slow happens while the database is held.
+        try:
+            with alone(self.db):
+                self.db.refresh(task)
+                if not is_api_senior(self._agent):
+                    self._refuse_second_agent(gone)
+                if is_off(self.db, self._agent):
+                    raise CodingRunError(
+                        "AGENT_SWITCHED_OFF", how_to_switch_on(self.db, self._agent)
+                    )
+                if waits := self._waits_for(task):
+                    # A plan was put before it a moment ago.
+                    raise CodingRunError(
+                        "TASK_NOT_READY", f"'{plain_step_name(waits)}' has to be done first."
+                    )
+                ladder = [
+                    TaskStatus.CREATED,
+                    TaskStatus.PLANNED,
+                    TaskStatus.READY,
+                    TaskStatus.QUEUED,
+                    TaskStatus.ASSIGNED,
+                    TaskStatus.STARTING,
+                    TaskStatus.RUNNING,
+                ]
+                names = [status.value for status in ladder]
+                if task.status == TaskStatus.RUNNING.value:
+                    raise CodingRunError(
+                        "RESOURCES_BUSY", "Another window is working on this step right now."
+                    )
+                # A step that was stopped goes on where it can wait for its turn again.
+                at = names.index(task.status) if task.status in names else 2
+                for target in ladder[at + 1 :]:
+                    transition_task(task.status, target)
+                    task.status = target.value
+                task.started_at = task.started_at or datetime.now(UTC)
+                self.db.add(turn)
+                self.db.add(
+                    TaskCheckpoint(
+                        task_id=task.id,
+                        checkpoint_type="coding_run_started",
+                        payload_json={
+                            "owner": mine,
+                            "worker_id": worker.worker_id,
+                            "session_id": worker.session_id,
+                        },
+                    )
+                )
+                self._set_session(worker, "running")
+        except (CodingRunError, BusyError, InvalidTaskTransition) as exc:
+            self._never_began(worker)
+            if isinstance(exc, InvalidTaskTransition):
+                raise CodingRunError(
+                    "TASK_NOT_READY",
+                    f"Another window has gone on with this step. It is {task.status} now.",
+                ) from exc
+            if isinstance(exc, CodingRunError):
+                raise
+            raise CodingRunError("RESOURCES_BUSY", str(exc)) from exc
+
+    def _waits_for(self, task: Task) -> Task | None:
+        """The plan of ``task``, if nobody has made it yet.
+
+        Other steps may be passed over: a review is worth something before the tests are written.
+        """
+        return (
+            self.db.query(Task)
+            .join(TaskDependency, TaskDependency.depends_on_task_id == Task.id)
+            .filter(
+                TaskDependency.task_id == task.id,
+                Task.role_required == "senior_architect",
+                Task.status.in_(_NOT_DONE_YET),
+            )
+            .populate_existing()
+            .first()
+        )
+
+    def _never_began(self, worker: WorkerRecord) -> None:
+        """Else the agent counts as busy for good."""
+        worker.status = "failed"
+        self._set_session(worker, "failed")
+        self.db.commit()
+
+    async def _admit(self, provider_type: str, project: Project) -> ResourceLease:
+        if is_api_senior(provider_type):
+            # No program runs on this Mac. Each request takes a place for hosted models instead.
+            return ResourceLease(lambda: None)
+        self._refuse_second_agent()
         # One try. This way a place that is given while the person cancels is not lost.
         decision, lease = await self.resources.lease_when_free(
             ExecutionCategory.CODING_AGENT,
@@ -936,6 +1284,8 @@ class CodingRunService:
             parts.append(
                 "Acceptance criteria:\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria)
             )
+        if photos := about_photos(self.db, task):  # Whatever kind of step it is.
+            parts.append(fenced("What is in the photos of the person", photos))
         earlier = self._dependency_results(task)
         if earlier:
             parts.append("Results of the steps before this one:\n" + "\n\n".join(earlier))
@@ -987,9 +1337,10 @@ class CodingRunService:
             parts.extend(_what_gates_found(self._notes))
             if self._not_done:
                 parts.append(
-                    "Something is still missing in that change. Do it as well.\n"
+                    "Something is still missing in that change. Do it as well. If it cannot be "
+                    "done as planned, do it another way that meets the request, and say so.\n"
                     # A free model chose these names, so they are no text of AgentOS.
-                    + fenced("Still missing", "\n".join(self._not_done))
+                    + fenced("Still missing", _without_orders("\n".join(self._not_done)))
                 )
             if self._outside:
                 parts.append(
@@ -1008,8 +1359,16 @@ class CodingRunService:
                 if not read_only and contract_of(task).risk != "high"
                 else ASK_WORKERS.format(workers=MAX_WORKERS, server=self._workers_server)
             )
+        if failed := self._failed_before(task):
+            parts.append(
+                "An earlier attempt at the same request failed. Do it in a way that avoids this.\n"
+                + fenced("What failed", failed)
+            )
         plans = task.role_required == "senior_architect"
         leads_tree = plans and task.name.startswith("[general_task:")
+        if leads_tree or task.role_required == "maker":
+            if before := asked_before(self.db, task):
+                parts.append(f"{STILL_HOLDS}.\n" + fenced("Earlier requests", before))
         rest: list[str] = []
         if leads_tree and project is not None:
             root = Path(project.root_path)
@@ -1048,7 +1407,8 @@ class CodingRunService:
             # before, and each step of that costs the whole session once more.
             looks = not made and not (self._by_patch and correction is not None)
             wish = self._wish(task)
-            if made and project and (facts := facts_shown(Path(project.root_path), wish=wish)):
+            facts = facts_shown(Path(project.root_path), wish=wish) if made and project else ""
+            if facts:
                 parts.append(
                     "The rules and facts of this project. You need not open these files.\n"
                     + fenced("Rules and facts", facts)
@@ -1073,6 +1433,9 @@ class CodingRunService:
                     else "AgentOS runs the checks and programs after you."
                 )
             )
+            if made and plan_before(self.db, task) is None:
+                # Nobody has planned it, so a second result can have been overlooked.
+                parts.append(NAMES_WHAT_IS_MISSING)
             limits = self._limits(task) if made else []
             if limits:
                 parts.append(
@@ -1082,7 +1445,12 @@ class CodingRunService:
             if self._by_patch:
                 # The parts of a text belong together. Of code, only the files at hand are needed.
                 room = 48_000 if made else 24_000
-                there = self._show(self._root_of(task), self._shown_whole(task, paths), room)
+                names = self._shown_whole(task, paths)
+                if made and not any("*" in path or path.endswith("/") for path in paths):
+                    # Given above already, and nothing in them may be changed.
+                    names = [n for n in names if n in paths or f"--- {n} ---\n" not in facts]
+                there = self._show(self._root_of(task), names, room)
+                there = self._tables_cut(task, there, paths)
                 parts.append(fenced("The files as they are now", there))
                 parts.append(EDITS_REQUEST)
         reviews = task.role_required in REVIEWER_ROLES
@@ -1090,6 +1458,17 @@ class CodingRunService:
         if contract_of(task).about_code or any(is_code(path) for path in paths):
             parts.append(REVIEW_QUESTION if reviews else SECURITY_QUESTION)
         return self.redactor.redact_text("\n\n".join(part for part in parts if part))
+
+    def _failed_before(self, task: Task) -> str:
+        """Why the plan before this one failed, if the person had it planned anew."""
+        found = failures_before(self.db, task.parent_task_id)
+        if task.role_required in REVIEWER_ROLES:
+            return ""  # Who reviews judges the change, not what others say about it.
+        # Some of these are the words of a model that has read the project's files.
+        return "\n".join(
+            f"- {_without_orders(str(item)) or 'no reason that can be shown'}"
+            for item in found
+        )
 
     def _limits(self, task: Task) -> list[str]:
         """What is measured about the texts of this step. A lead breaks it easily by its edits."""
@@ -1122,6 +1501,27 @@ class CodingRunService:
             text = text_of(root, name)
             if text is not None and f"--- {name} ---\n{text}" in shown:
                 self._seen_whole[name] = text
+        return shown
+
+    def _tables_cut(self, task: Task, shown: str, paths: list[str]) -> str:
+        """Only the first rows of a long table that a program of the plan reads.
+
+        Nobody adds up 200 rows by reading them. The program does, and its result is measured.
+        """
+        tree = tree_of(self.db, task)
+        for name in {n for p in (tree.outcome.programs if tree else []) for n in p.needs}:
+            text = self._seen_whole.get(name)
+            if PurePosixPath(name).suffix.lower() not in {".csv", ".tsv"} or text is None:
+                continue
+            if any(
+                fnmatch.fnmatch(name, path) or (path.endswith("/") and name.startswith(path))
+                for path in paths
+            ):
+                continue  # Who changes a table has to see all of it.
+            short = _table_in_short(name, text)
+            if short is not None:
+                shown = shown.replace(f"--- {name} ---\n{text}", f"--- {name} ---\n{short}")
+                del self._seen_whole[name]
         return shown
 
     def _shown_whole(self, task: Task, paths: list[str]) -> list[str]:
@@ -1457,7 +1857,8 @@ class CodingRunService:
             adapter = self._api_senior(provider_type)
         adapter = adapter or create_coding_adapter(provider_type)
         self._refuse_other_branch(project, task)
-        workspace = self.workspaces.create_or_resume(project, task)
+        self._refuse_while_another_works(task)
+        workspace = self._copy_of(project, task)
         git_dir = self.workspaces.git_dir(workspace)
         self._refuse_local_filters(workspace)
         paths = [] if read_only else self._active_write_paths(project, task, workspace)
@@ -1466,6 +1867,11 @@ class CodingRunService:
         if type(adapter).__module__ == "app.providers.codex.adapter":
             _refuse_replaced_codex()
         lease = await self._admit(provider_type, project)
+        if is_off(self.db, provider_type):  # Also if that happened since it was chosen.
+            lease.release()
+            raise CodingRunError(
+                "AGENT_SWITCHED_OFF", how_to_switch_on(self.db, provider_type)
+            )
         self._set_aside_strays(project, task, workspace)
         started = time.monotonic()
         try:
@@ -1497,7 +1903,8 @@ class CodingRunService:
             "coding_run_finished",
             level="INFO" if result.status == "completed" else "ERROR",
             component="coding_run",
-            fields=result.model_dump(mode="json", exclude={"output"}),
+            # A doubt can quote a line of a file that is private.
+            fields=result.model_dump(mode="json", exclude={"output", "doubts"}),
         )
         return result
 
@@ -1564,7 +1971,9 @@ class CodingRunService:
             branch=workspace.branch_name,
             write_paths=paths,
         )
-        if paths:
+        if not paths:
+            return worker
+        try:
             self.ownership.claim(
                 project_id=project.id,
                 scope=OwnershipScope(
@@ -1574,14 +1983,27 @@ class CodingRunService:
                     session_id=worker.session_id,
                 ),
             )
+        except OwnershipConflictError as exc:
+            self._never_began(worker)
+            raise CodingRunError("SCOPE_IN_USE", str(exc)) from exc
+        except Exception:
+            self.db.rollback()
+            self._never_began(worker)
+            raise
         return worker
 
     def _advance(self, task: Task, *targets: TaskStatus) -> None:
         for target in targets:
             if task.status == target.value:
                 continue
-            transition_task(task.status, target)
-            task.status = target.value
+            try:
+                move(self.db, task, target)
+            except ChangedElsewhereError:
+                break  # What the person decided in another window stands.
+            except InvalidTaskTransition:
+                if task.status not in {TaskStatus.CANCELLED.value, TaskStatus.PAUSED.value}:
+                    raise
+                break  # The same, and this window knows it already.
         self.db.commit()
 
     async def _run_turn(
@@ -1603,31 +2025,16 @@ class CodingRunService:
             worker_id=worker.worker_id,
             session_id=worker.session_id,
         )
-        start = run_git(workspace.worktree_path, "rev-parse", "HEAD").stdout.strip()
-        branches = branch_tips(project.root_path)
-        settings = shared_settings(project.root_path)
+        try:
+            start = run_git(workspace.worktree_path, "rev-parse", "HEAD").stdout.strip()
+            branches = branch_tips(project.root_path)
+            settings = shared_settings(project.root_path)
+        except Exception:
+            self._never_began(worker)
+            raise
         self._tool_calls = 0
         turn = ProviderTurn(session_id=worker.session_id, status="running")
-        self.db.add(turn)
-        self.db.add(
-            TaskCheckpoint(
-                task_id=task.id,
-                checkpoint_type="coding_run_started",
-                payload_json={"owner": process_token(), "worker_id": worker.worker_id},
-            )
-        )
-        if task.status in {TaskStatus.CREATED.value, TaskStatus.PLANNED.value}:
-            self._advance(task, TaskStatus.PLANNED, TaskStatus.READY)
-        ladder = [
-            TaskStatus.QUEUED,
-            TaskStatus.ASSIGNED,
-            TaskStatus.STARTING,
-            TaskStatus.RUNNING,
-        ]
-        position = next((i + 1 for i, s in enumerate(ladder) if s.value == task.status), 0)
-        task.started_at = task.started_at or datetime.now(UTC)
-        self._set_session(worker, "running")
-        self._advance(task, *ladder[position:])
+        self._begin(task, worker, turn)
 
         provider_session_id = ""
         access = None
@@ -1645,9 +2052,17 @@ class CodingRunService:
             self._proposed = None if read_only else self._apply_proposal(task, workspace, paths)
             if self._proposed is not None:
                 await self._first_run(project, task, workspace, paths)
+                await self._first_look(task, Path(workspace.worktree_path))
+                self._drafted = self._texts_of(workspace, self._proposed[1])
+            private = PrivateFiles.of(self.db, task, Path(workspace.worktree_path))
+            if has_photo_notes(self.db, task.id) and not self._may_hear_of_photos():
+                raise StaysHereError(f"What is in your photos does not go to {self._agent}.")
+            if is_api_senior(self._agent) and (name := self._tells_of(private, task)):
+                raise StaysHereError(f"What belongs to this step may repeat {name}.")
             config = {
                 "effort": self._effort(task, read_only),
                 "agentos_session_id": worker.session_id,
+                "task_id": task.id,
                 "cwd": workspace.worktree_path,
                 "allowed_write_root": workspace.worktree_path,
                 "owned_paths": paths,
@@ -1655,6 +2070,9 @@ class CodingRunService:
                 "approval_resolver": self._permission_resolver(workspace, paths, read_only),
                 "request_timeout_seconds": self.timeout_seconds,
                 "on_event": self._note_event,
+                # For API models on a free plan. They work as a senior, and are hosted all the same.
+                "stays": private.stays,
+                "repeats": private.word_for_word,
                 # Whether an earlier agent already saved work on this task.
                 "earlier_work": not read_only and self._has_commits(workspace),
                 "mcp_servers": access.servers if access is not None else [],
@@ -1672,6 +2090,7 @@ class CodingRunService:
             )
             plans = task.name.startswith("[general_task:plan]")
             config["text_only"] = (judges or plans) and "NOT SHOWN" not in prompt
+            self._still_wanted(task)
             if resume_session_id is None:
                 session = await adapter.create_session(config)
             else:
@@ -1703,6 +2122,13 @@ class CodingRunService:
                     response = await self._measure_again(
                         adapter, provider_session_id, response, task, workspace, paths
                     )
+                if turn_succeeded(response) and self._not_reviewed is None:
+                    result.doubts = await self._last_look(
+                        task, workspace, str(getattr(response, "output", "") or "")
+                    )
+                    self._note_correction(task, workspace, response)
+            # Here, so that a stop in the meantime is settled like any other.
+            await self._close_agent(adapter, provider_session_id)
         except asyncio.CancelledError:
             self.db.rollback()
             await self._stop_agent(adapter, provider_session_id)
@@ -1717,9 +2143,7 @@ class CodingRunService:
             self._save_unfinished(project, task, workspace, start, git_dir)
             self.db.refresh(task)
             self._close(task, worker, turn, TaskStatus(task.status), "cancelled", "cancelled")
-            result.reason_code = "STOPPED"
-            result.message = f"The task was {task.status.lower()} from another window."
-            return result
+            return self._stopped(result, task)
         except Exception as exc:
             # A failed write leaves the database session unusable until it is rolled back, and
             # the task could then never be moved out of RUNNING.
@@ -1733,6 +2157,10 @@ class CodingRunService:
             code = _failure_code(
                 detail, "AGENT_ERROR", used_tools=self._tool_calls > 0, used_tokens=False
             )
+            if isinstance(exc, StaysHereError):
+                code = "AGENT_NOT_ALLOWED"
+                if is_api_senior(self._agent):
+                    detail += f" {self._agent} is hosted on a free plan and may not get that."
             return self._fail(result, task, worker, turn, workspace, code, detail)
         finally:
             if access is not None:
@@ -1743,7 +2171,6 @@ class CodingRunService:
                     "The Git settings of your project (.git/config) changed while the agent "
                     "worked. If that was not you, look at them before you use Git there."
                 )
-        await self._close_agent(adapter, provider_session_id)
         self._end_jobs(task)
         problem = self._settle_git(project, task, workspace, start, git_dir)
 
@@ -1812,9 +2239,53 @@ class CodingRunService:
             detail = f"{type(exc).__name__}: {exc}"
             return self._fail(result, task, worker, turn, workspace, "NOT_FINISHED", detail)
 
+    def _may_hear_of_photos(self) -> bool:
+        """What a model saw in a photo goes no further than the photo. Antigravity is Google's."""
+        return may_hear_of_photos(self._agent)
+
+    def _tells_of(self, private: PrivateFiles, task: Task) -> str | None:
+        """The private file that a remark, a program or a plan tells of, in whatever words.
+
+        The whole prompt holds many numbers of its own, so there only whole lines count. These
+        parts come from somebody who could read everything.
+        """
+        asked, tried = requested_correction(self.db, task) or {}, self._notes.get("tried")
+        output, reason = str(asked.get("output") or ""), str(asked.get("reason") or "")
+        if tried is not None:
+            output += "\n".join(["", *tried.facts, *tried.problems, *tried.texts.values()])
+        if reason and (
+            name := private.in_remark(reason, tables=not contract_of(task).about_code)
+        ):
+            return name
+        if name := self._printed_private(private, task, output):
+            return name
+        review_id = str(asked.get("review_task_id") or "")
+        told = [
+            plan_before(self.db, task) or "", *self._dependency_results(task),
+            (self._artifact_text(review_id, "worker_result") if review_id else None) or "",
+            *(_message_text(item) for item in self._waiting_messages(task)),
+            self._failed_before(task) or "",
+            (self._review_material(task) or "") if task.role_required in REVIEWER_ROLES else "",
+        ]  # fmt: skip
+        return next((name for text in told if (name := private.in_work(text))), None)
+
+    def _printed_private(self, private: PrivateFiles, task: Task, output: str) -> str | None:
+        """What a program or a test printed can be a key without any word beside it."""
+        if not output.strip():
+            return None
+        if tracks_secrets(self._root_of(task)):
+            return KEYS
+        return private.in_output(output)
+
     async def _say_to(self, adapter: Any, session_id: str, text: str, task: Task) -> Any:
         """One message to the agent, and what its answer cost."""
         message = self.redactor.redact_text(text)
+        self._still_wanted(task)
+        if is_api_senior(self._agent):
+            # It works as a senior, on a free plan that is hosted all the same.
+            name = PrivateFiles.of(self.db, task, self._root_of(task)).word_for_word(message)
+            if name is not None:
+                raise StaysHereError(f"The task repeats what stands in {name}.")
         response = await self._watch(adapter.send_message(session_id, message), task.id)
         self._spent.append(getattr(response, "usage", None))
         return response
@@ -1852,6 +2323,12 @@ class CodingRunService:
             return response  # Nothing was run, or nothing was changed since.
         tried = self._try_programs(project, task, root, f"{self._agent} wrote this version.")
         if not tried.allowed or not tried.problems:
+            return response
+        if is_api_senior(self._agent) and self._printed_private(
+            PrivateFiles.of(self.db, task, root), task, "\n".join([*tried.problems, *tried.facts])
+        ):
+            # The work is kept. Whoever corrects it is looked at first.
+            self._tell(f"The version of {self._agent} did not work. See the result of the run.")
             return response
         self._tell(f"The version of {self._agent} did not work. It gets one more try.")
         why = "AgentOS ran your version, with a yes of the person, and it does not work yet."
@@ -1904,7 +2381,11 @@ class CodingRunService:
         tree = tree_of(self.db, task)
         if self._proposed is None or self.human_actor is None:
             return  # Nobody is there to allow it.
-        if tree is None or not tree.outcome.programs or contract_of(task).risk == "high":
+        if contract_of(task).risk == "high":
+            return
+        if tree is None or not tree.outcome.programs:
+            if contract_of(task).about_code:
+                await self._first_checks(project, task, workspace, paths)
             return
         by, names, _diff = self._proposed
         root = Path(workspace.worktree_path)
@@ -1930,11 +2411,697 @@ class CodingRunService:
             if failed:
                 points.append(f"Tried before, and it failed as well: {'; '.join(failed)}")
             failed.append(tried.problems[0].strip().splitlines()[-1][:300])
-            if not await self._mend_file(task, root, script, points, paths):
+            self._stumbled.append(tried.problems[0][-600:])
+            # The last line of a crash can quote a row of a private table.
+            if PrivateFiles.of(self.db, task, root).in_output("\n".join(points)) is not None:
                 break
+            if tracks_secrets(root) or not await self._mend_file(task, root, script, points, paths):
+                break
+            self._proposed = by, names, self._diff_now(root, names)
+
+    async def _first_look(self, task: Task, root: Path) -> None:
+        """Let a free model look at the pictures before the senior judges.
+
+        A label that is cut off then costs nothing: the senior puts it right in the same turn.
+        """
+        if self._proposed is None or contract_of(task).risk == "high":
+            return
+        tree, tried = tree_of(self.db, task), self._notes.get("tried")
+        ran = tree is not None and tried is not None and tried.ran and bool(tree.outcome.programs)
+        try:
+            pages = self._drawn(root, [name for name in self._proposed[1] if is_page(name)])
+            _ids, seen = await self._pictures_seen(task, tree, root, pages, ran=ran)
+            read = {name: text for name, text in self._page_texts.items() if name in pages}
+            said: list[str] = []  # What a page says is no secret of a picture.
+            if read and self.look is not None and tree is not None:
+                self._tell(f"A free model reads {', '.join(read)}. Ctrl+C skips that.")
+                facts = await self._looked(self.look(task, read, {}, self._by_scripts), task)
+                said = list(facts.doubts) if facts is not None else []
+        except _StoppedElsewhereError:
+            raise
+        except Exception as exc:  # The senior can judge without it.
+            log_event("first_look_failed", component="coding_run", fields={"error": repr(exc)})
+            return
+        measured = {item.file for item in seen.entries if item.by == "program"}
+        # What stands in a picture comes back in words, and those may not go where it may not.
+        provider, _, model = self._agent.partition(":")
+        words = not is_api_senior(self._agent) or (may_see(provider, model) and not self._own_shown)
+        points = [
+            self.redactor.redact_text(" ".join(item.split()))[:300]
+            for item in [*said, *seen.doubts]
+            if words or item in said or any(item.startswith(f"{name}{OPENED}") for name in measured)
+        ]
+        if points:
+            safe = _without_orders("\n".join(points)).split("\n")
+            self._notes["open"] = [*(self._notes.get("open") or []), *safe]
+
+    @staticmethod
+    def _drawn(root: Path, names: Iterable[str]) -> dict[str, str]:
+        """Pages and pictures of the change, with the name that Git gives to their content."""
+        found = {}
+        for name in names:
+            with suppress(OSError):  # It can go away at any time.
+                path = plain_file(root, name) if can_be_seen(name) else None
+                if path is not None and path.stat().st_size <= MAX_FILE_BYTES:
+                    found[name] = blob_id(path.read_bytes())
+        return found
+
+    def _diff_now(self, root: Path, names: list[str]) -> str:
         now = {name: (self._saved_text(root, name), self._text(root, name)) for name in names}
-        diff = as_diff({n: (old, new) for n, (old, new) in now.items() if new is not None})
-        self._proposed = by, names, diff
+        return as_diff({n: (old, new) for n, (old, new) in now.items() if new is not None})
+
+    async def _first_checks(
+        self, project: Project, task: Task, workspace: Workspace, paths: list[str]
+    ) -> None:
+        """The project's own checks, before a senior reads code that a free model wrote.
+
+        A failed test was found only after the review before, and cost a second one.
+        """
+        assert self._proposed is not None and self.human_actor is not None
+        by, names, _diff = self._proposed
+        root = Path(workspace.worktree_path)
+        runner, human = VerificationRunner(self.db), self.human_actor
+        if not runner.discover_commands(project.root_path):
+            return
+        if self._not_done:
+            return  # Tests of something that is still missing fail, and that says nothing.
+        why = f"A free model wrote this change, and {self._agent} has not read it yet."
+        for left in (1, 0):
+            self.db.commit()
+            try:
+                tried = self.in_terminal(
+                    lambda: try_checks(
+                        runner, project, root, since=self._since, human_actor=human, by=why
+                    )
+                )
+            except KeyboardInterrupt:
+                raise asyncio.CancelledError from None
+            self.db.commit()
+            if tried is None or not tried.allowed:
+                self._notes["tried"] = None
+                break
+            self._notes["tried"] = tried
+            said = "\n".join(tried.problems)
+            # A test that broke is named first, then what it tests.
+            broken = sorted((n for n in names if n in said), key=lambda n: "test" not in n)
+            if said and not broken:
+                tried.problems.append(
+                    "It names no file of this change. Either the change broke it, or it failed "
+                    "before. Find out which. Put it right if it was the change, else only say so."
+                )
+            if not broken or not left or self.mend is None or security_signals(said):
+                break
+            if tracks_secrets(root):
+                break  # A test could have printed what no model may see. A senior is asked instead.
+            self._tell(f"A check failed. {broken[0]} goes back to a free model.")
+            self._stumbled.append(said[-600:])
+            points = [said, "Do not weaken or remove a test to make it pass."]
+            if not await self._mend_file(task, root, broken[0], points, paths):
+                break
+            self._proposed = by, names, self._diff_now(root, names)
+
+    async def _last_look(self, task: Task, workspace: Workspace, said: str = "") -> list[str]:
+        """What is still doubtful about the texts as the lead left them, for the person.
+
+        A lead takes out too much or leaves the old lines in, and all conditions are still met. A
+        weak model can be wrong about that, so it costs no senior turn and changes nothing. It is
+        never put into the answer of the lead, which is read for limits and for security.
+        """
+        self._judged = True
+        tree = tree_of(self.db, task)
+        if tree is None:
+            return await self._pages_of_code(task, workspace)
+        root, wish = Path(workspace.worktree_path), self._wish(task)
+        if (names := self._names_of_change(workspace)) is None:
+            return []
+        # Pages and pictures of the change itself.
+        drawn = self._drawn(root, names)
+        if contract_of(task).risk == "high":
+            made = self._drawn_by_programs(task, tree)
+            why = "a change that can touch security is left to the senior and to you"
+            keep_record(self.db, task, drawn, made, _nobody_looked({**drawn, **made}, why))
+            self.db.commit()
+            return []
+        texts = {
+            name: text
+            for name in names
+            if not may_hold_code(name) and not steers(name)
+            if (text := self._text(root, name)) is not None
+        }
+        # What was read, by the name that Git gives it. The agent's session is still open.
+        ids = drawn | {name: blob_id((root / name).read_bytes()) for name in texts}
+        clean = self.redactor.redact_text  # Before a text is taken apart into lines.
+        texts = {name: clean(text) for name, text in texts.items()}
+        doubts: list[str] = []
+        entries = _nobody_looked(
+            [name for name in drawn if not is_page(name)],
+            "a free model only looks at pictures that a program made",
+        )
+        for item in _named_missing(clean(said)):
+            doubts.append(f"The senior says that nobody made this: {item}")
+            entries.append(Entry(dimension="completeness", file=next(iter(texts), ""),
+                                 what=item, result="open",
+                                 why="you asked for it, and it is in none of the files"))
+
+        def note(name: str, what: str, wrong: str) -> None:
+            """What is wrong in the finished text by itself. That it is not says very little."""
+            found = Entry(dimension="usability", file=name, what=what, result="not ok", why=wrong)
+            found.by, found.basis = "program", "measured"
+            entries.append(found)
+
+        for name, text in texts.items():
+            absent = absent_files(name, text, lambda file: self._is_there(task, root, file))
+            if absent:
+                note(name, "the files that it names are there", ", ".join(absent[:8]))
+                doubts.append(f"{name} names files that do not exist: {', '.join(absent[:8])}")
+        ran = self._tried is not None and self._tried[0] == version_of(root)
+        ran = ran and self._tried is not None and self._tried[1].ran and self._tried[1].allowed
+        made_texts = self._tried[1].texts if ran and self._tried is not None else {}
+        made = {name: text_id(text) for name, text in made_texts.items()}
+        made_texts = {name: clean(text) for name, text in made_texts.items()}
+        for name, text in {**texts, **made_texts}.items():
+            if line := said_twice(name, text):
+                note(name, "nothing stands there twice", line)
+                doubts.append(f'{name}: {TWICE}: "{line[:120]}"')
+        pages = {name: number for name, number in drawn.items() if is_page(name)}
+        shapes, looked = await self._pictures_seen(task, tree, root, pages, ran=ran)
+        made |= shapes
+        # What a page says is a text as well: a wrong price on it was compared with nothing.
+        read = {name: text for name, text in self._page_texts.items() if name in {*ids, *made}}
+        everything = {**texts, **made_texts, **{n: at_first(text) for n, text in read.items()}}
+        if made_texts:
+            if self._all_may_be_shown(task, root):
+                texts |= made_texts
+        # A plan can give a new file the name of a private one, or fill it from there.
+        private = PrivateFiles.of(self.db, task, root)
+        shown = {
+            name: text for name, text in texts.items()
+            if may_be_shown(name, wish) and not private.stays(name)
+            and private.in_work(text) is None
+        }  # fmt: skip
+        shown |= {n: text for n, text in read.items() if n in pages
+                  or self._all_may_be_shown(task, root)}  # fmt: skip
+        doubts += looked.doubts
+        entries += looked.entries
+        if self.look is not None and shown:
+            self._tell("A free model reads the result once more. Ctrl+C skips that.")
+            if (seen := await self._looked(
+                self.look(task, shown, {}, self._by_scripts), task
+            )) is not None:
+                doubts += seen.doubts
+                entries += seen.entries
+        if len(everything) > 1:
+            entries.append(not_read_together(list(everything)))
+            # Files that no model has seen come first, if there is not room for all.
+            order = sorted(everything, key=lambda name: name in shown)
+            more, open_ones = self._unseen_differences(
+                {name: everything[name] for name in order},
+                frozenset(item.what for item in entries if item.dimension == "consistency"),
+            )
+            entries, doubts = [*entries, *open_ones], [*doubts, *more]
+        facts = {"task_id": task.id, "doubts": len(doubts)}
+        log_event("last_look", component="coding_run", fields=facts)
+        doubts = [self.redactor.redact_text(" ".join(item.split()))[:300] for item in doubts]
+        if len(doubts) > MAX_DOUBTS:
+            doubts = [*doubts[:MAX_DOUBTS], f"and {len(doubts) - MAX_DOUBTS} more like these"]
+        read = [name for name in {**texts, **made} if is_text(name)]
+        entries += not_asked(tree.questions, read, entries)
+        try:
+            keep_record(self.db, task, ids, made, entries)
+        except ValueError as exc:  # A record is no reason to lose the work.
+            log_event("quality_record_failed", component="coding_run", fields={"error": repr(exc)})
+        # Whoever decides about the change later has to see them too.
+        self.db.add(
+            TaskCheckpoint(
+                task_id=task.id, checkpoint_type=LAST_LOOK, payload_json={"doubts": doubts}
+            )
+        )
+        self.db.commit()
+        return doubts
+
+    def _names_of_change(self, workspace: Workspace) -> list[str] | None:
+        """The files of this change. ``None`` if Git cannot say it: then nothing is looked at.
+
+        The work is done by now. Whoever saves it finds the same, repairs it or says it.
+        """
+        try:
+            changed = self.workspaces.inspect_changes(workspace)["files"]
+            return sorted({*map(str, changed), *self._committed_files(workspace)})  # type: ignore[call-overload]
+        except Exception as exc:
+            log_event("last_look_failed", component="coding_run", fields={"error": repr(exc)})
+            return None
+
+    async def _pages_of_code(self, task: Task, workspace: Workspace) -> list[str]:
+        """A website is code, and has no plan with parts. Its pages can be looked at as well."""
+        root = Path(workspace.worktree_path)
+        drawn = self._drawn(root, self._names_of_change(workspace) or [])
+        if not drawn:
+            return []
+        pages = {name: number for name, number in drawn.items() if is_page(name)}
+        others = [name for name in drawn if name not in pages]
+        entries = _nobody_looked(others, "it is part of the change, and no program made it")
+        doubts: list[str] = []
+        if contract_of(task).risk == "high":
+            why = "a change that can touch security is left to the senior and to you"
+            entries += _nobody_looked(pages, why)
+        elif pages:
+            _ids, seen = await self._pictures_seen(task, None, root, pages, ran=False)
+            entries, doubts = [*entries, *seen.entries], list(seen.doubts)
+        clean = self.redactor.redact_text
+        doubts = [clean(" ".join(item.split()))[:300] for item in doubts][:MAX_DOUBTS]
+        keep_record(self.db, task, drawn, {}, entries)
+        self.db.add(
+            TaskCheckpoint(
+                task_id=task.id, checkpoint_type=LAST_LOOK, payload_json={"doubts": doubts}
+            )
+        )
+        self.db.commit()
+        return doubts
+
+    async def _looked(self, look: Awaitable[Looked | None], task: Task) -> Looked | None:
+        """Wait for what a free model says. Whatever goes wrong there, the work is kept."""
+        self.db.commit()  # The free model has a session of its own.
+        seen = None
+        try:
+            seen = await self._watch(asyncio.wait_for(look, LOOK_SECONDS), task.id)
+            if seen is None or not seen.heard:
+                self._tell("No free model could look at it.")
+        except asyncio.CancelledError:
+            self._skipped()
+        except _StoppedElsewhereError:
+            raise
+        except Exception as exc:  # The work is done and reviewed. Nothing of it may be lost.
+            log_event("last_look_failed", component="coding_run", fields={"error": repr(exc)})
+            self._tell("No free model could look at it.")
+        self.db.expire_all()
+        return seen
+
+    def _skipped(self) -> None:
+        """Ctrl+C while something is only looked at. The work itself must not be thrown away."""
+        from app.tui.stopping import go_on
+
+        if (current := asyncio.current_task()) is not None:
+            current.uncancel()
+        go_on()
+        self._tell(
+            "The last look is skipped. The work of the senior is kept."
+            if self._judged
+            else "That look is skipped. The senior judges without it."
+        )
+
+    async def _pictures_seen(
+        self, task: Task, tree: Tree | None, root: Path, pages: dict[str, str], *, ran: bool
+    ) -> tuple[dict[str, str], Looked]:
+        """What a free model sees in the pictures that the programs made just now, and in pages.
+
+        Each one that nobody has looked at gets an entry that says so, with the reason. ``pages``
+        are those of the change itself, with the name that Git gives to their content.
+        """
+        folder = results_folder(task.project_id, task.id)
+        ids = self._drawn_by_programs(task, tree) if ran and tree is not None else {}
+        if not ids and not pages:
+            return {}, Looked()
+        both = {**ids, **pages, "": version_of(root) if pages else ""}
+        if self._eyes is not None and self._eyes[0] == both:
+            return ids, self._eyes[1]  # The same ones as before the senior judged.
+        self.db.commit()
+        opened = await self._open_pages(task, root, folder, ids, pages)
+        self._page_texts, unread = self._readable_pages(task, root, opened)
+        clean = self.redactor.redact_text
+        self._by_scripts = {n: set(map(clean, lines)) for n, lines in opened.by_scripts.items()}
+        pictures, left = read_pictures(folder, [name for name in ids if not is_page(name)])
+        pictures |= opened.pictures
+        left |= opened.left
+        for name in list(pictures)[MAX_LOOKED_AT:]:
+            left[name] = f"a free model looks at {MAX_LOOKED_AT} pictures of a task"
+            del pictures[name]
+        by_programs = own_pictures(root, tree) if ids and tree is not None else []
+        own = list(dict.fromkeys([*by_programs, *opened.photos])) if pictures else []
+        self._own_shown = bool(own)
+        why = self._why_not_shown(task, root, tree, pictures, opened) if pictures else ""
+        if pictures and not why:
+            why = self._person_lets_see(task, pictures, own)
+            # The question can have stood there for a while, and something was switched off.
+            why = why or self._why_not_shown(task, root, tree, pictures, opened)
+        if why:
+            left |= dict.fromkeys(pictures, why)
+            pictures = {}
+        seen = Looked()
+        if pictures and self.look is not None:
+            note_sent(self.db, task, pictures, who_sees(self.db))
+            self._tell(f"A free model looks at {', '.join(pictures)}. Ctrl+C skips that.")
+            seen = await self._looked(self.look(task, {}, pictures), task) or seen
+        heard = {item.file for item in seen.entries}
+        left |= {name: "no free model has answered" for name in pictures if name not in heard}
+        nobody = [entry for name, why in left.items() for entry in _nobody_looked([name], why)]
+        nobody += [
+            Entry(dimension="correctness", file=name, what="what it says", result="open", why=why)
+            for name, why in unread.items()
+        ]
+        found = Looked(
+            doubts=[*opened.doubts, *seen.doubts],
+            entries=[*opened.entries, *seen.entries, *nobody],
+            heard=seen.heard,
+        )
+        self._eyes = both, found
+        return ids, found
+
+    def _readable_pages(
+        self, task: Task, root: Path, opened: Opened
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """What the pages say, if a free model may read it, and why the others stay here."""
+        private, wish = PrivateFiles.of(self.db, task, root), self._wish(task)
+        why = self._why_not_read(task, root, private, opened)
+        clean, texts, left = self.redactor.redact_text, {}, {}
+        for name, text in opened.texts.items():
+            if not text.strip():
+                continue
+            if why:
+                left[name] = why
+            elif not may_be_shown(name, wish) or private.stays(name):
+                left[name] = "its name sounds private, and your request does not name it"
+            elif private.in_work(text) is not None:
+                left[name] = "something private stands on it"
+            elif detect_prompt_injections(text):
+                left[name] = "words on it read like orders to an AI, so no free model gets it"
+            else:
+                texts[name] = clean(text)
+        return texts, left
+
+    def _why_not_read(
+        self, task: Task, root: Path, private: PrivateFiles, opened: Opened
+    ) -> str:
+        """Why the words of the pages stay here, because of the files that they got."""
+        for source in opened.sources:
+            if (kept := private.in_work(source)) is not None:
+                if is_refused(kept, private.words):  # Named by the person, so it is no secret.
+                    return f"a page reads {kept}: {how_to_release(kept, private.words)}"
+                return "a page reads something private"
+        # Only the words of the person count for files that were there before: a plan names what it
+        # likes, and nobody has looked at what a script reads by itself.
+        words = self._words_of_the_person(task)
+        for name, made in opened.given.items():
+            if made and (kept := self._may_not_be_shown(task, root)) is not None:
+                return f"a program made {name}, and it can read {kept}"
+            if not made and needs_a_word(name, words) and self._was_there(task, name):
+                return f"a page reads {name}: {how_to_release(name, words)}"
+        return ""
+
+    def _words_of_the_person(self, task: Task) -> str:
+        """Without the plan: that one names what it likes."""
+        return f"{wish_of(task)}\n{asked_before(self.db, task)}"
+
+    def _was_there(self, task: Task, name: str) -> bool:
+        """Whether the person had this file before. If nobody can tell, they had.
+
+        They can have deleted it since the task began, so its first commit counts as well.
+        """
+        project = self.db.get(Project, task.project_id)
+        if project is None or os.path.lexists(Path(project.root_path) / name):
+            return True
+        workspace = self.db.get(Workspace, task.workspace_id) if task.workspace_id else None
+        facts = (workspace.file_ownership_json or {}) if workspace is not None else {}
+        for commit in dict.fromkeys(["HEAD", str(facts.get("base_commit") or "HEAD")]):
+            found = run_git(Path(project.root_path), "ls-tree", "-r", "-z", "--name-only", commit,
+                            check=False)  # fmt: skip
+            names = {item.casefold() for item in found.stdout.split("\0")}
+            if found.returncode != 0 or name.casefold() in names:
+                return True
+        return False
+
+    async def _open_pages(
+        self, task: Task, root: Path, folder: Path, ids: dict[str, str], pages: dict[str, str]
+    ) -> Opened:
+        """Open the pages of this change in a browser that has no network."""
+        names = [*pages, *(name for name in ids if is_page(name) and name not in pages)]
+        if not names:
+            return Opened()
+        policy, damaged = PolicyService().load_with_status()
+        if damaged or not policy.open_pages:
+            return Opened(left=dict.fromkeys(names, "pages are switched off (agentos policy show)"))
+        if reason := why_not():
+            return Opened(left=dict.fromkeys(names, reason))
+        _decision, lease = await self.resources.lease_when_free(
+            ExecutionCategory.PAGE_BROWSER, provider_type="browser", project_id=task.project_id
+        )
+        if lease is None:
+            return Opened(left=dict.fromkeys(names, "there is no room for a browser now"))
+        self._tell(
+            f"Opening {', '.join(names[:3])} in an invisible browser, without a network. Ctrl+C "
+            "skips that."
+        )
+        stop, stays = threading.Event(), PrivateFiles.of(self.db, task, root).stays
+        with lease:
+            try:
+                return await asyncio.to_thread(
+                    open_pages, names, dict.fromkeys(ids, folder), root, stays, stop
+                )
+            except asyncio.CancelledError:
+                stop.set()
+                self._skipped()
+                return Opened(left=dict.fromkeys(names, "you skipped it"))
+            except Exception as exc:  # The work is done and reviewed. Nothing of it may be lost.
+                log_event("pages_failed", component="coding_run", fields={"error": repr(exc)})
+                return Opened(left=dict.fromkeys(names, "the browser stopped"))
+
+    @staticmethod
+    def _drawn_by_programs(task: Task, tree: Tree) -> dict[str, str]:
+        """The pictures, clips and pages that programs of the plan have made, by their content."""
+        folder = results_folder(task.project_id, task.id)
+        names = [name for item in tree.outcome.programs for name in item.creates]
+        found = {}
+        for name in names:
+            with suppress(OSError):  # It can go away at any time. The work of the senior is done.
+                if can_be_seen(name) and plain_file(folder, name) is not None:
+                    found[name] = digest_of(folder / name)
+        return found
+
+    def _why_not_shown(
+        self, task: Task, root: Path, tree: Tree | None, pictures: dict[str, Picture],
+        opened: Opened,
+    ) -> str:  # fmt: skip
+        """Why no free model may see what this task has drawn. Empty if one may."""
+        policy, damaged = PolicyService().load_with_status()
+        if damaged:
+            return "the settings cannot be read (agentos policy show), so nothing is shown"
+        if not policy.show_pictures:
+            return "pictures are switched off (agentos policy set --show-pictures)"
+        if self.local_only:
+            return "in this mode nothing leaves this Mac"
+        if self.look is None or not who_sees(self.db):
+            return f"no model has shown that it sees pictures ({how_to_see(self.db)})"
+        if (name := self._may_not_be_shown(task, root)) == KEYS:  # Nobody is asked to name them.
+            return f"{KEYS} is here, and a program can read it, so the picture stays here"
+        if name is not None:
+            return (
+                f"{name} is in this project, and a program can read it, so the picture stays here. "
+                f"To change that: {how_to_release(name, self._words_of_the_person(task))}"
+            )
+        # A senior can have written into the script what stands in a file that Git does not know.
+        private = PrivateFiles.of(self.db, task, root)
+        if name := next((item for item in pictures if private.stays(item)), None):
+            return f"{name} sounds private"
+        programs = tree.outcome.programs if tree is not None else []
+        told = [" ".join(program.argv) for program in programs]
+        told += [*opened.texts.values(), *opened.sources]
+        # Also a module that a function brings in later, or that Python starts by its name.
+        told += [text_of(root, n) or "" for n in (self._proposed or ("", [], ""))[1] if is_code(n)]
+        for program in programs:
+            script = script_of(program.argv)
+            told += [text_of(root, n) or "" for n in (shown_with(root, script) if script else [])]
+        if self._tried is not None:
+            told += [*self._tried[1].texts.values(), *self._tried[1].facts]
+        if name := next((found for text in told if (found := private.in_work(text))), None):
+            return f"the program knows something from {name}, which stays here"
+        return ""
+
+    def _person_lets_see(
+        self, task: Task, pictures: dict[str, Picture], own: list[str]
+    ) -> str:
+        """Ask once for each task where the mode wants it, and always about the person's photos.
+
+        Returns why not, or nothing.
+        """
+        check = self.guard.check("show_photo" if own else "show_picture")
+        if check.allowed:
+            return ""
+        if not check.requires_confirmation or self.guard.mode.value in {"READ_ONLY", "PLAN"}:
+            return "pictures are not shown in this mode"
+        who = who_sees(self.db)
+        if (said := decided(self.db, task, who, bool(own))) is None:
+            if self.human_actor is None:
+                return "nobody was there who could be asked"
+            self.db.commit()
+            try:
+                said = self.in_terminal(lambda: ask_to_show(pictures, who, own))
+            except KeyboardInterrupt:
+                raise asyncio.CancelledError from None
+            if said is None:
+                return "nobody has said that it may be shown"
+            keep_decision(self.db, task, list(pictures), who, own=bool(own), yes=said,
+                          human=self.human_actor)  # fmt: skip
+        return "" if said else "you kept it here"
+
+    @staticmethod
+    def _unseen_differences(
+        texts: dict[str, str], known: frozenset[str]
+    ) -> tuple[list[str], list[Entry]]:
+        """Values that differ between files, without those that are ``known`` from the last look."""
+        said = {name: lines_of(name, text) for name, text in texts.items()}
+        doubts, entries = [], []
+        lines = {name: found for name, found in said.items() if found}
+        for pair in suspicions(lines, known=known).pairs:
+            why = "no free model was asked about these two files"
+            entries.append(Entry(dimension="consistency", file=pair.file, also=[pair.other],
+                                 what=str(pair), result="open", why=why))  # fmt: skip
+            if pair.alike:
+                doubts.append(f"{MAY_DISAGREE}: {pair}")
+        return doubts, entries
+
+    def _is_there(self, task: Task, root: Path, name: str) -> bool:
+        tree = tree_of(self.db, task)
+        if tree is not None and any(name in item.creates for item in tree.outcome.programs):
+            return True
+        project = self.db.get(Project, task.project_id)
+        # Pictures that Git leaves out are in the project, not in the separate copy.
+        places = [root, *([Path(project.root_path)] if project is not None else [])]
+        return any(os.path.exists(place / name) for place in places)
+
+    def _all_may_be_shown(self, task: Task, root: Path) -> bool:
+        """Whether a free model may see what a program printed or worked out."""
+        return self._may_not_be_shown(task, root) is None
+
+    def _may_not_be_shown(self, task: Task, root: Path) -> str | None:
+        """The file for which a result has to stay here.
+
+        What comes out of a private file is as private, and a program can read all that is in its
+        copy. Only the words of the person count here: a plan names what it likes.
+        """
+        if tracks_secrets(root):
+            return KEYS
+        tree = tree_of(self.db, task)
+        words = self._words_of_the_person(task)
+        near = [name for item in tree.outcome.programs for name in item.needs] if tree else []
+        project = self.db.get(Project, task.project_id)
+        # A link with a harmless name can lead to a private file.
+        for name in list(near) if project is not None else []:
+            real = os.path.realpath(Path(project.root_path) / name)
+            top = os.path.realpath(project.root_path)
+            if not real.startswith(f"{top}{os.sep}"):
+                return f"{name} (it leads out of the project)"
+            near.append(os.path.relpath(real, top))
+        # A program reads these for sure, so "application.yml" with its password is no exception.
+        if (name := next((n for n in near if not may_be_shown(n, words)), None)) is not None:
+            return name
+        near = project_files(root)
+        return next(
+            (n for n in near if not may_be_shown(n, words) and not says_how_it_is_built(n)), None
+        )
+
+    def _texts_of(self, workspace: Workspace, names: list[str]) -> dict[str, str]:
+        root = Path(workspace.worktree_path)
+        return {name: text for name in names if (text := self._text(root, name)) is not None}
+
+    def _note_correction(self, task: Task, workspace: Workspace, response: Any) -> None:
+        """Keep what the senior corrected. A free model learns from it when the next task begins.
+
+        Not now: after a large task all free models have reached their limit of the minute, and
+        whether the correction was right is known only when the person takes it.
+        """
+        try:
+            drafts, given_before = begun_with(self.db, task)
+            forget(self.db, task)  # Also if nothing new is kept: that change was refused.
+            self.db.commit()
+            if not switched_on() or self.local_only:
+                return
+            self._drafted = {**self._drafted, **drafts}
+            found = self._correction(task, workspace, str(getattr(response, "output", "") or ""))
+            if found is not None:
+                patch = newest_patch(self.db, task)
+                given = ((patch.metadata_json if patch else None) or {}).get("lessons") or []
+                given = dict.fromkeys([*given_before, *map(str, given)])
+                remember(self.db, task, found, [*given], self._drafted)
+            self.db.commit()
+        except Exception as exc:  # The work is done and reviewed. Nothing of it may be lost.
+            self.db.rollback()
+            log_event("correction_not_kept", component="coding_run", fields={"error": repr(exc)})
+
+    def _correction(self, task: Task, workspace: Workspace, said: str) -> dict[str, Any] | None:
+        """What a free model may see of it. ``None`` for what never goes to one.
+
+        A senior has often read more than a free model may, so its own words are left out. An empty
+        one says that all was right.
+        """
+        root_task = self.db.get(Task, task.parent_task_id) if task.parent_task_id else None
+        if root_task is not None and is_senior_only(self.db, root_task):
+            return None
+        if has_photo_notes(self.db, task.id):
+            return None  # A lesson lives longer than the request, and any free model may get it.
+        asked = requested_correction(self.db, task) or {}
+        person_said = str(asked.get("reason") or "") if asked.get("said_by") == "person" else ""
+        if not (self._drafted or person_said):
+            return None
+        root = Path(workspace.worktree_path)
+        # A plan names what it likes. Only the words of the person release a private file.
+        wish = f"{wish_of(task)}\n{asked_before(self.db, task)}"
+        concerns = flagged(said) is not None and not only_input(said)
+        concerns = concerns or bool(security_signals(person_said))
+        code = contract_of(task).about_code or any(map(is_code, self._drafted))
+        if contract_of(task).risk == "high" or concerns or (code and tracks_secrets(root)):
+            return None
+        now = self._texts_of(workspace, [*self._drafted])
+        changes = {
+            name: (before, now[name])
+            for name, before in self._drafted.items()
+            if name in now and what_changed(before, now[name], code=is_code(name))
+        }
+        # Also what the senior has just written, which is not committed yet.
+        written = map(str, self.workspaces.inspect_changes(workspace)["files"])  # type: ignore[call-overload]
+        committed = self._committed_files(workspace)
+        files = list(dict.fromkeys([*self._drafted, *written, *committed]))
+        # A senior can have written what stands in a private file into a script.
+        open_project = self._all_may_be_shown(task, root)
+        private = {
+            name for name in files
+            if not (open_project if is_code(name) else may_be_shown(name, wish))
+        }  # fmt: skip
+        stays = PrivateFiles.of(self.db, task, root)
+        said_private = bool(person_said) and (
+            stays.in_remark(person_said, tables=not code) is not None
+        )
+        private |= {
+            name for name, (before, after) in changes.items()
+            if stays.in_work(after) is not None
+            # Then the senior has written it into the text, too.
+            or (said_private and carries(person_said, before or "", after))
+        }  # fmt: skip
+        if private or said_private:
+            person_said = ""  # It can be about what stands in there.
+        changes = {name: texts for name, texts in changes.items() if name not in private}
+        failed = self._stumbled if open_project else []
+        if not (changes or person_said or failed):
+            return None if private else {}
+        return packet_for(
+            wish_of(task),
+            changes,
+            files=[*changes] or [name for name in files if name not in private],
+            person_said=person_said,
+            failed=failed,
+            sure=[
+                {"file": name, "rule": NO_MISSING_FILES, "wrong": gone[0]}
+                for name, (before, after) in changes.items()
+                if (gone := self._missing_until_now(task, root, name, before, after))
+            ],
+        )
+
+    def _missing_until_now(
+        self, task: Task, root: Path, name: str, before: str, after: str
+    ) -> list[str]:
+        """Files that the draft named, that do not exist, and that the senior took out."""
+        if is_code(name):
+            return []
+        absent = absent_files(name, before, lambda file: self._is_there(task, root, file))
+        return [file for file in absent if file not in after]
 
     async def _measure_again(
         self,
@@ -1956,6 +3123,7 @@ class CodingRunService:
         root = Path(workspace.worktree_path)
         made = {name for program in tree.outcome.programs for name in program.creates}
         still_open: dict[str, list[str]] = {}
+        how_much: list[str] = []
         for name in sorted({item.file for item in tree.outcome.conditions} - made):
             if may_hold_code(name) or steers(name):
                 continue
@@ -1966,6 +3134,7 @@ class CodingRunService:
             points = _unmet(mine, name, text)
             if points:
                 still_open[name] = points
+                how_much += _by_how_much(mine, name, text)
         if not still_open:
             return response
         points = [point for left in still_open.values() for point in left]
@@ -1975,7 +3144,8 @@ class CodingRunService:
             "is about a length, aim clearly for the inside of the limit and keep what matters."
         )
         return await self._one_more_try(
-            adapter, session_id, response, why, points, [*still_open], task, workspace, paths
+            adapter, session_id, response, why, [*points, *how_much], [*still_open], task,
+            workspace, paths,
         )
 
     async def _mend_file(
@@ -2026,9 +3196,8 @@ class CodingRunService:
     def _text(root: Path, name: str) -> str | None:
         return text_of(root, name)  # A link could lead to a private file.
 
-    @staticmethod
-    def _saved_text(root: Path, name: str) -> str | None:
-        shown = run_git(str(root), "show", f"HEAD:{name}", check=False)
+    def _saved_text(self, root: Path, name: str) -> str | None:
+        shown = run_git(str(root), "show", f"{self._since}:{name}", check=False)
         return shown.stdout if shown.returncode == 0 else None
 
     async def _apply_answer(
@@ -2128,6 +3297,32 @@ class CodingRunService:
         self._tell(f"{self._agent} changed {', '.join(names)}.")
         return None
 
+    def _stopped(self, result: CodingRunResult, task: Task) -> CodingRunResult:
+        """What another window did with this step, in words. The files are kept in any case."""
+        result.reason_code = "STOPPED"
+        result.message = "Another window has gone on with this step."
+        if task.status in {TaskStatus.CANCELLED.value, TaskStatus.PAUSED.value}:
+            result.message = f"The task was {task.status.lower()} from another window."
+        if task.status == TaskStatus.PAUSED.value and is_off(self.db, self._agent):
+            result.reason_code = "AGENT_SWITCHED_OFF"
+            result.message = f"{self._agent} was switched off. What it had done so far is kept."
+        return result
+
+    def _still_wanted(self, task: Task) -> None:
+        """Ask right before the agent gets something, not only when the run begins.
+
+        In between, a person may have been asked something for an hour, and programs have run.
+        """
+        self.db.commit()  # Else the old view of the database is read again.
+        status = self.db.query(Task.status).filter(Task.id == task.id).scalar()
+        if status != TaskStatus.RUNNING.value:  # Paused and made ready again counts, too.
+            raise _StoppedElsewhereError(status)
+        if is_off(self.db, self._agent):
+            # It was switched off before this step was running, so nobody has paused it.
+            self.db.refresh(task)
+            self._advance(task, TaskStatus.PAUSED)
+            raise _StoppedElsewhereError(TaskStatus.PAUSED.value)
+
     async def _watch(self, turn: Awaitable[Any], task_id: str) -> Any:
         """Wait for the agent's turn, but give up when the task is stopped elsewhere."""
         sending = asyncio.ensure_future(turn)
@@ -2138,7 +3333,7 @@ class CodingRunService:
                     return sending.result()
                 status = self.db.query(Task.status).filter(Task.id == task_id).scalar()
                 self.db.commit()  # End the read, so other windows are never kept waiting.
-                if status in {TaskStatus.CANCELLED.value, TaskStatus.PAUSED.value}:
+                if status != TaskStatus.RUNNING.value:
                     raise _StoppedElsewhereError(status)
         finally:
             if not sending.done():
@@ -2180,6 +3375,8 @@ class CodingRunService:
             message = f"The answer cannot be used. {' '.join(issues)} It said: {said}"
             return self._fail(result, task, worker, turn, workspace, "WEAK_ANSWER", message)
         self._close(task, worker, turn, TaskStatus.VERIFYING, "completed", "completed")
+        if task.status != TaskStatus.VERIFYING.value:
+            return self._stopped(result, task)
         self._advance(task, TaskStatus.COMPLETED)
         task.completed_at = datetime.now(UTC)
         self.db.commit()
@@ -2317,6 +3514,8 @@ class CodingRunService:
         )
         self._judge_draft(task, workspace)
         self._close(task, worker, turn, TaskStatus.VERIFYING, "completed", "completed")
+        if task.status != TaskStatus.VERIFYING.value:
+            return self._stopped(result, task)
         self._heed_security_flag(result, task, whole)
         result.status = "completed"
         if self.before_checks is not None:
@@ -2345,7 +3544,7 @@ class CodingRunService:
         proposal = read_patch(told)
         if proposal is None:
             return None
-        self._notes = {key: told.get(key) or [] for key in ("measured", "open", "others")}
+        self._notes = {key: told.get(key) or [] for key in _NOTED}
         by = str(((newest.metadata_json if newest else None) or {}).get("model_id") or "model")
         try:
             if contract_of(task).risk == "high":
@@ -2362,9 +3561,13 @@ class CodingRunService:
                 kept = [edit for edit in proposal.edits if real_name(root, edit.path) in wanted]
                 proposal = proposal.model_copy(update={"edits": kept})
                 changed = new_contents(root, proposal, tuple(paths))
-            before = run_git(str(root), "rev-parse", "HEAD").stdout.strip()
+            before = self._since = run_git(str(root), "rev-parse", "HEAD").stdout.strip()
             names = apply_patch(root, proposal, tuple(paths))
-            missing = [str(title) for title in json.loads(text).get("missing") or []]
+            why = told.get("why") or {}
+            missing = [
+                f"{title} ({why[title]})" if title in why else str(title)
+                for title in told.get("missing") or []
+            ]
             missing += sorted(name for name in left_out if name not in self._outside)
             mark = {
                 "on": before,
@@ -2439,6 +3642,7 @@ class CodingRunService:
             listed += f"{name}\n"
         if not whole.strip():
             return None
+        self._since = str(applied["on"])
         self._not_done = [str(title) for title in applied.get("missing") or []]
         self._outside = [str(name) for name in applied.get("outside") or []]
         by = str((patch.metadata_json or {}).get("model_id") or "model")
@@ -2843,5 +4047,7 @@ class CodingRunService:
         if code in unfinished and not is_read_only_task(task):
             self._preserve_owned(workspace)
         task.error_message = result.message
+        note_failure(self.db, task, result.message, code=code, agent=self._agent)
         self._close(task, worker, turn, TaskStatus.FAILED, "failed", "failed")
+        settle_dependents(self.db, task.project_id)
         return result

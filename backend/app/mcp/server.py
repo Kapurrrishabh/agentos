@@ -66,6 +66,7 @@ from app.orchestration.contract import contract_of
 from app.research.browser import quarantine_injection_text
 from app.security.file_policy import FileOperation, FilePolicyConfig, SafeFilePolicy
 from app.security.redaction import SecretRedactor
+from app.services.private_files import PrivateFiles
 from app.services.project_service import find_relevant_files
 from app.workforce.permissions import validate_write_root_and_scope
 from app.workspaces.integration import GitIntegrationManager
@@ -739,6 +740,9 @@ class AgentOSMCPServer:
         if for_run and req.is_patch and self._is_security_work(req.parent_task_id):
             why = "Free models do not write security work."
             return {"status": "not_done", "reason": why, "next": DO_IT}
+        if (name := self._repeats_private(req)) is not None:
+            why = f"It repeats what stands in {name}. That file stays with you."
+            return {"status": "not_done", "reason": why, "next": DO_IT}
         root, may_change = self._worktree(req.parent_task_id) if for_run else (None, ())
         if req.is_patch and root is None:
             return {"status": "not_done", "reason": "There is no working folder.", "next": DO_IT}
@@ -758,6 +762,15 @@ class AgentOSMCPServer:
         if req.is_patch and root is not None:
             return self._put_into_worktree(outcome, root, may_change, req.parent_task_id)
         return _short_answer(outcome) if for_run else outcome
+
+    def _repeats_private(self, request: DelegationRequest) -> str | None:
+        """A senior agent can read more than a free model may, and tell of it in its own words."""
+        task = self.db.get(Task, request.parent_task_id)
+        if task is None:
+            return None
+        said = [request.title, request.description.removesuffix(PATCH_TASK),
+                request.supplied_context or "", *request.acceptance_criteria]  # fmt: skip
+        return PrivateFiles.of(self.db, task).in_work("\n".join(said))
 
     def _is_security_work(self, task_id: str) -> bool:
         task = self.db.get(Task, task_id)

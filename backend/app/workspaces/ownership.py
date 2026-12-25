@@ -4,21 +4,38 @@ from __future__ import annotations
 
 import os
 import posixpath
+import unicodedata
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Literal
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.core.alone import BusyError, alone
+from app.core.dependents import step_name
+from app.core.liveness import is_owner_alive, process_token
+from app.core.owners import (
+    CLAIMED,
+    OPEN_SESSIONS,
+    RUNS,
+    close_dead_sessions,
+    owner_of_session,
+)
 from app.database.models import (
     AuditLog,
     FileOwnership,
     Project,
     Task,
+    TaskCheckpoint,
+    TaskStatus,
     Workspace,
 )
+from app.database.models import Session as SessionRow
 from app.security.file_policy import match_segment_glob
+from app.security.git import IGNORED_UNTRACKED_DIRS, filters_from_worktree, run_git
 
 # Brackets are ordinary characters, as in app/blog/[slug]/page.tsx; see _segment_to_regex.
 GLOB_CHARS = frozenset("*?")
@@ -252,10 +269,74 @@ def paths_overlap(
     return path_a == path_b
 
 
+def names_of(root: Path, name: str, kind: str) -> set[str]:
+    """Every name under which this file has to be compared with others.
+
+    A Mac takes ``Notes.md`` and ``notes.md`` for one file, and two ways to write "é" as well. A
+    link and what it leads to are one file, too.
+    """
+
+    def plain(text: str) -> str:
+        return unicodedata.normalize("NFC", text).casefold()
+
+    found = {plain(name)}
+    path = root / name
+    if kind != "glob" and (target := path.resolve()) != path and target.is_relative_to(root):
+        end = "/" if kind == "directory" else ""
+        found.add(plain(target.relative_to(root).as_posix() + end))
+    return found
+
+
+_BEFORE_ITS_END = frozenset(
+    {
+        TaskStatus.CREATED.value,
+        TaskStatus.PLANNED.value,
+        TaskStatus.READY.value,
+        TaskStatus.QUEUED.value,
+        TaskStatus.ASSIGNED.value,
+        TaskStatus.STARTING.value,
+        TaskStatus.RUNNING.value,
+        TaskStatus.PAUSED.value,
+        TaskStatus.BLOCKED.value,
+        TaskStatus.RETRY_PENDING.value,
+    }
+)
+
+
+def _is_untouched(workspace: Workspace, project_root: str) -> bool:
+    """Whether the separate copy holds no work: no file of its own and no commit of its own.
+
+    What nobody can tell counts as work, so its files stay claimed.
+    """
+    base = (workspace.file_ownership_json or {}).get("base_commit")
+    if not isinstance(base, str) or not base:
+        return False
+    branch = f"refs/heads/{workspace.branch_name}"
+    tip = run_git(project_root, "rev-parse", "--verify", "--quiet", branch, check=False)
+    # Without the folder and the branch there is nothing left. A branch alone may hold commits.
+    if tip.returncode not in {0, 1} or (tip.returncode == 0 and tip.stdout.strip() != base):
+        return False
+    path = Path(workspace.worktree_path)
+    if not path.exists():
+        return True
+    if filters_from_worktree(path):
+        return False  # Asking for the status would run a program of the copy.
+    # Also what a setting hides and what Git was told to ignore. Caches are no work.
+    status = run_git(
+        path, "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching", check=False
+    )
+    head = run_git(path, "rev-parse", "HEAD", check=False)
+    if status.returncode != 0 or head.returncode != 0 or head.stdout.strip() != base:
+        return False
+    names = [row[3:] for row in status.stdout.split("\0") if len(row) > 3]
+    return all(IGNORED_UNTRACKED_DIRS.intersection(PurePosixPath(n).parts) for n in names)
+
+
 class FileOwnershipManager:
     def __init__(self, db: Session, *, allow_read_during_write: bool = False) -> None:
         self.db = db
         self.allow_read_during_write = allow_read_during_write
+        self.freed: list[str] = []  # Steps that had ended and whose files the last claim got.
 
     def _audit(
         self,
@@ -298,6 +379,103 @@ class FileOwnershipManager:
         if workspace.task_id is not None and workspace.task_id != task.id:
             raise PermissionError("Workspace belongs to a different task")
         return project, task, workspace
+
+    def _begin_alone(self) -> None:
+        """Nobody else may write until this is committed.
+
+        Looking and claiming were two steps before. Two windows could both see a file as free and
+        both take it.
+        """
+        self.db.commit()  # What the caller has done so far was saved here before, too.
+        if self.db.get_bind().dialect.name != "sqlite":
+            return
+        try:
+            self.db.execute(text("BEGIN IMMEDIATE"))
+        except OperationalError as exc:
+            self.db.rollback()
+            raise OwnershipConflictError(
+                "Another window of AgentOS is saving something right now. Try again in a moment."
+            ) from exc
+
+    def release_left_behind(self, project_id: str) -> list[str]:
+        """Free the files of steps that are over and hold nothing any more. Returns their names.
+
+        A window that was closed or crashed left its files claimed for good. What holds unsaved or
+        undecided work stays claimed, however old it is.
+        """
+        freed = []
+
+        def rows_of(key: str) -> list[FileOwnership]:
+            found = self.db.query(FileOwnership).filter_by(task_id=key, status="active")
+            return found.populate_existing().all()
+
+        for key in {row.task_id for row in self._active_claims(project_id)}:
+            task = self.db.get(Task, key, populate_existing=True)
+            rows = rows_of(key)
+            if task is None or not rows or not self._holds_nothing(task, rows):
+                continue
+            # Looking into a copy takes a moment, and the step may have gone on meanwhile.
+            seen, run = task.status, self._last_run(task)
+            try:
+                with alone(self.db):
+                    self.db.refresh(task)
+                    rows = rows_of(key)
+                    if task.status != seen or self._last_run(task) != run or not rows:
+                        continue
+                    self._let_go(task, rows)
+            except BusyError as exc:
+                raise OwnershipConflictError(str(exc)) from exc
+            freed.append(step_name(task))
+        return freed
+
+    def _let_go(self, task: Task, rows: list[FileOwnership]) -> None:
+        now = datetime.now(UTC)
+        for row in rows:
+            row.status, row.released_at, row.updated_at = "released", now, now
+            self._audit(
+                action="ownership_recovered",
+                resource_id=row.id,
+                result="released",
+                metadata={
+                    "project_id": row.project_id,
+                    "workspace_id": row.workspace_id,
+                    "task_id": task.id,
+                    "path": row.normalized_path or "./",
+                    "task_status": task.status,
+                },
+            )
+        for space in {row.workspace_id for row in rows}:
+            if (workspace := self.db.get(Workspace, space)) is not None:
+                self._sync_workspace_summary(workspace)
+
+    def _holds_nothing(self, task: Task, rows: list[FileOwnership]) -> bool:
+        if task.status in {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}:
+            return True
+        if task.status in _BEFORE_ITS_END:
+            # The window that claimed it may be gone, before the step ran or in the middle.
+            _run, owner = self._last_run(task)
+            if owner is None or is_owner_alive(owner):
+                return False
+        elif task.status not in {TaskStatus.FAILED.value, TaskStatus.INTERRUPTED.value}:
+            return False  # Its change waits for the person.
+        project = self.db.get(Project, task.project_id)
+        workspaces = [self.db.get(Workspace, key) for key in {row.workspace_id for row in rows}]
+        return project is not None and all(
+            space is None or _is_untouched(space, project.root_path) for space in workspaces
+        )
+
+    def _last_run(self, task: Task) -> tuple[str | None, object]:
+        """The newest run of a step, and the process that it belongs to."""
+        row = (
+            self.db.query(TaskCheckpoint)
+            .filter(
+                TaskCheckpoint.task_id == task.id,
+                TaskCheckpoint.checkpoint_type.in_((*RUNS, CLAIMED)),
+            )
+            .order_by(TaskCheckpoint.created_at.desc())
+            .first()
+        )
+        return (row.id, (row.payload_json or {}).get("owner")) if row is not None else (None, None)
 
     def expire_stale(self, project_id: str | None = None) -> int:
         now = datetime.now(UTC)
@@ -363,8 +541,79 @@ class FileOwnershipManager:
         project, _task, _workspace = self._resolve_context(
             project_id=project_id, task_id=task_id, workspace_id=workspace_id
         )
-        existing = self._active_claims(project.id, exclude_task_id=task_id)
+        self.expire_stale(project.id)
+        return self._conflicts_with(
+            project,
+            task_id=task_id,
+            write_paths=write_paths,
+            read_paths=read_paths,
+        )
+
+    def _in_words(self, task: Task, conflicts: list[dict[str, object]]) -> str:
+        """Which files, who has them since when, and what the person can do."""
+        by_task: dict[str, list[str]] = {}
+        for item in conflicts:
+            path = str(item["requested_path"])
+            taken = by_task.setdefault(str(item["existing_task_id"]), [])
+            if path not in taken:
+                taken.append(path)
+        lines = []
+        for key, paths in by_task.items():
+            holder = self.db.get(Task, key, populate_existing=True)
+            row = next(item for item in conflicts if item["existing_task_id"] == key)
+            claim = self.db.get(FileOwnership, str(row["existing_ownership_id"]))
+            since = _ensure_utc(claim.created_at) if claim is not None else None
+            when = f" since {since.astimezone():%d %b %H:%M}" if since is not None else ""
+            name = holder.name.rpartition("] ")[2] if holder is not None else "a step"
+            state = f", which is {holder.status}" if holder is not None else ""
+            shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+            lines.append(
+                f"{shown} belongs to '{name}' ({key[:8]}){when}{state}. Finish that step, or give "
+                f"it up with /cancel {key[:8]}"
+            )
+        return f"Ownership conflict for '{step_name(task)}': " + ". ".join(lines)
+
+    def _refuse_second_run(
+        self, task: Task, session_id: str | None, mine: str | None
+    ) -> None:
+        """The same step in two windows would be two agents in one copy."""
+        rows = (
+            self.db.query(SessionRow)
+            .join(FileOwnership, FileOwnership.session_id == SessionRow.id)
+            .filter(
+                FileOwnership.task_id == task.id,
+                FileOwnership.status == "active",
+                SessionRow.status.in_(OPEN_SESSIONS),
+            )
+        )
+        for row in rows:
+            # Those of windows that are gone were closed a moment ago.
+            if row.id != session_id and owner_of_session(self.db, row) not in {mine, None}:
+                raise OwnershipConflictError("Another window is working on this step right now.")
+
+    def _conflicts_with(
+        self,
+        project: Project,
+        *,
+        task_id: str,
+        write_paths: list[str] | None = None,
+        read_paths: list[str] | None = None,
+        **_context: object,
+    ) -> list[dict[str, object]]:
+        """Compare with what is claimed now. Writes nothing, so it can run while claiming."""
+        existing = (
+            self.db.query(FileOwnership)
+            .filter(
+                FileOwnership.project_id == project.id,
+                FileOwnership.status == "active",
+                FileOwnership.task_id != task_id,
+            )
+            .order_by(FileOwnership.created_at.asc(), FileOwnership.id.asc())
+            .populate_existing()
+            .all()
+        )
         conflicts: list[dict[str, object]] = []
+        root = Path(project.root_path).resolve()
 
         requests: list[tuple[str, str, EntryKind]] = []
         for raw in write_paths or []:
@@ -378,7 +627,11 @@ class FileOwnershipManager:
             for claim in existing:
                 if not self._modes_conflict(mode, claim.access_mode):
                     continue
-                if paths_overlap(norm, kind, claim.normalized_path, claim.entry_kind):
+                if any(
+                    paths_overlap(mine, kind, theirs, claim.entry_kind)
+                    for mine in names_of(root, norm, kind)
+                    for theirs in names_of(root, claim.normalized_path, claim.entry_kind)
+                ):
                     conflicts.append(
                         {
                             "requested_mode": mode,
@@ -440,13 +693,48 @@ class FileOwnershipManager:
             for raw in scope.read_paths
         ]
 
-        conflicts = self.check_conflicts(
-            project_id=project.id,
-            task_id=task.id,
-            workspace_id=workspace.id,
-            write_paths=scope.write_paths,
-            read_paths=scope.read_paths,
-        )
+        wanted = {
+            "project_id": project.id,
+            "task_id": task.id,
+            "workspace_id": workspace.id,
+            "write_paths": scope.write_paths,
+            "read_paths": scope.read_paths,
+        }
+        # Before the database is held: looking into the copies of others takes a moment.
+        self.freed = self.release_left_behind(project.id) if self.check_conflicts(**wanted) else []
+        self.expire_stale(project.id)
+        close_dead_sessions(self.db, task.id)
+        mine = process_token()  # Asked now: nothing slow happens while the database is held.
+        self._begin_alone()
+        try:
+            self._refuse_second_run(task, scope.session_id, mine)
+            return self._claim_now(
+                project,
+                task,
+                workspace,
+                scope,
+                wanted,
+                normalized_writes,
+                normalized_reads,
+                actor_id,
+            )
+        except BaseException:
+            self.db.rollback()  # Else nobody could write any more.
+            raise
+
+    def _claim_now(
+        self,
+        project: Project,
+        task: Task,
+        workspace: Workspace,
+        scope: OwnershipScope,
+        wanted: dict[str, Any],
+        normalized_writes: list[tuple[str, str, EntryKind]],
+        normalized_reads: list[tuple[str, str, EntryKind]],
+        actor_id: str | None,
+    ) -> list[FileOwnership]:
+        """Look and claim, while nobody else can write."""
+        conflicts = self._conflicts_with(project, **wanted)
         if conflicts:
             self._audit(
                 action="ownership_conflict_rejected",
@@ -461,14 +749,7 @@ class FileOwnershipManager:
                 },
             )
             self.db.commit()
-            first = conflicts[0]
-            raise OwnershipConflictError(
-                f"Ownership conflict for task {task.id}: "
-                f"{first['requested_mode']} {first['requested_path']} conflicts with "
-                f"{first['existing_mode']} {first['existing_path']} "
-                f"owned by task {first['existing_task_id']}",
-                conflicts=conflicts,
-            )
+            raise OwnershipConflictError(self._in_words(task, conflicts), conflicts=conflicts)
 
         now = datetime.now(UTC)
         expires_at = (
@@ -534,6 +815,14 @@ class FileOwnershipManager:
             )
             created.append(row)
 
+        # Whose claim it is. If that window is gone before the step ran, others may have the files.
+        self.db.add(
+            TaskCheckpoint(
+                task_id=task.id,
+                checkpoint_type=CLAIMED,
+                payload_json={"owner": process_token(), "session_id": scope.session_id},
+            )
+        )
         self._sync_workspace_summary(workspace)
         self.db.commit()
         for row in created:
@@ -621,7 +910,24 @@ class FileOwnershipManager:
         to_session_id: str | None = None,
         actor_id: str | None = None,
     ) -> FileOwnership:
-        existing = self.db.get(FileOwnership, ownership_id)
+        self._begin_alone()
+        try:
+            return self._transfer_now(
+                ownership_id, to_task_id, to_workspace_id, to_session_id, actor_id
+            )
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _transfer_now(
+        self,
+        ownership_id: str,
+        to_task_id: str,
+        to_workspace_id: str,
+        to_session_id: str | None,
+        actor_id: str | None,
+    ) -> FileOwnership:
+        existing = self.db.get(FileOwnership, ownership_id, populate_existing=True)
         if existing is None:
             raise ValueError(f"Ownership record not found: {ownership_id}")
         if existing.status != "active":

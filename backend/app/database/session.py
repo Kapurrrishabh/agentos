@@ -132,7 +132,10 @@ def create_agentos_engine(
     eng: Engine | None = None
     ownership_transferred = False
     try:
-        eng = create_engine(url, connect_args={"check_same_thread": False})
+        # Without the values: an error is printed and logged, and they can be names or texts.
+        eng = create_engine(
+            url, connect_args={"check_same_thread": False}, hide_parameters=True
+        )
         if lock is not None:
             enforce_db_file_permissions(db_path)
             eng._agentos_db_lock = lock  # type: ignore[attr-defined]
@@ -272,7 +275,9 @@ def session_scope(
 
 
 settings = get_settings()
-engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
+engine = create_engine(
+    settings.database_url, connect_args={"check_same_thread": False}, hide_parameters=True
+)
 SessionLocal = watch_sessions(
     sessionmaker(
     bind=engine,

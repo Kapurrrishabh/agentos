@@ -28,6 +28,7 @@ from app.database.models import (
 )
 from app.database.models import Session as SessionRow
 from app.inference.free_models import is_api_senior
+from app.models.provider import quota_units
 from app.routing.metrics import DRAFT_OUTCOME
 
 Source = Literal["OBSERVED", "ESTIMATED", "UNKNOWN"]
@@ -41,6 +42,9 @@ class Tokens(BaseModel):
     tokens: int = 0
     # Turns without a reported number. With any of them, the sum is only a lower bound.
     silent: int = 0
+    # What they take from the quota, for the turns of agents where that is known.
+    quota: int = 0
+    quota_turns: int = 0
 
     @property
     def source(self) -> Source:
@@ -52,7 +56,12 @@ class Tokens(BaseModel):
         if self.turns == 0:
             return "none"
         more = f", {self.silent} did not report" if self.silent else ""
-        return f"{self.turns} turns, {self.tokens:,} tokens ({self.source}{more})"
+        counted = f", counted as {self.quota:,} from the quota" if self.quota_known else ""
+        return f"{self.turns} turns, {self.tokens:,} tokens{counted} ({self.source}{more})"
+
+    @property
+    def quota_known(self) -> bool:
+        return self.turns > 0 and self.quota_turns == self.turns
 
 
 class WorkerRate(BaseModel):
@@ -103,11 +112,16 @@ def senior_tokens(db: Session, task_ids: set[str], *, api: bool = False) -> Toke
         if is_api_senior(agent or "") is not api:
             continue
         result.turns += 1
-        total = ((usage or {}).get("tokens") or {}).get("total_tokens")
+        tokens = (usage or {}).get("tokens") or {}
+        total = tokens.get("total_tokens")
         if isinstance(total, int):
             result.tokens += total
         else:
             result.silent += 1
+        units = quota_units(agent or "", tokens)
+        if units is not None:
+            result.quota += units
+            result.quota_turns += 1
     return result
 
 
@@ -184,6 +198,8 @@ class Comparison(BaseModel):
     shared: Tokens
     source: Source
     saved: int | None = None
+    # Raw tokens count output like input, and make a saving look larger than it is.
+    saved_quota: int | None = None
     why_unknown: str | None = None
 
 
@@ -216,5 +232,6 @@ def compare(db: Session, baseline: Task, shared: Task) -> Comparison:
         shared=b,
         source="UNKNOWN" if problem else "OBSERVED",
         saved=None if problem else a.tokens - b.tokens,
+        saved_quota=a.quota - b.quota if not problem and a.quota_known and b.quota_known else None,
         why_unknown=problem,
     )

@@ -12,6 +12,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import urljoin, urlparse
 
 import httpcore
@@ -340,6 +341,14 @@ def _safe_metadata(value: str | None, limit: int = 300) -> tuple[str | None, lis
     return (None if flags else value[:limit]), flags
 
 
+class Piece(NamedTuple):
+    body: bytes
+    kind: str
+    status: int
+    leads_to: str  # Where a redirect points, or nothing.
+    lets: str  # Which other site may read it, in the words of the server.
+
+
 class PageRetriever:
     """Fetches public webpages safely with SSRF checks, redirect validation, dedup, and cache."""
 
@@ -516,6 +525,52 @@ class PageRetriever:
             return result
 
         raise ValueError(f"Exceeded maximum redirects ({self.max_redirects}) fetching '{url}'.")
+
+    async def piece(
+        self, url: str, kinds: tuple[str, ...], max_bytes: int, origin: str = ""
+    ) -> Piece:
+        """One file of a page, for the browser that has no network of its own.
+
+        The same checks as for a page: the address is looked up and vetted here, and exactly that
+        one is connected to. A redirect is handed back, so that the next address is checked too.
+        ``origin`` is the site that asks, if another one answers. That one then decides whether the
+        page may read it, as in every browser.
+        """
+        pinned_ip = await asyncio.wait_for(
+            asyncio.to_thread(validate_safe_url, url, resolver=self._resolver),
+            timeout=DNS_TIMEOUT_SECONDS,
+        )
+        owns_client = self._client is None
+        limits = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
+        client = self._client or httpx.AsyncClient(
+            transport=_PinnedTransport(pinned_ip, timeout_seconds=self.timeout_seconds),
+            timeout=limits, follow_redirects=False, trust_env=False,
+        )  # fmt: skip
+        try:
+            async with (
+                asyncio.timeout(self.timeout_seconds),
+                client.stream("GET", url, follow_redirects=False, timeout=limits,
+                              headers={"Accept-Encoding": "identity"}
+                              | ({"Origin": origin} if origin else {})) as resp,
+            ):  # fmt: skip
+                lets = resp.headers.get("access-control-allow-origin", "")
+                kind = resp.headers.get("content-type", "")
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    target = urljoin(url, resp.headers.get("location") or "")
+                    return Piece(b"", kind, resp.status_code, target, lets)
+                if not kind.split(";")[0].strip().lower().startswith(kinds):
+                    raise ValueError(f"Unsupported content-type '{kind[:80]}'.")
+                if resp.headers.get("content-encoding", "identity").strip() not in {"", "identity"}:
+                    raise ValueError("Compressed response is not accepted.")
+                body = b""
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) > max_bytes:
+                        raise ValueError("It is too large.")
+                return Piece(body, kind, resp.status_code, "", lets)
+        finally:
+            if owns_client:
+                await client.aclose()
 
     async def close(self) -> None:
         if self._owns_client and self._client is not None:

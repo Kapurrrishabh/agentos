@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import subprocess
 
+_MINE: dict[int, str] = {}  # Of this process. It never changes, and is needed often.
+
 
 def process_token(pid: int | None = None) -> str | None:
     """Return ``"<pid>@<start time>"`` for a live process, or ``None`` if it is gone.
@@ -12,6 +14,8 @@ def process_token(pid: int | None = None) -> str | None:
     The start time is included because macOS reuses process IDs.
     """
     target = os.getpid() if pid is None else pid
+    if target in _MINE:
+        return _MINE[target]
     if target <= 0:
         return None
     try:
@@ -26,7 +30,10 @@ def process_token(pid: int | None = None) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     started = " ".join(proc.stdout.split())
-    return f"{target}@{started}" if proc.returncode == 0 and started else None
+    token = f"{target}@{started}" if proc.returncode == 0 and started else None
+    if token is not None and target == os.getpid():
+        _MINE[target] = token
+    return token
 
 
 def is_owner_alive(token: object) -> bool:
@@ -34,4 +41,18 @@ def is_owner_alive(token: object) -> bool:
     if not isinstance(token, str) or "@" not in token:
         return False
     pid_text = token.split("@", 1)[0]
-    return pid_text.isdigit() and process_token(int(pid_text)) == token
+    if not pid_text.isdigit():
+        return False
+    now = process_token(int(pid_text))
+    # Without an answer nobody knows which process it is. Then it counts as the one.
+    return now == token if now is not None else _exists(int(pid_text))
+
+
+def _exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # It runs as somebody else.
+    return True

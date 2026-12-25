@@ -1,12 +1,20 @@
 # AgentOS: current state
 
-**24 December 2026, night.** This describes the working tree. The last commit on GitHub is `8f672f7`.
+**25 December 2026, 06:35.** This describes the working tree, which is also what is installed. The last commit on GitHub is `1a5a637`; everything since then (Phase 12, lessons, roadmap) is not committed.
 
 **AgentOS now takes any task that ends in files, not only code.** Posts, scripts, reports, videos, websites and notes went through it with real agents tonight. In the final round all graded results passed every hidden check. It is still not finished: the comparison with a senior alone has only four single runs, and you have not judged the texts yet.
 
 **In short:** the tree you described is built and does this work. A senior plans and divides, up to three free models work at the same time, AgentOS measures, a second free model checks, and the senior judges the result. All details: `docs/K_TREE_REPORT.md`, design: `docs/K_TREE_DESIGN.md`.
 
-The package that is installed on your Mac passes 2,580 tests (2 skipped, 0 failed; run `g28a`). A clean installation and an upgrade work, and its packages have no known vulnerabilities. My two internal reviewers, for security and acceptance, accept it with conditions, which are repaired.
+The newest package passes 4,287 tests (2 skipped because they ask real providers, 0 failed; run `g21a`). It is installed on your Mac since 06:30 on 25 December (`ac09cc8b`); your database was backed up and its schema is unchanged. A clean installation and an upgrade work, and its packages have no known vulnerabilities. My two internal reviewers, for security and acceptance, accept it. The way back: `~/agentos-live/backups/version-night-c897e242` and `agentos-before-g21a-20261225.db`.
+
+**New at midday (Phase 12):** the senior costs about 15% less quota on average, every sentence of a text is compared with your facts, the project's tests run before the senior reviews, and follow-ups know your earlier wishes. Details and honest numbers: `docs/IMPROVEMENT_REPORT.md`, section 0.
+
+**New in the afternoon:** AgentOS learns from corrections. What a senior corrects once becomes a short rule for the free models, once you have taken the change. Texts get better, the senior does not get cheaper: `docs/AGENTOS_LEARNING_MEMORY.md`. Your roadmap for AgentOS 2.0 is compared with the code in `docs/ROADMAP_2_0.md`; the baseline of phase 0 is `docs/BASELINE_ACCEPTANCE_REPORT.md`.
+
+**New in the evening:** a single text needs no plan any more (56% less senior quota on small texts), you see what was checked and what was not (`/quality`), two windows cannot get in each other's way, agents can be switched off, quotas are shown as known, used up or not known, and one check keeps private files away from free models at every door. Full list: `docs/IMPROVEMENTS_SO_FAR.md`.
+
+**New in the night (Phase 5, your decision of 24 December):** `agentos files sort ~/Downloads` with a list, a question and a way back; pages of a task are opened in an invisible browser without a network; charts, pages and your own photos can be looked at by a free model that sees. **For the last one you have to allow such a model first:** `agentos models allow cloudflare @cf/qwen/qwen3.8-27b`. How well it sees is not measured yet.
 
 ## 1. Architecture
 
@@ -43,6 +51,7 @@ One coding agent works on files at a time, because of the 8 GB of memory. Severa
 | Quality gate | Compares answers with your files | `delegation/quality.py` |
 | Changes by free models | Checks exact edits and applies them inside the task's files | `delegation/patch.py`, `orchestration/parts.py` |
 | Memory | Events, context files, graph, issue record | `database/events.py`, `memory/` |
+| Lessons | Rules from corrections, for the next free models | `services/lessons.py` |
 | Changes and safety | Worktrees, approval, secrets, permissions | `workspaces/`, `security/` |
 | Any task (K-tree) | Plan as data, conditions, workers in waves, gates | `orchestration/tree.py`, `outcome.py`, `services/tree_work.py` |
 | Programs that make a result | Run after a yes, in the sandbox, in a clone that is thrown away | `services/outcomes.py`, `security/sandbox.py` |
@@ -130,15 +139,15 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 **Improvements, largest first**
 
-1. The project's own checks could run before the senior reviews code, as programs already do. In one run a failed test was only found after the review, which cost a second one.
+1. The comparison runs with the harder cases, old against new, three each. The cases and a blind judge exist since 24 December; the runs wait for free quota.
 2. Kiro as a further senior is the best free candidate.
 3. Two seniors at the same moment. This needs a memory test on this Mac, and your OK for a higher limit.
-4. Looking at pictures and videos, not only at their size, length and sound.
-5. Moving, renaming and deleting files on request.
+4. Looking at videos, slides and PDF files. Charts, pages and photos can be looked at since 25 December, once you allow a model that sees; how well it sees is not measured.
+5. Asking you when it is unclear whether free models may read a file that you name (`docs/WHO_MAY_READ_A_FILE.md`).
 
 **Not measured well enough**
 
-- The same tasks with a senior alone: only four single runs. A sales report and a code project cost about 35% fewer senior tokens through the tree, short texts 11 to 13% more. That is no proven average.
+- The same tasks with a senior alone: only four single runs. A sales report and a code project cost 21% and 17% less of the real quota through the tree, a launch package of short texts 26% more. That is no proven average.
 - Memory use while a local model runs.
 - Projects P2, P3, P5 and P6 of the benchmark.
 
@@ -153,8 +162,11 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 ## 6. What is needed from you
 
-1. **Your OK for the commit and push** of this version.
+1. **A model that sees:** `agentos models allow cloudflare @cf/qwen/qwen3.8-27b`. Without it nobody looks at charts, pages and photos. Phase 5 itself is installed since 25 December.
 2. **Kiro:** add it as a senior? Its rules on use by other programs are unclear; see the research report.
 3. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
 4. **Antigravity and Codex:** their live safety tests (`G1-02`) are still open.
 5. **Gate 6:** your acceptance.
+6. **Private files:** may API models at senior level (such as Gemini) read files that sound private? Until you decide, only if you name the file. And should AgentOS ask once, "Your request names salaries.md. May a free model read it?" (F-353)
+
+Commit and push wait until the product is ready, as you decided. Until then everything since `1a5a637` exists only on this Mac.

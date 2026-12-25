@@ -1,5 +1,7 @@
 # AgentOS Implementation Roadmap
 
+> **Since 24 December 2026** the roadmap of the owner for AgentOS 2.0 counts: [ROADMAP_2_0.md](../ROADMAP_2_0.md). The text below ends on 20 December and stays as history.
+
 Last updated: 2026-12-20
 
 This document is the carry-forward status source. The architecture and acceptance definitions remain in [AGENTOS_BUILD_SPEC.md](../AGENTOS_BUILD_SPEC.md); this file records implementation evidence, provider limitations and the next safe work item.

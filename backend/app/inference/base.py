@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 
 from app.inference.eligibility import EligibilityEngine, EligibilityRecord, FreeEligibilityStatus
+from app.inference.free_models import may_see
 from app.inference.schemas.capability import ModelCapabilities
 from app.inference.schemas.model import InferenceHealth, ModelProfileInfo
 from app.inference.schemas.request import InferenceRequest
@@ -53,8 +54,20 @@ class InferenceProvider(ABC):
     async def get_capabilities(self, model: str) -> ModelCapabilities:
         """Inspect capabilities for a specific model (never assume provider-wide support)."""
 
-    async def _gate_tool_definitions(self, request: InferenceRequest) -> InferenceRequest:
-        """Only forward tool schemas when this exact model is verified tool-capable."""
+    async def _checked(self, request: InferenceRequest) -> InferenceRequest:
+        """Refuse pictures, unless they may go there, and drop tools that a model cannot call.
+
+        A picture is never left out without a word: a model that has not seen it says "looks good".
+        """
+        shown = any(message.pictures for message in request.messages)
+        if shown and not may_see(self.provider_type, request.model_id):
+            raise InferenceError(
+                InferenceErrorInfo(
+                    provider_type=self.provider_type,
+                    code="no_pictures",
+                    message=f"{self.provider_type}:{request.model_id} may not get pictures.",
+                )
+            )
         if not request.tools or request.tool_calling_verified:
             return request
         capabilities = await self.get_capabilities(request.model_id)

@@ -50,6 +50,10 @@ class PolicyConfig(BaseModel):
     permission_mode: PermissionModeLiteral = "ASK"
     # What one API model at senior level may use in 24 hours. Small jobs are counted apart.
     senior_daily_tokens: int = Field(default=200_000, ge=10_000, le=10_000_000)
+    # Whether an allowed free model at Groq or Cloudflare may look at pictures that a task made.
+    show_pictures: bool = True
+    # Whether pages are opened in an invisible browser: those of a task, and public ones.
+    open_pages: bool = True
     verification_default_deny: bool = True
     require_shell_approval: bool = True
     require_protected_action_approval: bool = True
@@ -126,6 +130,10 @@ def is_authority_widening(current: PolicyConfig, proposed: PolicyConfig) -> bool
     if _PERMISSION_RANK[proposed.permission_mode] > _PERMISSION_RANK[current.permission_mode]:
         return True
     if current.routing_mode == "LOCAL_ONLY" and proposed.routing_mode == "FREE_ONLY":
+        return True
+    if proposed.show_pictures and not current.show_pictures:
+        return True
+    if proposed.open_pages and not current.open_pages:
         return True
     # More work on a free plan, and more of the project's text sent to its provider.
     return proposed.senior_daily_tokens > current.senior_daily_tokens

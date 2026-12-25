@@ -25,7 +25,7 @@ from app.tui.shell import AgentOSTerminal
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
 ALEMBIC_DIR = BACKEND_DIR / "alembic"
-HEAD_REV = "e2b7a9c4d815"
+HEAD_REV = "f3c8a1d5b926"
 PREV_REV = "b8c6d3e5f709"
 
 

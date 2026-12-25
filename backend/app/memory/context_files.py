@@ -28,6 +28,7 @@ from app.database.events import context_revision
 from app.database.models import (
     Artifact,
     IntegrationProposal,
+    Lesson,
     MemoryProposal,
     Project,
     ProjectIssue,
@@ -58,6 +59,7 @@ FILES: dict[str, tuple[str, str]] = {
     "FIXES_TO_PERFORM.md": ("generated", "issues from reviews, checks and you, with their state"),
     "ARCHITECTURE_MAP.md": ("generated", "most used files and what they define"),
     "DECISIONS.md": ("hybrid", "accepted decisions; you can add your own"),
+    "LESSONS.md": ("generated", "what free models did wrong before, as rules for the next one"),
     "VERIFICATION_STATUS.md": ("generated", "checks and reviews, with the commit they are about"),
     "SESSION_HANDOFF.md": ("generated", "where the last session stopped"),
 }
@@ -143,6 +145,7 @@ class ContextFiles:
                 "FIXES_TO_PERFORM.md": self._fixes,
                 "ARCHITECTURE_MAP.md": self._architecture,
                 "DECISIONS.md": self._decisions,
+                "LESSONS.md": self._lessons,
                 "VERIFICATION_STATUS.md": self._verification,
                 "SESSION_HANDOFF.md": self._handoff,
             }
@@ -502,6 +505,35 @@ class ContextFiles:
             lines.append(f"- {when}: {_line(row.proposed_content, 400)} ({row.confidence.lower()})")
         return "\n".join(lines if rows else [*lines, "None recorded."])
 
+    def _lessons(self) -> str:
+        rows = (
+            self.db.query(Lesson)
+            .filter(Lesson.project_id == self.project.id, Lesson.state != "REMOVED")
+            .order_by(Lesson.created_at)
+            .all()
+        )
+        from app.services.lessons import in_use, state_of  # It needs the memory itself.
+
+        used = {row.id for row in in_use(self.db, self.project.id)}
+        lines = ["# Lessons", ""]
+        if not rows:
+            return "\n".join([*lines, "None recorded."])
+        lines += [
+            "A free model gets at most five that fit its work. `agentos memory lessons` adds and "
+            "removes them.",
+            "",
+            "| ID | For | Rule | Corrected | Given | Without effect | State | Wrong was |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {row.id[:8]} | {row.work} | {_line(row.rule)} | {row.seen if row.task_id else '-'} "
+            f"| {row.given} | {row.missed} in a row "
+            f"| {'yours, ' if row.task_id is None else ''}{state_of(row, used)} "
+            f"| {_line(row.evidence, 100) or '-'} |"
+            for row in rows[-MAX_ROWS * 2 :]
+        ]
+        return "\n".join(lines)
+
     def _verification(self) -> str:
         rows = (
             self.db.query(IntegrationProposal)
@@ -522,7 +554,11 @@ class ContextFiles:
                 ", ".join(f"{c.get('check_type')} {c.get('status')}" for c in checks) or "none ran"
             )
             commit = (row.merge_commit or row.head_commit)[:12]
-            note = f" ({_line(row.error_message)})" if row.error_message else ""
+            # Without the words of the person: they can be about a private file, and every free
+            # worker that writes a test gets this.
+            why = str(row.error_message or "")
+            why = "Sent back for correction" if why.startswith("Sent back") else why
+            note = f" ({_line(why)})" if why else ""
             lines.append(f"| {row.id[:8]} | {commit} | {row.status}{note} | {_line(said)} |")
         return "\n".join(lines)
 

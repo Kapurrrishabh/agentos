@@ -662,7 +662,9 @@ def test_a_cancelled_run_gives_the_place_for_an_agent_back(
     from app.services.coding_run_service import CodingRunService
 
     manager = AdaptiveResourceManager(memory_probe=lambda: (time.sleep(0.2), 8192.0)[1])
-    service = SimpleNamespace(db=production_db, resources=manager)
+    service = SimpleNamespace(
+        db=production_db, resources=manager, _refuse_second_agent=lambda: None
+    )
 
     async def cancel_while_admitting() -> None:
         waiting = asyncio.create_task(CodingRunService._admit(service, "copilot", project))

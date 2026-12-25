@@ -12,18 +12,25 @@ with senior agents from start to finish.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import traceback
+import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.alone import BusyError, ChangedElsewhereError, alone, fresh, move
 from app.core.liveness import process_token
-from app.core.task_state import complete_through_all_states, transition_task
+from app.core.pictures import Picture, PictureError
+from app.core.task_state import InvalidTaskTransition, complete_through_all_states, transition_task
 from app.database.models import (
     Artifact,
     Project,
@@ -37,6 +44,7 @@ from app.delegation.patch import MAKE_TASK, PATCH_ANSWER_TOKENS, PATCH_TASK, rea
 from app.delegation.quality import (
     DRAFT_CRITERION,
     TEXT_CRITERION,
+    extract_json_object,
 )
 from app.delegation.service import (
     MAX_JOBS_OF_A_STEP,
@@ -44,6 +52,7 @@ from app.delegation.service import (
     DelegationRequest,
     DelegationService,
 )
+from app.inference.base import InferenceError
 from app.inference.free_models import can_be_approved
 from app.inference.router import estimated_local_memory_bytes, is_chat_model
 from app.inference.schemas.capability import (
@@ -52,35 +61,65 @@ from app.inference.schemas.capability import (
     PrivacyPolicy,
     RoutingMode,
 )
-from app.inference.worker_pool import InferenceWorkerPool
+from app.inference.schemas.request import ChatMessage, RoutingRequirement
+from app.inference.worker_pool import InferenceWorkerPool, NoEligibleModelError
 from app.observability.logger import log_event
 from app.orchestration.contract import Plane, contract_of
 from app.orchestration.intent import security_signals
-from app.orchestration.outcome import is_code, with_target
+from app.orchestration.outcome import is_code, is_media, with_target
 from app.orchestration.parts import Part, without_parts
 from app.orchestration.tree import Tree, tree_of
 from app.paths import resolve_project_state_dir
 from app.research.access import ResearchAccess, Sources
 from app.security.git import run_git
 from app.security.plain_error import nobody_can, plain_error
+from app.security.redaction import SecretRedactor
 from app.services.companion_steps import change_under_review, planned_parts
 from app.services.correction import WORKER_PATCH, newest_patch, requested_correction
+from app.services.earlier import STILL_HOLDS, asked_before, wish_of
+from app.services.lessons import (
+    LEARNED,
+    MAX_AT_ONCE,
+    Learned,
+    as_hints,
+    claim,
+    example_of,
+    known_to,
+    learn,
+    lessons_for,
+    put_back,
+    question_about,
+    settle,
+    switched_on,
+    waiting,
+    work_of,
+)
+from app.services.lessons import SCHEMA as LESSONS_SCHEMA
+from app.services.outcomes import tracks_secrets
+from app.services.photos import SAYS, is_no_answer, keep_notes, read_photo
+from app.services.pictures import note_sent, who_sees
+from app.services.private_files import PrivateFiles
 from app.services.project_checks import about_checks
 from app.services.project_service import find_relevant_files
+from app.services.quality import Looked
 from app.services.request_reader import RequestReader
 from app.services.surroundings import (
     SAFE_PATH,
     changed_since,
     fact_files,
+    facts_shown,
     may_be_shown,
     packages_of,
     python_of,
+    text_of,
 )
 from app.services.tree_work import TreeWork
+from app.workforce.workflows import plan_first
 
 # Room for a change with its tests, and for models that think before they answer.
 MAX_OUTPUT_TOKENS = 2048
 MAX_INPUT_TOKENS = 12_000
+LEARN_SECONDS = 12.0  # For each correction. The answer usually takes one to five.
 FREE_COSTS = frozenset({CostClassification.FREE_LOCAL, CostClassification.FREE_TIER_VERIFIED})
 
 _READING_ROLES = frozenset(
@@ -102,6 +141,7 @@ class DelegatedStepResult(BaseModel):
     # Addresses of the pages the answer is based on, and what could not be read.
     sources: list[str] = Field(default_factory=list)
     problems: list[str] = Field(default_factory=list)
+    note: str = ""  # What the person should know beside the result.
 
 
 # How long the parts wait that found every free model at its limit for this minute.
@@ -131,6 +171,18 @@ ASKED_AGAIN = "asks_again"
 FOLDED_CHECKPOINT = "done_in_next_step"
 
 
+_MAY_BE_FOLDED = frozenset(
+    {
+        TaskStatus.CREATED.value,
+        TaskStatus.PLANNED.value,
+        TaskStatus.READY.value,
+        TaskStatus.QUEUED.value,
+        TaskStatus.BLOCKED.value,
+        TaskStatus.INTERRUPTED.value,
+    }
+)
+
+
 def fold_into_next_steps(db: Session, task: Task) -> list[Task]:
     """Let the steps that wait for ``task`` do its reading themselves.
 
@@ -140,6 +192,8 @@ def fold_into_next_steps(db: Session, task: Task) -> list[Task]:
     """
     if task.role_required not in _READING_ROLES:
         return []
+    if fresh(db, task).status not in _MAY_BE_FOLDED:
+        return []  # Another window does it right now, or has done it.
     rows = db.query(TaskDependency).filter(TaskDependency.depends_on_task_id == task.id).all()
     steps = [step for step in (db.get(Task, row.task_id) for row in rows) if step is not None]
     waiting = {TaskStatus.PLANNED.value, TaskStatus.READY.value}
@@ -236,6 +290,7 @@ class DelegatedStepService:
         self.db = db
         self.pool = pool
         self.routing_mode = routing_mode
+        self.given: set[str] = set()  # The lessons that the free models of this step got.
 
     async def run(self, project: Project, task: Task) -> DelegatedStepResult:
         """Try ``task`` on a free model. The task is only completed for a text step.
@@ -246,8 +301,14 @@ class DelegatedStepService:
         try:
             result = await self._work(project, task, draft)
             if task.name.startswith("[small_task:look]"):
-                await RequestReader(self.db, self.pool, self.routing_mode).read(project, task)
+                more = await RequestReader(self.db, self.pool, self.routing_mode).read(
+                    project, task
+                )
+                if more:
+                    result.note = self._plan_for(task, more)
             return result
+        except (BusyError, ChangedElsewhereError) as exc:
+            return DelegatedStepResult(status="escalated", reason=str(exc))  # It is not ours.
         except Exception as exc:
             self.db.rollback()
             log_event(
@@ -267,6 +328,98 @@ class DelegatedStepService:
             begun = not draft and task.status == TaskStatus.RUNNING.value
             result = self._escalate(task, reason, draft=not begun)
             return result.model_copy(update={"unexpected": True})
+
+    def _plan_for(self, task: Task, more: list[str]) -> str:
+        """Put a plan first, and say so. If that is not possible, say what will be missing."""
+        try:
+            planned = plan_first(self.db, task) is not None
+        except (BusyError, InvalidTaskTransition, SQLAlchemyError) as exc:
+            self.db.rollback()
+            log_event("plan_not_put_first", component="delegation", fields={"error": repr(exc)})
+            planned = False
+        if planned:
+            return (
+                f"This asks for more than one result: {', '.join(more)}. A senior plans it first."
+            )
+        return (
+            f"This asks for more than one result: {', '.join(more)}. It could not be planned, so "
+            "only the first one is made. For all of them, ask again with /plan --new."
+        )
+
+    async def learn_from_corrections(
+        self, project: Project, tell: Callable[[str], None]
+    ) -> bool:
+        """Learn from corrections that the person has accepted, before anybody writes again.
+
+        ``tell`` gets what the person should know, as soon as a rule counts. ``False`` if no model
+        was free, so that the next step can try again.
+        """
+        try:
+            for row in waiting(self.db, project.id)[:MAX_AT_ONCE] if switched_on() else []:
+                if not claim(self.db, row):
+                    continue  # Another window is at it.
+                lines = await self._learn(project, row)
+                if lines is None:
+                    log_event("learning_waits", component="delegation", fields={"row": row.id})
+                    return False  # The next question would find nobody either.
+                for line in lines:
+                    tell(line)
+        except Exception as exc:  # It only helps. The work does not depend on it.
+            self.db.rollback()
+            log_event("learning_failed", component="delegation", fields={"error": repr(exc)})
+        return True
+
+    async def _learn(self, project: Project, row: TaskCheckpoint) -> list[str] | None:
+        """What one correction teaches. ``None`` if nobody could be asked, so it waits."""
+        try:
+            return await self._learn_from(project, row)
+        except BaseException as exc:
+            with suppress(Exception):  # A stop has to stay a stop, whatever happens here.
+                full = isinstance(exc, InferenceError) and exc.info.code == "rate_limited"
+                nobody = full or isinstance(exc, NoEligibleModelError)
+                put_back(self.db, row, nobody_there=nobody)
+            if isinstance(exc, InferenceError | NoEligibleModelError | TimeoutError):
+                return None
+            raise
+
+    async def _learn_from(self, project: Project, row: TaskCheckpoint) -> list[str]:
+        kept, task = dict(row.payload_json or {}), self.db.get(Task, row.task_id)
+        assert task is not None
+        packet, found = kept.get("packet") or {}, Learned()
+        if packet:
+            files = packet.get("files") or []
+            known = known_to(self.db, project.id, files)
+            facts = ""
+            if any(work_of(name) == "text" for name in files):
+                facts = facts_shown(Path(project.root_path), wish=str(packet.get("request")))
+            said = await self._ask_what_it_teaches(task, question_about(packet, known, facts))
+            found = learn(self.db, task, said, packet, known)
+        dropped = settle(self.db, kept.get("given") or [], found.broken, {*found.doubted})
+        facts_of_it = {
+            "new": [lesson.rule for lesson in found.new],
+            "again": len(found.broken),
+            "against": [lesson.rule for lesson, _words in found.doubted.values()],
+        }
+        row.checkpoint_type, row.payload_json = LEARNED, facts_of_it
+        said_to_person = [
+            f"Learned from what was corrected before (see agentos memory lessons): {lesson.rule}"
+            + (f' Wrong was: "{wrong}"' if (wrong := example_of(lesson)) else "")
+            for lesson in found.new
+        ]
+        said_to_person += [
+            f"This may speak against a rule: \"{words[:120]}\" The rule: {lesson.rule} Only if "
+            f"it is wrong, take it out: agentos memory lessons --remove {lesson.id[:8]}"
+            for lesson, words in found.doubted.values()
+        ]
+        said_to_person += [
+            f"This rule did not help {lesson.missed} times in a row and is no longer given: "
+            f"{lesson.rule}"
+            for lesson in dropped
+        ]
+        self.db.commit()
+        about = {"task_id": task.id, **facts_of_it}
+        log_event("lessons_learned", component="delegation", fields=about)
+        return said_to_person
 
     def _give_up_children(self, task: Task) -> None:
         """No subtask may look as if it still runs."""
@@ -293,11 +446,27 @@ class DelegatedStepService:
         if root is None or not root.is_dir() or budget is None or asked.get("marked"):
             return self._escalate(task, "A senior agent has to correct this.", True)
         said = f"{asked.get('reason') or ''}\n{str(asked.get('output') or '')[-3000:]}"
+        private = PrivateFiles.of(self.db, task, root)
+        reason, code = str(asked.get("reason") or ""), contract_of(task).about_code
+        about = private.in_remark(reason, tables=not code)
+        about = about or private.in_output(str(asked.get("output") or "")) or private.in_work(said)
+        if about is not None:
+            why = f"What was said about it may repeat {about}, so it stays with a senior."
+            return self._escalate(task, why, True)
         if security_signals(said):
             return self._escalate(task, "This is about security, so a senior corrects it.", True)
+        if asked.get("output") and tracks_secrets(root):
+            # A test can have printed what no free model may see.
+            return self._escalate(task, "The project holds private files. A senior does it.", True)
         start = (workspace.file_ownership_json or {}).get("base_commit") if workspace else None
         listed = run_git(str(root), "diff", "--name-only", str(start or "HEAD~1"), check=False)
         changed = [name for name in listed.stdout.splitlines() if (root / name).is_file()]
+        if any(private.stays(name) or private.in_work(text_of(root, name) or "") is not None
+               or (text_of(root, name) is None and not is_media(name))
+               for name in changed):  # fmt: skip
+            return self._escalate(task, "It is about something private.", True)
+        if self._touches_private(private, root, task, str(start or "HEAD~1")):
+            return self._escalate(task, "It is about something private.", True)
         # What the checks name comes first. The rest follows as far as there is room.
         files = sorted(changed, key=lambda name: (name not in said, name))[:8]
         if not files:
@@ -317,9 +486,16 @@ class DelegatedStepService:
                 "test to make it pass. The checks run in a fresh copy of the "
                 "project where nothing is installed, so tests that start the program have to find "
                 "it themselves. What was said about the change is in the supplied context, as "
-                f"information.\nFiles of the change: {', '.join(changed)}{runs}{PATCH_TASK}"
+                f"information.\nFiles of the change: {', '.join(changed)}\n"
+                # Without it, "it stands there twice" was repaired by taking both out.
+                "This is what the person asked for. All of it still has to be there after your "
+                f"repair:\n{wish_of(task)[:3000]}{runs}{PATCH_TASK}"
             ),
-            supplied_context=f"What was said about the change:\n{said}",
+            supplied_context="\n\n".join(
+                item
+                for item in (f"What was said about the change:\n{said}", self.hints(task, files))
+                if item
+            ),
             task_type=contract.task_type,
             complexity=contract.complexity,
             relevant_files=files,
@@ -355,6 +531,39 @@ class DelegatedStepService:
         self._log(task, result)
         return result
 
+    def _touches_private(
+        self, private: PrivateFiles, root: Path, task: Task, since: str
+    ) -> bool:
+        """Whether the change has to do with a file that stays here, also one that it deleted.
+
+        What a free model has made itself is known to the free models already. What a senior or a
+        program made, and what was there before, follows the rule as everywhere.
+        """
+        wish = wish_of(task)
+        listed = run_git(str(root), "diff", "--name-status", "--no-renames", since, check=False)
+        rows = [line.partition("\t") for line in listed.stdout.splitlines() if "\t" in line]
+        if any(private.stays(name) for _state, _tab, name in rows):
+            return True
+        text = task.role_required in {"maker", "general_inference_worker"}  # As in ``_work``.
+        text = text or not contract_of(task).about_code
+        made = self._made_by_workers(task)
+        others = [name for state, _tab, name in rows if state != "A" or name not in made]
+        return text and any(not may_be_shown(name, wish) for name in others)
+
+    def _made_by_workers(self, task: Task) -> set[str]:
+        row = (
+            self.db.query(Artifact)
+            .filter_by(task_id=task.id, artifact_type=WORKER_PATCH)
+            .order_by(Artifact.created_at.desc())
+            .first()
+        )
+        try:
+            text = Path(row.file_path or "").read_text(encoding="utf-8") if row else "{}"
+            patch = read_patch(json.loads(text))
+        except (OSError, ValueError):
+            return set()
+        return {edit.path for edit in patch.edits} if patch is not None else set()
+
     async def _work(self, project: Project, task: Task, draft: bool) -> DelegatedStepResult:
         if draft and requested_correction(self.db, task) is not None:
             return await self._correct(project, task)
@@ -388,12 +597,21 @@ class DelegatedStepService:
         if contract.senior_oversight and not draft and not contract.judged_later:
             # The planner sends no such step here. If one comes, no model may finish it.
             return DelegatedStepResult(status="escalated", reason="A senior agent has to do this.")
-        if not draft:
-            self._start(task)
-        elif (parts := self._parts_of(task)) and (
+        parts = self._parts_of(task) if draft else []
+        if parts and (
             len(parts) > 1 or not contract.about_code or task.role_required == "maker"
         ):
             return await self._work_in_parts(project, task, parts, budget)
+        # A senior that has read a private file can have written about it into its plan.
+        plan = self._earlier_results(task)
+        about = PrivateFiles.of(self.db, task).in_work(plan) if plan else None
+        if about is not None:
+            why = f"The plan may repeat {about}, which stays here."
+            if draft:
+                return self._escalate(task, why, True)
+            return DelegatedStepResult(status="escalated", reason=why)
+        if not draft:
+            self._start(task)
         try:
             service = DelegationService(
                 self.db, worker_pool=self.pool, max_children_per_task=MAX_JOBS_OF_A_STEP
@@ -477,8 +695,10 @@ class DelegatedStepService:
             "edits": [edit.model_dump() for edit in made.edits],
             "parts": made.parts,
             "missing": made.missing,
+            "why": made.why,
             "measured": made.measured,
             "open": made.open_points,
+            "proven": made.proven,
             "others": made.others,
         }
         models = ", ".join(sorted({str(item["model_id"]) for item in made.parts}))
@@ -490,7 +710,11 @@ class DelegatedStepService:
             provider_type="several",
             model_id=models,
             total_tokens=made.tokens or None,
-            problems=[f"Not done by a free model: {n}" for n in made.missing if n in titles],
+            problems=[
+                f"Not done by a free model: {name}, {made.why.get(name, 'no usable answer')}"
+                for name in made.missing
+                if name in titles
+            ],
         )
         self._log(task, result)
         return result
@@ -505,6 +729,67 @@ class DelegatedStepService:
         work = TreeWork(self, project, task, [], budget, tree_of(self.db, task))
         return await work.repair(name, text, points, avoid=self._repaired_by(task, name))
 
+    async def see_photos(
+        self, project: Project, task: Task, names: list[str],
+        tell: Callable[[str], None] = lambda _text: None,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """What is in these photos of the person, and why some could not be seen.
+
+        The caller has asked the person. One photo for each request: with several, a small model
+        mixes them up.
+        """
+        found: dict[str, str] = {}
+        left: dict[str, str] = {}
+        root = Path(project.root_path)
+        for number, name in enumerate(names, 1):
+            tell(f"A free model looks at {name} ({number} of {len(names)}). Ctrl+C stops that.")
+            try:
+                photo = await asyncio.to_thread(read_photo, root, name)
+            except (PictureError, OSError) as exc:
+                left[name] = str(exc) if isinstance(exc, PictureError) else "it cannot be read"
+                continue
+            asked = self.pool.execute_routed(
+                requirement=RoutingRequirement(
+                    task_id=task.id, task_type="general_reasoning", max_output_tokens=1200,
+                    think_little=True, timeout_seconds=45.0, budget_policy=BudgetPolicy.FREE_ONLY,
+                    mode=self.routing_mode,
+                ),
+                messages=[ChatMessage(role="user", content=SAYS, pictures=[photo])],
+                request_id=f"photo-{task.id[:12]}-{uuid.uuid4().hex[:8]}",
+            )  # fmt: skip
+            note_sent(self.db, task, {name: photo}, who_sees(self.db))  # Also without an answer.
+            try:
+                reply, _route = await asyncio.wait_for(asked, 60.0)
+            except (NoEligibleModelError, InferenceError, TimeoutError):
+                left[name] = "no free model that sees pictures has answered"
+                continue
+            if is_no_answer(reply.content):
+                left[name] = "the free model said nothing about it"
+                continue
+            found[name] = reply.content.strip()
+            keep_notes(self.db, task, {name: found[name]})  # At once: a stop does not lose it.
+        return found, left
+
+    async def last_look(
+        self, project: Project, task: Task, contents: dict[str, str],
+        pictures: dict[str, Picture] | None = None, by_scripts: dict[str, set[str]] | None = None,
+    ) -> Looked:  # fmt: skip
+        """What a free model misses in the result, after the lead. Nobody changes it for that."""
+        tree = tree_of(self.db, task)
+        if tree is None and not pictures:
+            return Looked(heard=True)
+        work = TreeWork(self, project, task, [], 0, tree)
+        work.by_scripts = by_scripts or {}
+        with suppress(OSError, ValueError, AttributeError):
+            patch = newest_patch(self.db, task)
+            parts = json.loads(Path(patch.file_path).read_text(encoding="utf-8")).get("parts")
+            for part in parts or []:  # Who wrote it does not judge it.
+                author = str(part.get("provider_type")), str(part.get("model_id"))
+                work.authors |= dict.fromkeys(part.get("files") or [], author)
+        if pictures or tree is None:
+            return await work.look_at(tree, pictures or {})
+        return await work.last_look(tree, contents)
+
     def _repaired_by(self, task: Task, name: str) -> list[tuple[str, str]]:
         """Who tried it before. Another model has other ideas."""
         rows = (
@@ -518,6 +803,39 @@ class DelegatedStepService:
         )
         found = [((facts or {}).get("provider_type"), facts.get("model_id")) for (facts,) in rows]
         return [(str(provider), str(model)) for provider, model in found if provider and model]
+
+    def hints(self, task: Task, files: list[str], wish: str = "") -> str:
+        """What free models did wrong before in such work, so that no senior pays for it again."""
+        fitting = lessons_for(self.db, task.project_id, files, f"{task.description}\n{wish}")
+        self.given |= {row.id for row in fitting}
+        return as_hints(fitting)
+
+    async def _ask_what_it_teaches(self, task: Task, question: dict[str, Any]) -> object:
+        if PrivateFiles.of(self.db, task).in_packet(question) is not None:
+            return {}  # As if nothing could be learned from it.
+        asked = self.pool.execute_routed(
+            requirement=RoutingRequirement(
+                task_id=task.id,
+                task_type="general_reasoning",
+                max_output_tokens=1200,
+                think_little=True,
+                timeout_seconds=LEARN_SECONDS,
+                privacy=PrivacyPolicy.LOCAL_PREFERRED,
+                budget_policy=BudgetPolicy.FREE_ONLY,
+                mode=self.routing_mode,
+            ),
+            messages=[
+                ChatMessage(role="system", content="You learn from corrections. Reply with JSON."),
+                ChatMessage(
+                    role="user",
+                    content=json.dumps(SecretRedactor().redact_value(question), ensure_ascii=False),
+                ),
+            ],
+            response_format=LESSONS_SCHEMA,
+            request_id=f"learn-{task.id[:12]}-{uuid.uuid4().hex[:8]}",
+        )
+        reply, _route = await asyncio.wait_for(asked, LEARN_SECONDS)
+        return extract_json_object(reply.content, existing=reply.structured_output)
 
     MAKE = MAKE_TASK
 
@@ -595,7 +913,9 @@ class DelegatedStepService:
         # A run that was stopped may have asked for the same part before.
         earlier = self.db.query(Task.name).filter(Task.parent_task_id == task.id).all()
         tries = sum(name == title or name.startswith(f"{title} (try ") for (name,) in earlier)
-        everyone = "\n".join(f"- {item.title}: {', '.join(item.files)}" for item in parts)
+        private = PrivateFiles.of(self.db, task)
+        listed = [f"- {item.title}: {', '.join(item.files)}" for item in parts]
+        everyone = "\n".join(line for line in listed if private.in_work(line) is None)
         needed = {name for item in parts if item.title in part.after for name in item.files}
         shown = "\n\n".join(
             f"--- {name} ---\n{text}" for name, text in written.items() if name in needed
@@ -610,8 +930,14 @@ class DelegatedStepService:
             wish = f"{task.description}\n{part.job}\n{' '.join(part.files)}"
             shown_too = fact_files(Path(project.root_path), wish=wish, limit=5)
             files += [name for name in shown_too if name not in files]
+            # A plan can name what it likes. What sounds private needs the words of the person.
+            files = [name for name in files if not private.stays(name)]
             if found := self.found_before(task):
                 context += f"\n\nWhat was found before:\n{found[:4000]}"
+            if before := asked_before(self.db, task):
+                context += f"\n\n{STILL_HOLDS}:\n{before}"
+        if hints := self.hints(task, part.files, part.job):
+            context += f"\n\n{hints}"
         code = any(is_code(name) for name in part.files)
         runs, python = self.how_it_runs(project, tree, part.files) if code else ("", None)
         others = f"Others write the rest at the same time. All parts:\n{everyone}"
@@ -672,6 +998,7 @@ class DelegatedStepService:
             description += "\nIf the files do not hold the answer, say what is generally known."
         attempts = self.db.query(Task).filter(Task.parent_task_id == task.id).count()
         suffix = f" (attempt {attempts + 1})" if attempts else ""
+        known = [self._earlier_results(task), self.hints(task, files) if draft else None]
         return DelegationRequest(
             parent_task_id=task.id,
             title=f"{task.name}{suffix}",
@@ -680,7 +1007,7 @@ class DelegatedStepService:
             complexity=contract.complexity,
             acceptance_criteria=[criterion] if about_files else [],
             relevant_files=files,
-            supplied_context=self._earlier_results(task),
+            supplied_context="\n\n".join(item for item in known if item) or None,
             must_use_files=about_files,
             # A change gets the whole files. Look-ups would only use up the few free requests.
             may_look_up=bool(contract.tools) and not draft,
@@ -767,28 +1094,33 @@ class DelegatedStepService:
         return newest_patch(self.db, task) is not None
 
     def _start(self, task: Task) -> None:
-        self.db.add(
-            TaskCheckpoint(
-                task_id=task.id, checkpoint_type="started", payload_json={"owner": process_token()}
+        """Take the step. Another window can ask for the same one at the same moment."""
+        owner = process_token()
+        with alone(self.db):
+            self.db.refresh(task)
+            if task.status == TaskStatus.RUNNING.value:
+                raise ChangedElsewhereError("Another window is working on this step right now.")
+            ladder = [
+                TaskStatus.PLANNED,
+                TaskStatus.READY,
+                TaskStatus.QUEUED,
+                TaskStatus.ASSIGNED,
+                TaskStatus.STARTING,
+                TaskStatus.RUNNING,
+            ]
+            position = next((i + 1 for i, s in enumerate(ladder) if s.value == task.status), 0)
+            for target in ladder[position:]:
+                transition_task(task.status, target)
+                task.status = target.value
+            task.started_at = task.started_at or datetime.now(UTC)
+            self.db.add(
+                TaskCheckpoint(
+                    task_id=task.id, checkpoint_type="started", payload_json={"owner": owner}
+                )
             )
-        )
-        task.started_at = task.started_at or datetime.now(UTC)
-        ladder = [
-            TaskStatus.PLANNED,
-            TaskStatus.READY,
-            TaskStatus.QUEUED,
-            TaskStatus.ASSIGNED,
-            TaskStatus.STARTING,
-            TaskStatus.RUNNING,
-        ]
-        position = next((i + 1 for i, s in enumerate(ladder) if s.value == task.status), 0)
-        self._move(task, *ladder[position:])
 
     def _move(self, task: Task, *targets: TaskStatus) -> None:
-        for target in targets:
-            transition_task(task.status, target)
-            task.status = target.value
-        self.db.commit()
+        move(self.db, task, *targets)
 
     def _escalate(self, task: Task, reason: str, draft: bool) -> DelegatedStepResult:
         if not draft:
@@ -829,6 +1161,8 @@ class DelegatedStepService:
                     "provider_type": meta.get("provider_type"),
                     "model_id": meta.get("model_id"),
                     "task_type": contract_of(task).task_type,
+                    # To see later whether they helped.
+                    **({"lessons": sorted(self.given)} if self.given else {}),
                 },
             )
         )

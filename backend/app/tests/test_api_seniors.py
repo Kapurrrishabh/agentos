@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.database.models import IntegrationProposal, Task, WorkerRun
 from app.inference.free_models import approve_models, senior_names, withdraw_approvals
 from app.inference.registry import InferenceModelRegistry
+from app.services.project_service import ensure_project
 from app.tests.fake_agent import install_fake_agent, read_log
 from app.tests.test_cli_and_terminal import home, open_terminal, prepared_home  # noqa: F401
 from app.tests.test_free_models import FakeGroq, hosted
@@ -249,6 +251,269 @@ def test_secrets_and_ignored_files_are_not_read(
     term.type("Review calc.py")
     term.type(f"/run {NAME}")
     assert all(text.startswith("Not possible") for text in client.told()[1:4]), client.told()
+
+
+def _with_salaries(repo: Path) -> None:
+    (repo / "salaries.md").write_text("Ana Lee gets 4,250 euros a month\n")
+    git(repo, "add", "salaries.md")
+    git(repo, "commit", "-qm", "salaries")
+    git(repo, "commit", "-qm", "later", "--allow-empty")  # A review shows the last commit.
+
+
+def test_a_private_file_is_not_read_unless_the_person_names_it(
+    repo: Path, senior, production_db: Session
+) -> None:
+    """It works as a senior, and is a hosted model on a free plan all the same."""
+    _with_salaries(repo)
+    look = {"action": "read_file", "path": "salaries.md"}
+    done = {"action": "finish", "answer": "calc.py adds two numbers."}
+    client = senior(look, done, look, done)
+    term = Terminal(production_db, repo)
+    no_free_steps(term)
+    term.type("Review calc.py")
+    out = term.type(f"/run {NAME}")
+    assert "4,250" not in str(client.sent), out
+    assert any(text.startswith("Not possible") for text in client.told()), out + str(client.told())
+    term.type("/plan --new Review salaries.md")
+    term.type(f"/run {NAME}")
+    assert "4,250" in str(client.sent)
+
+
+def test_what_repeats_a_private_file_goes_to_another_senior(
+    repo: Path, agents: Path, senior, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan, a remark or the change under review can hold it, too."""
+    from app.routing.senior_pool import SeniorPool
+    from app.services.coding_run_service import CodingRunService
+
+    _with_salaries(repo)
+    client = senior(EDIT_CALC, DONE)
+    log = install_fake_agent(agents, "copilot", [EDIT])
+    prompt = CodingRunService._prompt
+    monkeypatch.setattr(
+        CodingRunService, "_prompt",
+        lambda self, *args: f"{prompt(self, *args)}\nAna Lee gets 4,250 euros a month",
+    )  # fmt: skip
+    out = run_fix(Terminal(production_db, repo))
+    assert "repeats what stands in salaries.md" in out and "copilot takes over" in out, out
+    assert client.sent == [] and "4,250" in log.read_text()
+    assert SeniorPool(production_db).unavailable_until(NAME) is None, "nothing is wrong with it"
+
+
+@pytest.mark.parametrize(
+    "look", [{"action": "read_file", "path": "overview.md"}, {"action": "search", "query": "raise"}]
+)
+def test_what_another_senior_wrote_is_looked_at_too(
+    look: dict, repo: Path, agents: Path, senior, production_db: Session
+) -> None:
+    """An overview under a harmless name repeats the private file."""
+    _with_salaries(repo)
+    (repo / "overview.md").write_text("A raise for all. Ana Lee gets 4,250 euros a month\n")
+    git(repo, "add", "overview.md")
+    git(repo, "commit", "-qm", "overview")
+    git(repo, "commit", "-qm", "later", "--allow-empty")
+    (repo / "overview.md").write_text("A raise for all.\n")  # Not known in the project itself.
+    client = senior(look, {"action": "finish", "answer": "x"})
+    install_fake_agent(agents, "copilot", [{"say": "calc.py adds two numbers."}])
+    term = Terminal(production_db, repo)
+    no_free_steps(term)
+    term.type("Review calc.py")
+    out = said(term, f"/run {NAME}")
+    assert len(client.sent) == 1 and "4,250" not in str(client.sent), out
+    assert "overview.md repeats" in out or "repeats what stands in salaries.md" in out, out
+    assert "copilot takes over" in out
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_a_private_remark_goes_to_another_senior(
+    other: bool, repo: Path, agents: Path, senior, production_db: Session
+) -> None:
+    _with_salaries(repo)
+    client = senior(EDIT_CALC, DONE, EDIT_CALC, DONE)
+    log = install_fake_agent(agents, "copilot", [{"say": "Right."}] * 3) if other else None
+    term = Terminal(production_db, repo)
+    run_fix(term)
+    change = production_db.query(IntegrationProposal).one()
+    before = len(client.sent)
+    term.type(f"/deny {change.id[:8]} It has to fit salaries.md: Ana earns 4,999")
+    task = production_db.get(Task, change.task_id)
+    assert task is not None
+    term.type(f"/resume {task.id[:8]}")
+    out = said(term, f"/run {NAME} {task.id[:8]}")
+    assert len(client.sent) == before and "4,999" not in str(client.sent), out
+    if log is not None:
+        assert "copilot takes over" in out and "4,999" in log.read_text()
+    else:
+        assert "Connect one" in out and "/run later" not in out, "waiting changes nothing"
+
+
+def test_a_private_remark_is_no_open_issue_for_it(
+    repo: Path, agents: Path, senior, production_db: Session
+) -> None:
+    """Another senior corrected it, and the next remark was harmless. The first one still stood
+    among the open issues of the file, and went out with them."""
+    _with_salaries(repo)
+    client = senior(EDIT_CALC, DONE, EDIT_CALC, DONE)
+    log = install_fake_agent(agents, "copilot", [{"say": "Right."}] * 3)
+    term = Terminal(production_db, repo)
+    run_fix(term)
+    for remark in ("Her salary of 4,999 is private, leave it out", "Shorter names, please"):
+        change = production_db.query(IntegrationProposal).order_by(
+            IntegrationProposal.created_at.desc()
+        ).first()  # fmt: skip
+        assert change is not None
+        term.type(f"/deny {change.id[:8]} {remark}")
+        task = production_db.get(Task, change.task_id)
+        assert task is not None
+        term.type(f"/resume {task.id[:8]}")
+        before = len(client.sent)
+        out = said(term, f"/run {NAME} {task.id[:8]}")
+    assert "4,999" in log.read_text() and len(client.sent) > before, out
+    assert "Shorter names" in str(client.sent) and "4,999" not in str(client.sent), out
+
+
+def _sent_back_with(output: str) -> dict[str, str]:
+    return {"reason": "The tests fail.", "output": output}
+
+
+@pytest.mark.parametrize("keys", [True, False])
+def test_what_a_test_printed_can_be_a_key(
+    keys: bool, repo: Path, agents: Path, senior, production_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """A test that fails prints only the value, without any word that shows what it is."""
+    if keys:
+        (repo / ".env").write_text("DB_PASSWORD=hunter2\n")
+        git(repo, "add", "-f", ".env")
+        git(repo, "commit", "-qm", "env")
+    client = senior(EDIT_CALC, DONE)
+    log = install_fake_agent(agents, "copilot", [EDIT])
+    monkeypatch.setattr(
+        "app.services.coding_run_service.requested_correction",
+        lambda *_args: _sent_back_with("E  assert 'hunter2' == ''"),
+    )
+    out = run_fix(Terminal(production_db, repo))
+    if keys:
+        assert client.sent == [] and "copilot takes over" in out and log.exists(), out
+    else:
+        assert client.sent and "hunter2" in str(client.sent), "nothing is wrong with it"
+
+
+@pytest.mark.parametrize(
+    "where", ["_dependency_results", "_waiting_messages", "review", "_failed_before"]
+)
+def test_a_private_number_in_an_earlier_result_stays(
+    where: str, repo: Path, agents: Path, senior, production_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Only the plan was looked at. The other texts of the prompt come from seniors as well."""
+    from app.services.coding_run_service import CodingRunService
+
+    _with_salaries(repo)
+    text = "Take 4,250 as the example."  # No name, and not the words of the file.
+    if where == "review":
+        correction = {"reason": "See the review.", "review_task_id": "r" * 8}
+        monkeypatch.setattr(
+            "app.services.coding_run_service.requested_correction", lambda *_args: correction
+        )
+        whole = CodingRunService._artifact_text
+
+        def of_the_review(self: CodingRunService, of: str, *args: object, **more: object) -> object:
+            return text if of == "r" * 8 else whole(self, of, *args, **more)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(CodingRunService, "_artifact_text", of_the_review)
+    elif where == "_waiting_messages":
+        message = SimpleNamespace(id="m", content=text)
+        monkeypatch.setattr(CodingRunService, where, lambda *_args: [message])
+        monkeypatch.setattr("app.services.coding_run_service._message_text", lambda m: m.content)
+    elif where == "_failed_before":
+        monkeypatch.setattr(CodingRunService, where, lambda *_args: text)
+    else:
+        monkeypatch.setattr(CodingRunService, where, lambda *_args: [text])
+    client = senior(EDIT_CALC, DONE)
+    install_fake_agent(agents, "copilot", [EDIT])
+    out = run_fix(Terminal(production_db, repo))
+    assert client.sent == [] and "copilot takes over" in out, out
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_a_crash_of_its_version_is_looked_at_before_it_hears_of_it(
+    private: bool, tmp_path: Path, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.coding_run_service import CodingRunService
+
+    root = tmp_path / "project"  # The database of the test lies beside it.
+    root.mkdir()
+    (root / "salaries.csv").write_text("name,salary\nAna Lee,4250\n")
+    git(root, "init", "-q")
+    git(root, "add", "-A")
+    project = ensure_project(production_db, root)
+    task = Task(project_id=project.id, name="[small_task:make] Make It", role_required="maker",
+                description="d\nObjective: Make a chart", status="READY")  # fmt: skip
+    production_db.add(task)
+    production_db.commit()
+    service = CodingRunService(production_db, workforce=None, guard=None, confirm=None)  # type: ignore[arg-type]
+    service._agent, service._tried = NAME, ("an earlier version", None)
+    monkeypatch.setattr(service, "_root_of", lambda _task: root)
+    line = "ValueError: 4250" if private else "ValueError: no column"
+    tried = SimpleNamespace(allowed=True, ran=True, problems=[line], facts=[], texts={})
+    monkeypatch.setattr(service, "_try_programs", lambda *_args: tried)
+    told: list[object] = []
+
+    async def again(*args: object) -> str:
+        told.append(args)
+        return "second"
+
+    monkeypatch.setattr(service, "_one_more_try", again)
+    workspace = SimpleNamespace(worktree_path=str(root))
+    answer = asyncio.run(
+        service._run_what_the_lead_wrote(
+            None, "s", "first", project, task, workspace, ["chart.py"]
+        )  # type: ignore[arg-type]
+    )
+    assert (answer, len(told)) == (("first", 0) if private else ("second", 1))
+
+
+def test_a_step_waits_for_a_plan_that_was_put_before_it(
+    repo: Path, senior, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another window put a plan first, after this one had chosen the step. It wrote one text."""
+    from app.database.models import TaskDependency
+    from app.services.coding_run_service import CodingRunService
+
+    begin = CodingRunService._begin
+
+    def later(self: CodingRunService, task: Task, *args: object) -> None:
+        plan = Task(project_id=task.project_id, name="[small_task:plan] Plan It", status="READY",
+                    parent_task_id=task.parent_task_id, role_required="senior_architect",
+                    description="d")  # fmt: skip
+        self.db.add(plan)
+        self.db.flush()
+        self.db.add(TaskDependency(task_id=task.id, depends_on_task_id=plan.id))
+        self.db.commit()
+        begin(self, task, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(CodingRunService, "_begin", later)
+    client = senior(EDIT_CALC, DONE)
+    out = run_fix(Terminal(production_db, repo))
+    assert client.sent == [] and "'Plan It' has to be done first" in out, out
+    assert production_db.query(IntegrationProposal).count() == 0
+
+
+def test_the_change_under_review_is_looked_at_too(
+    repo: Path, agents: Path, senior, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.coding_run_service import CodingRunService
+
+    _with_salaries(repo)
+    monkeypatch.setattr(CodingRunService, "_review_material", lambda *_args: "+PAY = 4250")
+    client = senior({"action": "finish", "answer": "calc.py is right."})
+    install_fake_agent(agents, "copilot", [{"say": "calc.py is right."}])
+    term = Terminal(production_db, repo)
+    no_free_steps(term)
+    term.type("Review calc.py")
+    out = said(term, f"/run {NAME}")
+    assert client.sent == [] and "copilot takes over" in out, out
 
 
 def test_an_edit_has_to_be_exact(repo: Path, senior, production_db: Session) -> None:

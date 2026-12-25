@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -92,6 +93,8 @@ class DelegationIdentityError(PermissionError):
 class ContextBudgetExceededError(DelegationError):
     """The task, its criteria and the rules alone do not fit the worker's input budget."""
 
+if TYPE_CHECKING:
+    from app.services.private_files import PrivateFiles
 
 WORKER_SYSTEM_PROMPT = (
     "You are a bounded AgentOS inference worker. Use only the provided context packet, complete "
@@ -219,6 +222,7 @@ class DelegationService:
         # The worktree of a run, if a senior agent hands out parts of it. Its workers see and
         # change the files as they are there, not as they are in the project of the person.
         self.root = root
+        self.stays: Callable[[str], bool] | None = None  # Files that no worker may see.
         self.worker_pool = worker_pool
         if worker_pool is not None and worker_pool.tokens_per_byte is None:
             worker_pool.tokens_per_byte = USUAL_TOKENS_PER_BYTE
@@ -236,9 +240,14 @@ class DelegationService:
     def _root(self, project: Project) -> Path:
         return self.root or Path(project.root_path)
 
+    def _private(self, project: Project, task: Task) -> PrivateFiles:
+        from app.services.private_files import PrivateFiles
+
+        return PrivateFiles.of(self.db, task, self._root(project))
+
     def _whole_files(self, project: Project, paths: list[str]) -> list[dict[str, str]]:
         """The files themselves. Someone who has to copy lines exactly must see all of them."""
-        reader = SharedDevToolService(self._root(project))
+        reader = SharedDevToolService(self._root(project), stays=self.stays)
         files: list[dict[str, str]] = []
         for path in paths:
             try:
@@ -949,6 +958,7 @@ class DelegationService:
             return self.get_status(child.id)
         transition_task(child.status, TaskStatus.BLOCKED)
         child.status = TaskStatus.BLOCKED.value
+        reason = SecretRedactor().redact_text(reason)
         child.error_message = reason
         self.db.add(child)
         self.db.add(
@@ -1049,9 +1059,15 @@ class DelegationService:
 
         project = self.db.get(Project, child.project_id)
         parent = self.db.get(Task, request.parent_task_id)
-        if project is not None and request.relevant_files:
+        private = self._private(project, parent or child) if project is not None else None
+        self.stays = private.stays if private is not None else None
+        kept_back: list[str] = []
+        if project is not None and private is not None and request.relevant_files:
             shown_files = ShownFiles(self._root(project))
-            readable = [name for name in request.relevant_files if name in shown_files]
+            allowed = ShownFiles(self._root(project), but=private.stays)  # By their real names.
+            readable = [name for name in request.relevant_files if name in allowed]
+            kept_back = [name for name in request.relevant_files
+                         if name in shown_files and name not in allowed]  # fmt: skip
             request = request.model_copy(update={"relevant_files": readable})
 
         # Transition child cleanly to RUNNING
@@ -1081,6 +1097,17 @@ class DelegationService:
                 attempts=0,
             )
 
+        if kept_back and not request.relevant_files and private is not None:
+            # Without its only file, a worker can only guess.
+            from app.services.surroundings import how_to_release, is_refused
+
+            why = f"{kept_back[0]} stays here, because it sounds private and the person has not"
+            why = f"{why} named it."
+            if is_refused(kept_back[0], private.words):
+                why = f"{kept_back[0]} stays here: {how_to_release(kept_back[0], private.words)}."
+            return self._escalate_child(
+                child=child, request=request, reason=why, attempts=0
+            )
         context_payload, bundle_checksum = self._build_worker_context(
             project=project,
             parent=parent,
@@ -1088,7 +1115,10 @@ class DelegationService:
             request=request,
         )
         broker = (
-            project_broker(self.db, project, pool.resources, self._root(project))
+            project_broker(
+                self.db, project, pool.resources, self._root(project),
+                private.stays if private is not None else None,
+            )
             if request.may_look_up and project is not None
             else None
         )
@@ -1105,7 +1135,10 @@ class DelegationService:
         else:
             broker = None
         if request.may_look_up and broker is None and project is not None:
-            own = project_broker(self.db, project, pool.resources, self._root(project))
+            own = project_broker(
+                self.db, project, pool.resources, self._root(project),
+                private.stays if private is not None else None,
+            )  # fmt: skip
             context = worker_context(project, child.id, "agentos")
             look_ups = await look_up_names(own, context, request.description, limit=1)
             context_payload["looked_up"] = look_ups
@@ -1113,6 +1146,14 @@ class DelegationService:
             context = worker_context(project, child.id, "agentos")
             look_ups = await look_up_names(broker, context, request.description)
             context_payload["looked_up"] = look_ups
+        # The last door. Whatever came together on the way, no line of a private file leaves here.
+        if private is not None and (name := private.in_packet(context_payload)) is not None:
+            return self._escalate_child(
+                child=child,
+                request=request,
+                reason=f"It repeats what stands in {name}, which stays here. A senior does it.",
+                attempts=0,
+            )
         context_provided = bool(
             request.supplied_context
             or request.sources

@@ -18,6 +18,8 @@ Start it with `agentos`. Anything that does not begin with `/` is an objective.
 | `/resume <task\|session>` | Continue interrupted work, or correct a change that was not accepted |
 | `/pause <task>` | Pause a running task |
 | `/cancel <task\|worker>` | Cancel a task or worker |
+| `/replan [task]` | Plan a request another way after a step failed |
+| `/files sort\|rename\|aside\|undo <folder> [--by month] [--only '*.pdf'] [--to 'Trip {n}']` | Sort or rename files in a folder of yours, after you have seen the list |
 | `/workflow [id\|description\|save\|discard]` | List or design workflows |
 
 ### Review
@@ -26,6 +28,7 @@ Start it with `agentos`. Anything that does not begin with `/` is an objective.
 |---|---|
 | `/diff [proposal]` | Show the changes in a proposal |
 | `/verify [proposal]` | Run a proposal's checks again |
+| `/quality [proposal]` | Show what was checked, and against what |
 | `/approve <proposal\|request> [--accept-unverified] [--yes]` | Approve a proposal |
 | `/deny <proposal\|request> [what is wrong]` | Reject a proposal or request |
 | `/apply <proposal> [--allow-protected] [--yes]` | Merge an approved proposal |
@@ -57,7 +60,7 @@ Start it with `agentos`. Anything that does not begin with `/` is an objective.
 | `/allow <provider> [models] [--senior] [--withdraw]` | Allow models that your free plan covers |
 | `/providers` | List providers |
 | `/models` | List inference models |
-| `/agents` | Show agents and their state |
+| `/agents [on\|off <name>]` | Show agents, or switch one on or off |
 | `/tools` | Summarize available tools |
 | `/permission [mode]` | Show or set what agents may do |
 | `/mode [mode]` | Show or set model routing |
@@ -115,6 +118,17 @@ Canonical database inspection and explicit legacy import
 | `agentos db restore` | Restore a verified backup after explicit confirmation and current-DB backup. |
 | `agentos db upgrade` | Bring the database to this version's schema, after a verified backup. |
 
+### agentos files
+
+Sort or rename files in a folder of yours, and bring them back
+
+| Command | What it does |
+|---|---|
+| `agentos files aside` | Put files into a folder "To delete" that you empty yourself. AgentOS deletes nothing. |
+| `agentos files rename` | Give the files of a folder new names. The ending stays. Shows the list and asks first. |
+| `agentos files sort` | Put the files of a folder into folders in it. Shows the whole list and asks first. |
+| `agentos files undo` | Bring back what the last run has moved or renamed, or finish one that was stopped. |
+
 ### agentos graph
 
 Local LadybugDB project knowledge graph
@@ -146,6 +160,7 @@ Integration proposals, diffs, and merge approvals
 | `agentos integration diff` | Show a proposal's changes exactly as they are. |
 | `agentos integration inspect` | Show everything known about a proposal. |
 | `agentos integration proposals` | List proposals. |
+| `agentos integration quality` | Show what was checked about a proposal, against which source, and what nobody looked at. |
 | `agentos integration reject` | Reject a proposal. |
 | `agentos integration verify` | Run a proposal's checks again, for example after approving a command. |
 
@@ -168,6 +183,7 @@ Persistent local Markdown memory and proposals
 |---|---|
 | `agentos memory history` | List earlier versions of memory files. |
 | `agentos memory inspect` | Show a memory file. |
+| `agentos memory lessons` | Show what free models have learned from corrections. Add or remove a rule. |
 | `agentos memory merge` | Accept a proposed memory update and add it to the project's memory. |
 | `agentos memory propose` | Suggest an addition to the project's memory. `memory merge` accepts it. |
 | `agentos memory share` | Keep a copy of the project context in `.agentos/context/` of the project, or stop it. |
@@ -186,7 +202,7 @@ Inference model registry and discovery
 | `agentos models allow-search` | Let research steps search the web with a provider's free plan, for 30 days. |
 | `agentos models discover` | Find the models your providers offer. Nothing is downloaded. |
 | `agentos models inspect` | Show what is known about a model. |
-| `agentos models probe` | Test once whether a model supports a capability. The answer is kept for 24 hours. |
+| `agentos models probe` | Test once whether a model supports a capability. |
 | `agentos models status` | Count registered models. |
 
 ### agentos policy
@@ -205,13 +221,15 @@ Provider discovery and usage
 | Command | What it does |
 |---|---|
 | `agentos providers configure` | Guide secure local configuration without printing or accepting secrets in chat. |
+| `agentos providers disable` | Switch a provider off. It gets nothing new, and other agents take over its work. |
 | `agentos providers discover` | Show where each coding agent is installed and its version. |
 | `agentos providers doctor` | Check coding agents, including a live Copilot sign-in check on your account. |
+| `agentos providers enable` | Switch a provider on again. |
 | `agentos providers inspect` | Inspect health, capabilities, non-secret credentials metadata, and models. |
 | `agentos providers list` | List all known coding-agent, inference, and research providers grouped by category. |
 | `agentos providers status` | Show the installed coding agents and save what was found. |
 | `agentos providers test` | Check providers; --real sends one harmless prompt to a coding agent. |
-| `agentos providers usage` | Explain what is known about remaining quota. |
+| `agentos providers usage` | Show what is known about the quota of each coding agent, and since when. |
 
 ### agentos routing
 
@@ -256,6 +274,7 @@ Task graph and reassignment
 | `agentos tasks pause` | Pause a running task. |
 | `agentos tasks plan` | Break an objective into tasks without running any. |
 | `agentos tasks reassign` | Set the coding agent for a task. |
+| `agentos tasks replan` | Plan a request another way after a step has failed. The agents hear what went wrong. |
 | `agentos tasks resume` | Make a paused task ready again. |
 | `agentos tasks retry` | Make a failed task, or one whose change was not accepted, ready again. |
 

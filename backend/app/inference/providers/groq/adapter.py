@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
 from app.inference.base import InferenceError, InferenceProvider
+from app.inference.providers._compat import content_of
 from app.inference.providers.groq.mapper import map_groq_usage, parse_groq_rate_limit_headers
 from app.inference.schemas.capability import (
     BillingStatus,
@@ -214,7 +215,7 @@ class GroqInferenceProvider(InferenceProvider):
     def _request_kwargs(self, request: InferenceRequest, *, stream: bool) -> dict[str, object]:
         kwargs: dict[str, object] = {
             "model": request.model_id,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "messages": [{"role": m.role, "content": content_of(m)} for m in request.messages],
             "max_tokens": request.max_output_tokens,
             "temperature": request.temperature,
             "stream": stream,
@@ -245,7 +246,7 @@ class GroqInferenceProvider(InferenceProvider):
         return kwargs
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         client = self._ensure_client()
         kwargs = self._request_kwargs(request, stream=False)
         started = time.monotonic()
@@ -337,7 +338,7 @@ class GroqInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         client = self._ensure_client()
         kwargs = self._request_kwargs(request, stream=True)
         try:

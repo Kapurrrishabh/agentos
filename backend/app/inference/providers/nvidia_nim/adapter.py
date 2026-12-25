@@ -142,7 +142,7 @@ class NvidiaNIMInferenceProvider(InferenceProvider):
         return await super().get_free_eligibility(model_id)
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=False)
         started = time.monotonic()
@@ -211,7 +211,7 @@ class NvidiaNIMInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         headers = self._headers()
         payload = build_chat_payload(request, stream=True)
         async with self._get_client(timeout=request.timeout_seconds).stream(

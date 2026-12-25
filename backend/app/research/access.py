@@ -14,10 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.resources import AdaptiveResourceManager, ExecutionCategory
+from app.core.switched_off import is_off
 from app.credentials.manager import CredentialManager
 from app.inference.free_models import approved_models
 from app.observability.logger import log_event
 from app.research.browser import PageRetriever
+from app.research.browsing import BrowsingRetriever
 from app.research.engine import ResearchEngine
 from app.research.schemas import ResearchType
 from app.research.search import (
@@ -72,12 +74,16 @@ class ResearchAccess:
     ) -> None:
         self.db = db
         self.resources = resources or AdaptiveResourceManager()
-        self.retriever = retriever or PageRetriever()
+        self.retriever = retriever or BrowsingRetriever(self.resources)
         self.credentials = credentials or CredentialManager(db)
 
     def allowed_searches(self) -> list[str]:
         approved = approved_models(self.db)
-        return [name for name in SEARCH_PROVIDERS if (name, SEARCH) in approved]
+        return [
+            name
+            for name in SEARCH_PROVIDERS
+            if (name, SEARCH) in approved and not is_off(self.db, name)
+        ]
 
     async def gather(self, question: str, *, project_id: str) -> Sources:
         """Read the pages the person named, and search the web if a provider is allowed."""

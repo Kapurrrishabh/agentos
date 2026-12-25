@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.pictures import PICTURE_TOKENS
 from app.inference.schemas.request import ChatMessage, ToolDefinition
 from app.security.file_policy import FileOperation, FilePolicyConfig, SafeFilePolicy
 from app.security.redaction import SecretRedactor
@@ -204,7 +205,9 @@ class ContextManager:
     ) -> int:
         """Estimate everything sent to the model: every message, tool schema and format."""
         total = sum(
-            self.estimate_tokens(message.content) + MESSAGE_OVERHEAD_TOKENS
+            self.estimate_tokens(message.content)
+            + MESSAGE_OVERHEAD_TOKENS
+            + PICTURE_TOKENS * len(message.pictures)
             for message in messages
         )
         for tool in tools:

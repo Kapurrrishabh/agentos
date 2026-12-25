@@ -6,6 +6,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from app.core.alone import one_at_a_time
 from app.core.roles import READ_ONLY_ROLES, REVIEWER_ROLES
 from app.database.models import (
     Project,
@@ -355,6 +356,13 @@ class WorkspaceService:
         }
 
     def create_or_resume(self, project: Project, task: Task) -> Workspace:
+        """The separate copy of a step. Two windows that begin it together get the same one."""
+        state = resolve_project_state_dir(project.id, create=True)
+        with one_at_a_time(state / ".making-a-copy.lock"):
+            self.db.commit()  # What the other window made in the meantime has to be seen.
+            return self._create_or_resume(project, task)
+
+    def _create_or_resume(self, project: Project, task: Task) -> Workspace:
         existing = self.db.query(Workspace).filter(Workspace.task_id == task.id).first()
         if existing is not None and Path(existing.worktree_path).is_dir():
             # A run that was cut off may have left the workspace pointing somewhere else.

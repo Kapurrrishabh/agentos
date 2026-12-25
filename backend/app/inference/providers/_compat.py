@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from app.inference.schemas.request import InferenceRequest, ToolCallProposal
+from app.inference.schemas.request import ChatMessage, InferenceRequest, ToolCallProposal
 from app.inference.schemas.usage import ModelUsage, RateLimitSnapshot
 from app.models.provider import QuotaConfidence
 
@@ -49,10 +49,18 @@ def parse_rate_limit_headers(headers: Mapping[str, str] | None) -> RateLimitSnap
     )
 
 
+def content_of(message: ChatMessage) -> str | list[dict[str, object]]:
+    """A message as these endpoints take it: a text, or a text and the pictures it is about."""
+    if not message.pictures:
+        return message.content
+    shown = [{"type": "image_url", "image_url": {"url": p.as_url()}} for p in message.pictures]
+    return [{"type": "text", "text": message.content}, *shown]
+
+
 def build_chat_payload(request: InferenceRequest, *, stream: bool) -> dict[str, object]:
     payload: dict[str, object] = {
         "model": request.model_id,
-        "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+        "messages": [{"role": m.role, "content": content_of(m)} for m in request.messages],
         "max_tokens": request.max_output_tokens,
         "temperature": request.temperature,
         "stream": stream,

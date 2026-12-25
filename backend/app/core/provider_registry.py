@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
+from app.core.provider_rows import db_get_or_create_provider
 from app.database.models import Provider
 from app.providers.capabilities import can_edit_files, declared_capabilities
 from app.providers.discovery import ProviderDiscovery
@@ -68,23 +69,6 @@ class ProviderRegistry:
         }
         self.db.add(provider)
         return provider
-
-
-def db_get_or_create_provider(db: Session, *, provider_type: str, display_name: str) -> Provider:
-    provider = db.query(Provider).filter(Provider.provider_type == provider_type).one_or_none()
-    if provider is None:
-        provider = Provider(
-            provider_type=provider_type,
-            display_name=display_name,
-            health_status="HEALTHY",
-            authentication_status="AUTHENTICATED",
-            capabilities_json={"mock": True},
-            concurrency_limit=1,
-            enabled=True,
-        )
-        db.add(provider)
-        db.flush()
-    return provider
 
 
 SIGN_IN_CHECK_LASTS = timedelta(minutes=10)

@@ -132,11 +132,57 @@ The tree stays as it is: AgentOS, then seniors, then free models. New is one gen
 - [x] 11.10 Sample projects with hidden checks: posts, scripts, sales report, video, launch package, rewriting, website, notes (`gate-7-rounds.md`)
 - [x] 11.11 Security review: accepted with conditions, conditions repaired
 - [x] 11.12 Acceptance review: refused four times, then accepted with conditions, conditions repaired
-- [ ] 11.13 Compare with a senior alone. Begun with four single runs: about 35% fewer senior tokens for a report and for code, 11 to 13% more for short texts. Missing: repeated runs, and for texts a blind comparison by you
-- [ ] 11.17 Your decision: short texts without a senior if every check is clean. That would cost no quota, but changes the rule that a senior looks at everything
-- [ ] 11.14 Run the project's own checks before the senior reviews code, as programs already do. In `n3-c-3` a failed test was only found after the review and cost a second one
-- [ ] 11.15 Look at pictures and videos, not only at their size and length
-- [ ] 11.16 Move, rename and delete files on request, with the same yes and a way back
+- [ ] 11.13 Compare with a senior alone. Begun with four single runs: in real quota 21% less for a report and 17% less for code, 26% more for a launch package of short texts. Missing: repeated runs, and for texts a blind comparison by you
+- [x] 11.17 Short texts without a senior: **not built**. Your roadmap of 24 December keeps the senior's review
+- [x] 11.14 (as 12.3) Run the project's own checks before the senior reviews code, as programs already do. In `n3-c-3` a failed test was only found after the review and cost a second one
+- [x] 11.15 Look at pictures (videos: M5.4), not only at their size and length
+- [x] 11.16 Move and rename files on request (no deleting: M5.3), with the same yes and a way back
+
+## Phase 12: better and cheaper (begun on 24 December with your yes)
+
+Reasons and measurements are in `docs/IMPROVEMENT_REPORT.md`.
+
+- [x] 12.1 Switch off Codex tools that a turn does not use (F-282)
+- [x] 12.2 Plan and review in one session (F-283): tested nine times and **not built**. It saved practically nothing beyond 12.1 and had more faults
+- [x] 12.3 Project's own tests and named files checked before the senior (F-275, F-284)
+- [x] 12.4 Count quota instead of raw tokens (F-285). For choosing a senior nothing was needed: the share that the provider reports as left already decides
+- [x] 12.5 Free models that hang rest longer after each failure (F-286)
+- [x] 12.6 Follow-ups and corrections know the earlier wish, and a free model looks once more after the senior (F-278, F-279)
+- [x] 12.11 Each sentence of a text is compared with the facts, by another model than the one that wrote it (F-292)
+- [x] 12.7 The senior reviews only when needed: **not built**. Your roadmap keeps the review
+- [x] 12.8 Memory of lessons (F-287), compared with and without it: `docs/AGENTOS_LEARNING_MEMORY.md`. Full-text search was not needed. The graph is not extended
+- [ ] 12.9 A free model that can see looks at charts and pages (F-276): now phase 5 of the roadmap
+- [ ] 12.10 Harder hidden checks, three runs each, blind judgement: now phase 1 of the roadmap
+
+## AgentOS 2.0: your roadmap (since 24 December)
+
+The phases, your gates and what already exists: `docs/ROADMAP_2_0.md`. Each phase begins with a look at the architecture and ends with its gate.
+
+- [x] M0.1 Compare the roadmap with the code, so that nothing is built twice
+- [x] M0.2 Baseline: `docs/BASELINE_ACCEPTANCE_REPORT.md`, with the reason for the 39% more for code
+- [x] M0.2b Installed on 24 December, 18:51, with your yes
+- [ ] M0.3 Commit and push when the product is ready (your decision of 24 December). Until then everything since `1a5a637` exists only on this Mac
+- [x] M2.1 Lessons from corrections, with your rules: `docs/AGENTOS_LEARNING_MEMORY.md`
+- [x] M1.1 A record for each check: claim, source, place, result, who checked, stated or inferred. Installed 24 December, 22:29
+- [x] M1.2 Ten harder cases, with a blind judge that was proven on 79 known solutions: contradictions, missing facts, wrong dates, changed numbers, conflicting instructions
+- [x] M1.3 Dates, times, prices and other values compared across the files of a result. Names and swapped values are not, and that is said
+- [ ] M1.4 Three runs of each benchmark task against the baseline: waits for free quotas (25 December)
+- [ ] M1.5 Your picks in `docs/BLIND_COMPARISON.md`
+- [x] M4.1 A step waits if what it needs has failed, and one owner for each file, also with several windows (F-320, F-321). Installed 24 December, 20:40
+- [x] M4.2 As many free workers side by side as the accounts can take now, at most three, and the work is spread over the accounts. Installed 24 December, 23:02
+- [x] M4.3 No plan for a single text (E-16): −56% senior quota on small texts. Installed 24 December, 22:29
+- [x] M3.1 Switching an agent or a provider off (F-322). Installed 24 December, 20:40
+- [x] M3.2 Quota known, used up or unknown, with a record and asked again while working; expired sign-in; "model not found"; longer rests after crashes (F-323 to F-326). Installed 24 December, 23:02
+- [x] M1.6 One check at every door that keeps private files away from free models (F-342 to F-344, F-349). Installed 24 December, 22:29
+- [ ] M4.4 Several results in one request without a plan (F-350, E-20): built, stays switched off. Rules about words fail on fresh requests, so next a second free model gets the one question "one result or several?"
+- [x] M1.7 API models at senior level hear nothing private, and only facts can confirm a sentence (F-351, F-358, F-359). Installed 25 December, 00:19
+- [x] M5.0 Your three decisions about pictures, browser and moving files, 24 December, 23:32: `docs/PHASE_5_DECISIONS.md`
+- [x] M5.1 Free models look at pictures: made by AgentOS, and photos of the task. Installed 25 December, 02:37. **Open:** 8 of 10 broken pictures found by a real model (needs a model that you allow; the test is ready)
+- [x] M5.2 A real browser for research and data, and for pages that AgentOS built. No sign-in, no forms. Installed 25 December, 02:37
+- [x] M5.3 Move and rename files in a folder you name: always asks, shows the list, can be undone. Installed 25 December, 02:37
+- [ ] M5.5 Who may read a file that the person names: clear no, clear yes, or one question (`docs/WHO_MAY_READ_A_FILE.md`, F-379, F-383). Next piece of work
+- [ ] M5.4 Later, each with a decision or a need first: frames of videos, slides and PDF files as pictures; folders in a folder; web apps with a server of their own
+- [x] M6.1 A fixed form and a register for experiments, with the refused ones: `docs/EXPERIMENTS.md`
 
 ## Waiting for you
 | | Decision |

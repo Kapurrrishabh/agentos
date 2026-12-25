@@ -89,6 +89,8 @@ MAX_TIMEOUT_SECONDS = 120
 MAX_PROGRAM_SECONDS = 600  # Cutting a video takes longer than a test.
 PROGRAM_SCOPE = "program"
 VERSION_SCOPE = "version-"
+# The checks of a project on a change that no senior has read: what changed since this commit.
+SINCE_SCOPE = "changed-since-"
 MAX_COMBINED_OUTPUT_BYTES = 1_048_576  # 1 MiB hard cap across stdout + stderr
 _STREAM_CHUNK_BYTES = 4096
 
@@ -333,7 +335,8 @@ def _parse_config_entry(
         # These say that AgentOS runs a program in the sandbox. A project cannot claim that.
         scopes = raw_val.get("scopes")
         if isinstance(scopes, list) and any(
-            str(item) == PROGRAM_SCOPE or str(item).startswith(VERSION_SCOPE) for item in scopes
+            str(item) == PROGRAM_SCOPE or str(item).startswith((VERSION_SCOPE, SINCE_SCOPE))
+            for item in scopes
         ):
             return None, REASON_INVALID_COMMAND_CONFIG
         # Reject untrusted env overrides in repository config.

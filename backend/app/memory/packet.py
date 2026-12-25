@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -22,6 +23,7 @@ from app.database.models import (
     ProjectIssue,
     Task,
 )
+from app.inference.free_models import is_api_senior
 from app.memory.context_files import YOURS, ContextFiles
 from app.memory.graph_store import ProjectGraphStore
 from app.memory.issues import UNSOLVED
@@ -109,7 +111,16 @@ class PacketBuilder:
             )
 
         # Never cut: what is known to be wrong here, and decisions that limit the work.
-        add("Open issues", self._issues(task, relevant_files), "about these files", must=True)
+        # An API model at senior level is hosted on a free plan, too.
+        hosted = worker == "inference" or is_api_senior(worker)
+        issues = self._issues(task, relevant_files, for_free=hosted)
+        add("Open issues", issues, "about these files", must=True)
+        if worker == "inference" and task.role_required != "maker":
+            from app.services.photos import about_photos  # That one needs this package, too.
+
+            # Parts of a text get this with their rules, and a senior in its prompt.
+            photos = about_photos(self.db, task)
+            add("Photos of the person", photos, "named in the request", must=True)
         facts = self._graph_facts(relevant_files, packet)
         add("Related code", facts, "from the knowledge graph")
         add("Decisions", self._decisions(relevant_files), "accepted for this project")
@@ -135,7 +146,7 @@ class PacketBuilder:
         self._record(task, worker, packet, checksum, relevant_files, started)
         return packet
 
-    def _issues(self, task: Task, files: list[str]) -> str:
+    def _issues(self, task: Task, files: list[str], *, for_free: bool = False) -> str:
         rows = (
             self.db.query(ProjectIssue)
             .filter(ProjectIssue.project_id == self.project.id, ProjectIssue.state.in_(UNSOLVED))
@@ -147,6 +158,12 @@ class PacketBuilder:
         ]
         order = {"high": 0, "medium": 1, "low": 2}
         about.sort(key=lambda row: order.get(row.severity, 3))
+        if for_free and about:
+            # What a person or a senior found wrong can repeat what stands in a private file.
+            from app.services.private_files import PrivateFiles
+
+            private = PrivateFiles.of(self.db, task, Path(self.project.root_path))
+            about = [row for row in about if private.in_remark(row.title) is None]
         return "\n".join(
             f"- [{row.severity}, {row.state}] {' '.join(row.title.split())} "
             f"({', '.join(row.files_json or []) or 'no file'})"

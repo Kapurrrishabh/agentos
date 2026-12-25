@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import subprocess
 import sys
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from pathlib import Path
@@ -19,10 +20,22 @@ from rich.text import Text
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.core.alone import ChangedElsewhereError, fresh, move
 from app.core.dag_scheduler import OBJECTIVE_ROLE, DAGScheduler
+from app.core.dependents import (
+    FAILED_BEFORE,
+    blocked_by,
+    failures_before,
+    failures_of,
+    settle_dependents,
+    short_reason,
+)
+from app.core.owners import close_dead_sessions
+from app.core.photo_notes import top_of
+from app.core.pictures import Picture
 from app.core.resources import AdaptiveResourceManager, default_free_memory_mb
-from app.core.roles import REVIEWER_ROLES
-from app.core.task_state import transition_task
+from app.core.roles import READ_ONLY_ROLES, REVIEWER_ROLES
+from app.core.switched_off import how_to_switch_on, is_off, switched_off
 from app.credentials.registry import ProviderConnectionRegistry
 from app.database.models import (
     Agent,
@@ -35,6 +48,7 @@ from app.database.models import (
     Provider,
     Task,
     TaskCheckpoint,
+    TaskDependency,
     TaskStatus,
     WorkerRun,
     Workspace,
@@ -42,7 +56,7 @@ from app.database.models import (
 from app.database.models import Session as SessionRow
 from app.database.session import create_session_factory
 from app.inference.config import InferenceConfig
-from app.inference.free_models import is_api_senior, senior_names
+from app.inference.free_models import is_api_senior, may_hear_of_photos, senior_names
 from app.inference.registry import InferenceModelRegistry
 from app.inference.router import InferenceRouter, could_be_used, explained
 from app.inference.schemas.capability import RoutingMode
@@ -59,11 +73,23 @@ from app.paths import resolve_app_paths
 from app.routing.coding_agent_router import (
     CodingAgentRoutePlan,
 )
-from app.routing.senior_pool import CONNECTION_WAIT, SeniorPool
+from app.routing.quota import (
+    ASK_AGAIN,
+    REFUSED,
+    about_quota,
+    newest,
+    note,
+    says_the_same_as_before_it_refused,
+    told,
+)
+from app.routing.senior_pool import SeniorPool, when_it_said
+from app.routing.switches import UnknownProviderError, at_work, switch
 from app.security.file_policy import steers
 from app.security.git import run_git
 from app.security.policy_config import PolicyConfig, PolicyConfigError, is_authority_widening
+from app.security.policy_service import PolicyService
 from app.security.redaction import SecretRedactor
+from app.services.agent_notices import about_limit, about_one_request, about_sign_in
 from app.services.approval_service import ApprovalService
 from app.services.coding_run_service import (
     CODING_AGENTS,
@@ -71,6 +97,7 @@ from app.services.coding_run_service import (
     CodingRunResult,
     CodingRunService,
     can_change_files,
+    doubts_about,
     is_read_only_task,
     plain_step_name,
 )
@@ -89,17 +116,54 @@ from app.services.delegated_step_service import (
     is_draft_step,
     suits_free_layer,
 )
+from app.services.earlier import wish_of
+from app.services.file_moves import FileMoveError
 from app.services.id_lookup import IdLookupError, resolve_record, short_id
 from app.services.message_service import MessageService
 from app.services.mock_run import rehearse
 from app.services.outcomes import about_result
+from app.services.photos import (
+    MAX_PHOTOS,
+    ask_to_look,
+    carry_over,
+    chosen_before,
+    is_unclear_about_photos,
+    keep_chosen,
+    keep_unseen,
+    photos_meant,
+    says_what_is_in_them,
+    seen_already,
+)
+from app.services.pictures import (
+    decided,
+    how_to_see,
+    keep_decision,
+    who_hears,
+    who_sees,
+)
+from app.services.private_files import PrivateFiles
 from app.services.project_service import repository_problem
+from app.services.quality import (
+    NOT_ALL,
+    Looked,
+    in_short,
+    indented,
+    one_by_one,
+    quality_of,
+    wrong_ones,
+)
 from app.services.review_state import (
     latest_proposal,
     proposal_under_review,
     review_notice,
 )
-from app.services.security_flag import flagged, without_all_clear
+from app.services.security_flag import (
+    flagged,
+    keep_for_seniors,
+    require_security_review,
+    without_all_clear,
+)
+from app.tui import files
 from app.tui.commands import (
     COMMANDS,
     COMMANDS_BY_NAME,
@@ -138,7 +202,6 @@ _NOT_AN_OBJECTIVE = frozenset(
 # From here on it is worth asking whether an agent can work earlier than it said.
 LONG_WAIT = timedelta(hours=2)
 # With less than this share of its quota an agent would stop in the middle of a step.
-ENOUGH_QUOTA = 0.02
 SMALL_TALK = (
     "Hello! I work on whatever is in this folder: texts, data, videos or programs. Tell me what "
     "you want done, for example: Write a post about ... Type / to see all commands."
@@ -155,9 +218,13 @@ NO_CHECKS = (
 _SHELL_COMMANDS = {
     "/run": "agentos tasks execute",
     "/resume": "agentos tasks execute",
+    "/replan": "agentos tasks replan",
+    "/cancel": "agentos tasks cancel",
     "/dag": "agentos tasks graph",
     "/diff": "agentos integration diff",
     "/verify": "agentos integration verify",
+    "/quality": "agentos integration quality",
+    "/files": "agentos files",
     "/approve": "agentos integration approve",
     "/apply": "agentos integration apply",
     "/deny": "agentos integration reject",
@@ -201,9 +268,32 @@ def _memory_summary() -> str:
     return "unknown" if available is None else f"{available:.0f} MB available"
 
 
-_ANOTHER_AGENT_CAN_HELP = frozenset(
-    {"AGENT_UNAVAILABLE", "AGENT_ERROR", "WEAK_ANSWER", "NO_OUTPUT"}
-)
+# Nothing is wrong with the agent: it was switched off, or may not see what the step is about.
+_NOT_THIS_ONE = frozenset({"AGENT_SWITCHED_OFF", "AGENT_NOT_ALLOWED"})
+_ANOTHER_AGENT_CAN_HELP = _NOT_THIS_ONE | {
+    "AGENT_UNAVAILABLE", "AGENT_ERROR", "WEAK_ANSWER", "NO_OUTPUT",
+}  # fmt: skip
+
+
+
+_PLAIN_REASONS = {"already_tried": "it could not do this step"}
+
+
+def waits_for(pool: SeniorPool, agent: str) -> str | None:
+    """What an agent waits for, in a few words: the person, or a time."""
+    until = pool.unavailable_until(agent)
+    if pool.signed_out(agent):
+        command = sign_in_command(agent)
+        return f"not signed in: {command}" if command else "not signed in"
+    return f"again {until.astimezone():%d %b %H:%M}" if until is not None else None
+
+
+def sign_in_command(agent: str) -> str | None:
+    """How the person signs in to a coding agent. API models use a key instead."""
+    from app.credentials.registry import ProviderConnectionRegistry
+
+    found = ProviderConnectionRegistry().get(agent)
+    return found.native_login_command if found is not None else None
 
 
 _STAYS_ON_THIS_MAC = frozenset({RoutingMode.LOCAL, RoutingMode.LOCAL_ONLY})
@@ -256,7 +346,9 @@ class AgentOSTerminal(GuidedWork):
         self._from_shell = False  # True for `agentos run` and `agentos tasks execute`.
         self._failed_to_start = False  # The last run of an agent could not begin.
         self._local_models_checked = False
-        self._quota_seen: set[str] = set()
+        self._photos_asked: set[str] = set()  # Requests, by their first task.
+        self._quota_asked: dict[str, datetime] = {}
+        self._learned_before: str | None = None  # The request before which it was done last.
         self._objective_id: str | None = None
         self._free_answer_id: str | None = None
         # Agents that reported a used-up quota or a missing sign-in in this session.
@@ -285,13 +377,16 @@ class AgentOSTerminal(GuidedWork):
         project = self.project
         if project is None:
             return
-        interrupted = self.orchestrator.workforce.recover_orphaned_running_tasks(project.id)
+        self._recover_steps(project)
         self.orchestrator.workforce.rehydrate_from_db(project.id)
         MessageService(self.db).recover_interrupted()
         self._settle_proposals(project)
         if Projector(self.db, project).waiting():
             self._update_memory(project)
-        for task in interrupted:
+
+    def _recover_steps(self, project: Project) -> None:
+        """A step whose window is gone does not run any more, also if this one was open before."""
+        for task in self.orchestrator.workforce.recover_orphaned_running_tasks(project.id):
             log_event("task_interrupted", component="terminal", fields={"task_id": task.id})
             self._say(
                 f"Task {short_id(task.id)} was interrupted. Continue it with "
@@ -395,10 +490,9 @@ class AgentOSTerminal(GuidedWork):
             ) or self._next_task(project, None)
         pool = SeniorPool(self.db)
         coding = [
-            name + (f" (again {until.astimezone():%d %b %H:%M})" if until else "")
+            name + (f" ({waits})" if (waits := waits_for(pool, name)) else "")
             for name in self._agents()
             if self._installed(name)
-            for until in (pool.unavailable_until(name),)
         ]
         models = InferenceModelRegistry(self.db).list_models()
         usable = {m.provider_type for m in models if m.cost_classification in FREE_COSTS}
@@ -439,6 +533,11 @@ class AgentOSTerminal(GuidedWork):
         stripped = line.strip()
         if not stripped:
             return True
+        # This window may have been open for hours, and another one has gone on meanwhile.
+        self.db.commit()
+        self.db.expire_all()
+        if (project := self.project) is not None:
+            self._recover_steps(project)
         self._seen_change = ("", False)  # Whatever is decided from here on is shown again first.
         if stripped.startswith("/"):
             return self._handle_slash(stripped)
@@ -449,6 +548,17 @@ class AgentOSTerminal(GuidedWork):
         if is_small_talk(stripped):
             self._say(SMALL_TALK)
             return True
+        if files.wants_them_back(self.db, stripped):
+            self._cmd_files("undo")
+            return True
+        if (asked := files.wants_sorting(stripped, self.project_root)) is not None:
+            folder, by, sure = asked
+            if sure or _confirm_tui_ask_action(
+                f"Do you mean the folder {folder} on this Mac? You see the whole list before "
+                "anything moves."
+            ):
+                self._cmd_files(f"sort {shlex.quote(folder)} --by {by}")
+                return True
         if self.guided:
             if stripped == "?":
                 self._shortcuts()
@@ -755,6 +865,10 @@ class AgentOSTerminal(GuidedWork):
         while True:
             project = self._require_project()
             runnable = DAGScheduler(self.db).get_ready_tasks(project.id)
+            if self._objective_id is not None:
+                # A plan can have come in between, or a security review.
+                rows = self.db.query(Task.id).filter_by(parent_task_id=self._objective_id)
+                planned |= {key for (key,) in rows} if planned & {key for (key,) in rows} else set()
             ready = [task for task in runnable if task.id in planned]
             if not ready:
                 if self._changes_that_wait(planned) - before:
@@ -777,22 +891,34 @@ class AgentOSTerminal(GuidedWork):
         )
         return {key for (key,) in rows}
 
+    def _say_what_stopped(self, tasks: list[Task]) -> bool:
+        """The step that failed and why, then what only waits for it, then what to do."""
+        waiting = [task for task in tasks if blocked_by(self.db, task) is not None]
+        names = ", ".join(plain_step_name(item) for item in waiting)
+        for task in tasks:
+            if task.status not in _STOPPED or task in waiting:
+                continue
+            why = short_reason(task.error_message, 600)
+            self._error(f"{plain_step_name(task)} is {task.status}{f': {why}' if why else ''}")
+            if waiting:
+                self._say(f"Not started because of that: {names}.")
+            self._hint(f"Try it again with /resume {short_id(task.id)}")
+            if task.status == TaskStatus.FAILED.value:
+                self._hint(f"Or have it planned another way: /replan {short_id(task.id)}")
+            return True
+        for task in waiting[:1]:  # What it needs was cancelled, so no step failed.
+            self._error(f"Not started: {names}. {task.error_message}.")
+            self._hint(f"Have it planned another way: /replan {short_id(task.id)}")
+        return bool(waiting)
+
     def _explain_waiting(self, planned: set[str]) -> int:
         """Say why nothing can run now. Only finished work is a success."""
         self.db.expire_all()
         tasks = [task for task in map(lambda key: self.db.get(Task, key), planned) if task]
-        stopped = {
-            TaskStatus.FAILED.value,
-            TaskStatus.INTERRUPTED.value,
-            TaskStatus.PAUSED.value,
-            TaskStatus.BLOCKED.value,
-        }
-        for task in tasks:
-            if task.status in stopped:
-                reason = f": {task.error_message}" if task.error_message else ""
-                self._error(f"{plain_step_name(task)} is {task.status}{reason}")
-                self._hint(f"Try it again with /resume {short_id(task.id)}")
-                return 1
+        if tasks:
+            settle_dependents(self.db, tasks[0].project_id)
+        if self._say_what_stopped(tasks):
+            return 1
         if any(task.status == TaskStatus.VERIFYING.value for task in tasks):
             self._hint("A change is waiting for your review. See /diff")
             return 1
@@ -863,6 +989,96 @@ class AgentOSTerminal(GuidedWork):
         if self.guided:
             self._say("Only planned. /run begins with the first step.")
 
+    def _cmd_replan(self, argument: str) -> None:
+        """Plan the same request again, with what failed, and give up the old steps."""
+        project = self._require_project()
+        if argument.strip():
+            text, _ = self._one(argument)
+            root_id = self._task(text).parent_task_id
+        else:
+            root_id = self._current_objective(project)
+        settle_dependents(self.db, project.id)
+        root = self.db.get(Task, root_id) if root_id else None
+        steps = self.db.query(Task).filter(Task.parent_task_id == root_id).all() if root else []
+        # A step that the person cancelled has not failed, and still nothing goes on behind it.
+        given_up = {
+            cause.id: f"{plain_step_name(cause)}: the person cancelled it"
+            for step in steps
+            if (cause := blocked_by(self.db, step)) is not None
+            if cause.status == TaskStatus.CANCELLED.value
+        }
+        failures = [
+            f"{plain_step_name(step)}: {reason}"
+            for step in steps
+            for reason in failures_of(self.db, step)
+        ] + list(given_up.values())
+        if root is None or not failures:
+            self._say("Nothing has failed there, so there is nothing to plan another way.")
+            return
+        if change := self._change_of(root.id):
+            raise CodingRunError(
+                "WAITS_FOR_REVIEW",
+                f"First decide about the change that waits: /diff {short_id(change.id)}",
+            )
+        if running := [step for step in steps if step.status == TaskStatus.RUNNING.value]:
+            raise CodingRunError(
+                "STILL_RUNNING",
+                f"'{plain_step_name(running[0])}' of this request is still running, perhaps in "
+                f"another window. Wait for it, or stop it: /cancel {short_id(running[0].id)}",
+            )
+        earlier = failures_before(self.db, root.id)
+        # The same kind of work: the person may have chosen it, for example because of security.
+        kinds = [found[1] for step in steps if (found := re.match(r"\[([^:\]]+):", step.name))]
+        known = {item.id for item in self.orchestrator.workflows.list_workflows()}
+        kind = next((name for name in kinds if name in known), None)
+        # First the new plan. If that goes wrong, the old one is still there.
+        planned = self._plan_and_report(root.description, force_new=True, workflow_id=kind)
+        self._keep_protection(steps, [self.db.get(Task, key) for key in planned])
+        if is_senior_only(self.db, root) and self._objective_id is not None:
+            self.db.add(TaskCheckpoint(task_id=self._objective_id, checkpoint_type=SENIOR_ONLY))
+            self.db.commit()
+        scheduler = DAGScheduler(self.db)
+        for step in steps:
+            if step.status not in {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}:
+                scheduler.cancel(step.id)
+        self.orchestrator.workflows.sync_objective(steps[0])
+        if self._objective_id is not None:
+            if (now := self.db.get(Task, self._objective_id)) is not None:
+                carry_over(self.db, root, now)
+            told = list(dict.fromkeys([*earlier, *failures]))[-6:]
+            self.db.add(
+                TaskCheckpoint(
+                    task_id=self._objective_id,
+                    checkpoint_type=FAILED_BEFORE,
+                    payload_json={"failures": told, "instead_of": root.id},
+                )
+            )
+            self.db.commit()
+        if self.guided:
+            self._say("Planned anew, and the agents hear what failed. /run begins.")
+
+    def _keep_protection(self, old: list[Task], new: list[Task | None]) -> None:
+        """What was a matter of security in the old plan is one in the new plan, too."""
+        changing = [step for step in new if step and step.role_required not in READ_ONLY_ROLES]
+        if not changing:
+            return
+        if any(step.role_required == "security_reviewer" for step in old):
+            why = "the plan before this one had a security review"
+            review = require_security_review(self.db, changing[-1], why)
+            if review is not None:
+                rows = self.db.query(TaskDependency.depends_on_task_id).filter_by(task_id=review.id)
+                known = {key for (key,) in rows}
+                # It is about the whole change, also about steps that run beside the last one.
+                for step in changing:
+                    if step.id not in known:
+                        self.db.add(
+                            TaskDependency(task_id=review.id, depends_on_task_id=step.id)
+                        )
+                self.db.commit()
+        writers = [step for step in old if step.role_required not in READ_ONLY_ROLES]
+        if any(contract_of(step).risk == "high" for step in writers):
+            keep_for_seniors(self.db, changing[0])
+
     def _workflow_id(self, text: str) -> str:
         known = [item.id for item in self.orchestrator.workflows.list_workflows()]
         if text not in known:
@@ -886,7 +1102,11 @@ class AgentOSTerminal(GuidedWork):
         if len(positions) > 1:
             raise UsageError()
         if positions and re.fullmatch(r"[a-z]+|[a-z_]+:.+", positions[0]):
-            raise self._unknown_agent(positions[0])
+            # One ID in some thousands has no digit in it, such as "acecdfdf".
+            letters = re.fullmatch(r"[a-f]{4,}", positions[0]) is not None
+            named = self.db.query(Task.id).filter(Task.id.startswith(positions[0])).first()
+            if not letters or named is None:
+                raise self._unknown_agent(positions[0])
         task_text = positions[0] if positions else None
         scope = [options["--scope"]] if "--scope" in options else None
         senior_only = "--senior" in flags
@@ -977,6 +1197,90 @@ class AgentOSTerminal(GuidedWork):
         self._free_answer_id = None
         return copy.id
 
+    def _photos_first(self, task: Task) -> None:
+        """Let a free model see the photos that a request is about, once and only after a yes.
+
+        Whatever keeps a photo from being seen is said, here and to those who write: a caption for
+        a photo that nobody has looked at would be made up.
+        """
+        project, top = self._require_project(), top_of(self.db, task)
+        wish, root = wish_of(task), Path(project.root_path)
+        if top.id in self._photos_asked or is_senior_only(self.db, top):
+            return
+        self._photos_asked.add(top.id)
+        if contract_of(task).about_code and not says_what_is_in_them(wish):
+            return
+        names = [n for n in photos_meant(root, wish) if n not in seen_already(self.db, task)]
+        if not names:
+            if is_unclear_about_photos(root, wish):
+                self._say(
+                    "I do not know which photos you mean, so nobody looks at any. Name the folder "
+                    "as a path, such as trip/.",
+                    style="yellow",
+                )
+                keep_unseen(self.db, task, {"the photos": "the request does not say which ones"})
+            return
+        private = PrivateFiles.of(self.db, task, root)
+        unseen = {name: "its name sounds private" for name in names if private.stays(name)}
+        names = [name for name in names if name not in unseen]
+        first, more = names[:MAX_PHOTOS], names[MAX_PHOTOS:]
+        if chosen := chosen_before(self.db, task):  # Stopped before, or in another window.
+            first = [name for name in names if name in chosen]
+            more = [name for name in names if name not in chosen]
+        why = self._why_no_photo(top, root, first, len(more)) if first else ""
+        if first and not why:
+            self.db.commit()
+            unseen |= dict.fromkeys(more, f"a free model looks at {MAX_PHOTOS} for a request")
+            try:
+                found = run_to_the_end(
+                    self._with_free_models(
+                        task,
+                        lambda step, project, own: step.see_photos(project, own, first, self._say),
+                    )
+                )
+            except BaseException:
+                self._photos_asked.discard(top.id)  # Stopped: the next /run looks at the rest.
+                raise
+            self.db.expire_all()
+            unseen |= found[1] if found else dict.fromkeys(first, "no free model has answered")
+        else:
+            unseen |= dict.fromkeys(names, why)
+        keep_unseen(self.db, task, unseen)
+        for reason in dict.fromkeys(unseen.values()):
+            named = [name for name, said in unseen.items() if said == reason]
+            more_of = f" and {len(named) - 5} more" if len(named) > 5 else ""
+            self._say(
+                f"Nobody has looked at {', '.join(named[:5])}{more_of}: {reason}.", style="yellow"
+            )
+        if unseen:
+            self._say("The texts leave a gap where they would need that.", style="yellow")
+
+    def _why_no_photo(self, top: Task, root: Path, names: list[str], more: int) -> str:
+        """Ask the person, if a free model could look at all. Returns why not, or nothing."""
+        policy, damaged = PolicyService().load_with_status()
+        guard, who = self.orchestrator.permission_guard, who_sees(self.db)
+        if damaged:
+            return "the settings cannot be read (agentos policy show)"
+        if not policy.show_pictures:
+            return "pictures are switched off (agentos policy set --show-pictures)"
+        if self.active_mode in _STAYS_ON_THIS_MAC:
+            return "in this mode nothing leaves this Mac"
+        if not who:
+            return f"no model that sees pictures is allowed yet ({how_to_see(self.db)})"
+        if not any(map(may_hear_of_photos, self._capable_agents(read_only=False))):
+            return "no senior agent is connected that may hear of them (Codex or Copilot)"
+        if guard.mode in {PermissionMode.READ_ONLY, PermissionMode.PLAN}:
+            return f"in {guard.mode.value} mode no photo is shown"
+        said = decided(self.db, top, who, True)
+        if said is None and guard.check("show_photo").requires_confirmation:
+            said = ask_to_look(root, names, who, who_hears(self.db), more)
+            if said is None:
+                return "nobody has said that a free model may see them"
+            keep_decision(self.db, top, names, who, own=True, yes=said, human="tui")
+            if said:
+                keep_chosen(self.db, top, names)
+        return "" if said else "you keep them here"
+
     def _run_on_free_layer(self, tasks: list[Task]) -> set[str]:
         """Run steps on inference workers, side by side. Returns the ones that are finished."""
         from app.credentials.manager import CredentialManager
@@ -987,6 +1291,7 @@ class AgentOSTerminal(GuidedWork):
         from app.inference.worker_pool import InferenceWorkerPool
 
         project = self._require_project()
+        self._photos_first(tasks[0])
         root = self.db.get(Task, tasks[0].parent_task_id) if tasks[0].parent_task_id else None
         if root is not None and is_senior_only(self.db, root):
             return set()  # A baseline for comparing: the seniors do everything themselves.
@@ -1008,6 +1313,24 @@ class AgentOSTerminal(GuidedWork):
             own_project = session.get(Project, project.id)
             assert own_project is not None
             return await service.run(own_project, task)
+
+        async def learn() -> None:
+            request = tasks[0].parent_task_id or tasks[0].id
+            if self._learned_before == request:
+                return  # Its other steps do not wait for that again.
+            with sessions() as session:
+                pool = InferenceWorkerPool(
+                    session, adapters, config=config, resources=self.resources,
+                    project_id=project.id,
+                )  # fmt: skip
+                service = DelegatedStepService(session, pool, routing_mode=self.active_mode)
+                own_project = session.get(Project, project.id)
+                if own_project is not None:
+                    # Said before anybody works with it, and kept if the person stops after that.
+                    if await service.learn_from_corrections(
+                        own_project, lambda line: self._notice(progress, line)
+                    ):
+                        self._learned_before = request
 
         async def all_steps() -> dict[str, DelegatedStepResult | Exception]:
             try:
@@ -1035,7 +1358,14 @@ class AgentOSTerminal(GuidedWork):
                     self.db, self.resources, session_provider=sessions
                 )
                 with progress:
-                    results, _report = await runner.run_beside([task.id for task in tasks], work)
+                    # Who writes now has to know it. Who only reads does not, so nobody waits.
+                    if any(map(is_draft_step, tasks)):
+                        await learn()
+                        results, _report = await runner.run_beside([t.id for t in tasks], work)
+                    else:
+                        (results, _report), _none = await asyncio.gather(
+                            runner.run_beside([t.id for t in tasks], work), learn()
+                        )
                 return results
             finally:
                 for adapter in adapters.values():
@@ -1051,6 +1381,8 @@ class AgentOSTerminal(GuidedWork):
                 result = DelegatedStepResult(status="escalated", reason=str(result))
             if self._report_free_step(task, result, many=len(tasks) > 1):
                 done.add(task.id)
+            if result.note:
+                self._say(result.note, style="yellow")
         return done
 
     def _report_free_step(self, task: Task, result: DelegatedStepResult, *, many: bool) -> bool:
@@ -1127,6 +1459,7 @@ class AgentOSTerminal(GuidedWork):
             self._say(f"  {stage}", copyable=True)
 
     def _next_task(self, project: Project, task_text: str | None) -> Task | None:
+        settle_dependents(self.db, project.id)
         ready = DAGScheduler(self.db).get_ready_tasks(project.id)
         if task_text is None:
             current = self._current_objective(project)
@@ -1138,6 +1471,14 @@ class AgentOSTerminal(GuidedWork):
         if task.status in {TaskStatus.PLANNED.value, TaskStatus.CREATED.value}:
             raise CodingRunError(
                 "TASK_NOT_READY", "This task waits for others to finish first. See /dag."
+            )
+        if (cause := blocked_by(self.db, task)) is not None:
+            raise self._needs_other_step(task, cause)
+        if task.status == TaskStatus.RUNNING.value:
+            raise CodingRunError(
+                "TASK_NOT_READY",
+                "This step is running now, perhaps in another window. To stop it: "
+                f"/cancel {short_id(task.id)}",
             )
         if task.status == TaskStatus.VERIFYING.value:
             proposal = latest_proposal(self.db, task)
@@ -1151,6 +1492,16 @@ class AgentOSTerminal(GuidedWork):
         raise CodingRunError(
             "TASK_NOT_READY",
             f"This task is {task.status}. To run it again: /resume {short_id(task.id)}",
+        )
+
+    @staticmethod
+    def _needs_other_step(task: Task, cause: Task) -> CodingRunError:
+        again = f"Try that step again: /resume {short_id(cause.id)}. Or have the rest "
+        if cause.status == TaskStatus.CANCELLED.value:
+            again = "Have it "  # Nobody can go on with a cancelled step.
+        return CodingRunError(
+            "TASK_BLOCKED",
+            f"{task.error_message}. {again}planned another way: /replan {short_id(cause.id)}",
         )
 
     def _current_objective(self, project: Project) -> str | None:
@@ -1173,8 +1524,10 @@ class AgentOSTerminal(GuidedWork):
         current = self._current_objective(project)
         for task in self.db.query(Task).filter(Task.parent_task_id == current):
             name, identifier = plain_step_name(task), short_id(task.id)
-            if task.status in _STOPPED:
-                self._hint(f"{name} is {task.status}. Continue it with /resume {identifier}")
+            if task.status in _STOPPED and blocked_by(self.db, task) is None:
+                why = short_reason(task.error_message, 200).rstrip(".")
+                why = f": {why}" if why else ""
+                self._hint(f"{name} is {task.status}{why}. Continue it with /resume {identifier}")
                 break
             proposal = latest_proposal(self.db, task)
             if task.status == TaskStatus.VERIFYING.value and proposal is not None:
@@ -1185,6 +1538,13 @@ class AgentOSTerminal(GuidedWork):
                 else:
                     self._hint(f"{name} waits for your decision: /diff {short_id(proposal.id)}")
                 break
+        steps = self._steps_of_now()
+        gone = [step for step in steps if step.status == TaskStatus.CANCELLED.value]
+        if gone and any(blocked_by(self.db, step) is not None for step in steps):
+            self._hint(
+                f"{plain_step_name(gone[0])} was cancelled, and others need it. Have it planned "
+                f"another way: /replan {short_id(gone[0].id)}"
+            )
         for task in DAGScheduler(self.db).get_ready_tasks(project.id):
             if task.parent_task_id == current:
                 continue
@@ -1225,14 +1585,23 @@ class AgentOSTerminal(GuidedWork):
         root = self.db.get(Task, task.parent_task_id) if task and task.parent_task_id else None
         # A baseline measures the coding agents alone.
         alone = root is not None and is_senior_only(self.db, root)
+        off = switched_off(self.db)
         return [
             agent
             for agent in (CODING_AGENTS if alone else self._agents())
             if (read_only or can_change_files(agent)) and self._installed(agent)
+            if agent not in off and agent.partition(":")[0] not in off
         ]
 
     def _require_agent(self, read_only: bool) -> list[str]:
         capable = self._capable_agents(read_only)
+        off = [name for name in self._agents() if self._installed(name) and is_off(self.db, name)]
+        if not capable and off:
+            raise CodingRunError(
+                "AGENT_SWITCHED_OFF",
+                f"You have switched off every agent that could do this: {', '.join(off)}. "
+                f"{how_to_switch_on(self.db, off[0])}",
+            )
         if not capable:
             raise CodingRunError(
                 "NO_CODING_AGENT",
@@ -1246,9 +1615,12 @@ class AgentOSTerminal(GuidedWork):
         return capable
 
     def _choose_agent(self, task: Task, named: str | None) -> tuple[str, str | None]:
+        close_dead_sessions(self.db)  # Else a window that is gone keeps its agent busy.
         if named is None:
             self._require_agent(is_read_only_task(task))
             self._look_at_quota()
+        elif is_off(self.db, named):
+            raise CodingRunError("AGENT_SWITCHED_OFF", how_to_switch_on(self.db, named))
         capable = self._capable_agents(is_read_only_task(task), task)
         plan = self.orchestrator.choose_senior(task, capable, named=named)
         if named is not None:
@@ -1258,11 +1630,12 @@ class AgentOSTerminal(GuidedWork):
             raise CodingRunError("ALL_AGENTS_UNAVAILABLE", self._when_available(capable, plan))
         return plan.selected.provider_type, plan.decision_id
 
-    def _look_at_quota(self) -> None:
-        """Use an agent again as soon as it has quota, for example with another account.
+    def _look_at_quota(self, *, now_please: bool = False) -> None:
+        """Know what is left before a step begins, and use an agent again as soon as it has quota.
 
-        Antigravity and Codex tell what is left without a turn. They are asked once per session.
-        Who has little left goes last; who was left out for long is used again.
+        Antigravity and Codex tell it without a turn. They are asked when nobody knows, when the
+        last answer is half an hour old, and once in each session if they are left out for long:
+        the person may have signed in with another account. Who has little left goes last.
         """
         from app.providers.antigravity.adapter import AntigravityACPProvider
         from app.providers.codex.adapter import CodexSDKProvider
@@ -1272,32 +1645,66 @@ class AgentOSTerminal(GuidedWork):
             ("antigravity", AntigravityACPProvider),
             ("codex", CodexSDKProvider),
         ):
-            until = pool.unavailable_until(agent)
-            if agent in self._quota_seen or (until is not None and until - now < LONG_WAIT):
+            if is_off(self.db, agent) or not self._installed(agent):
+                continue  # Not even its program is started.
+            until, last = pool.unavailable_until(agent), newest(self.db, agent)
+            long = until is not None and until - now >= LONG_WAIT
+            mine = self._quota_asked.get(agent)
+            due = last.at is None or now - last.at > ASK_AGAIN or (long and mine is None)
+            if mine is not None and now - mine <= ASK_AGAIN:
+                due = False  # Also if it gave no answer: asking takes a few seconds.
+            if until is not None and not long:
+                due = False  # It may be used again in a moment anyway.
+            if not (due or now_please):
                 continue
-            self._quota_seen.add(agent)
-            left = asyncio.run(program().quota_left()) if self._installed(agent) else None
-            if left is None:
+            self._quota_asked[agent] = now
+            said = asyncio.run(program().quota_left())
+            quota = told(*said) if said is not None else told(None)
+            note(self.db, agent, quota)
+            if quota.state == "unknown":
+                continue  # That is no "zero". Whatever was known about it before stays.
+            if quota.enough:
+                same = says_the_same_as_before_it_refused(self.db, agent, quota)
+                if until is not None and same and not pool.crashed_last(agent):
+                    self._say(
+                        f"{agent} tells of {quota.share:.0%}, but has refused a task with that "
+                        f"before, so it stays out. To try it: /run {agent}",
+                        style="dim",
+                    )
+                elif until is not None and not pool.crashed_last(agent):
+                    pool.mark_working(agent, "it told of a new quota")
+                    left = f"{quota.share:.0%} of its quota left"
+                    self._say(f"{agent} has {left}, so it is used again.")
                 continue
-            share, renewed = left
-            pool.note_share(agent, share)
-            if share >= ENOUGH_QUOTA:
-                if until is not None:
-                    pool.mark_working(agent)
-                    self._say(f"{agent} has {share:.0%} of its quota left, so it is used again.")
-            elif renewed is not None and renewed > now:
-                pool.mark_unavailable(agent, "quota used up", wait=renewed - now)
+            ends = quota.renewed if quota.renewed is not None and quota.renewed > now else None
+            out = pool.mark_unavailable(
+                agent, "quota used up", wait=ends - now if ends is not None else None
+            )
+            if until is None:
+                when = f"{out.astimezone():%d %b %H:%M}"
+                left = "no quota" if quota.state == "zero" else "less than 2% of its quota"
+                self._say(f"{agent} has {left} left, so it is left out until {when}.")
 
     def _when_available(self, agents: list[str], plan: CodingAgentRoutePlan) -> str:
         pool = SeniorPool(self.db)
+        again = "agentos tasks execute --provider" if self._from_shell else "/run"
         times = [
-            f"{agent} (again {until.astimezone():%d %b %H:%M})"
+            f"{agent} ({waits}" + (f", then {again} {agent})" if pool.signed_out(agent) else ")")
             for agent in agents
-            if (until := pool.unavailable_until(agent)) is not None
-        ] or [f"{item['provider']} ({item['reason']})" for item in plan.excluded]
+            if (waits := waits_for(pool, agent)) is not None
+        ] or [
+            f"{item['provider']} ({_PLAIN_REASONS.get(item['reason'], item['reason'])})"
+            for item in plan.excluded
+        ]
+        off = [agent for agent in self._agents() if is_off(self.db, agent)]
+        times += [f"{agent} (switched off by you)" for agent in off]
+        here = [agent for agent in self._agents() if self._installed(agent)]
+        if off and set(here) <= set(off):
+            return f"You have switched off every agent. {how_to_switch_on(self.db, off[0])}"
+        name = "agentos tasks execute --provider <agent>" if self._from_shell else "/run <agent>"
         return (
             f"No senior agent can do this now: {', '.join(times)}. The step waits, nothing is "
-            "lost: type /run later. To try one anyway, name it: /run <agent>"
+            f"lost: type /run later. To try one anyway, name it: {name}"
         )
 
     def _hand_over(
@@ -1306,21 +1713,37 @@ class AgentOSTerminal(GuidedWork):
         """Pass the task on after ``agent`` could not work. ``None`` if nobody is left."""
         pool = SeniorPool(self.db)
         message = result.message or "it cannot work now"
-        if result.reason_code in {"WEAK_ANSWER", "NO_OUTPUT"}:
+        if result.reason_code in _NOT_THIS_ONE | {"WEAK_ANSWER", "NO_OUTPUT"}:
             until = None  # Nothing is wrong with the agent. Another one may do better.
         elif result.reason_code == "AGENT_ERROR":
             # It crashed or did not answer. That may pass, so it is only skipped for a moment.
-            until = pool.mark_unavailable(agent, message, wait=CONNECTION_WAIT)
+            until = pool.crashed(agent, message)
+        elif about_sign_in(message):
+            until = pool.mark_signed_out(agent, message)
+        elif about_one_request(message):
+            until = None  # Another agent may take more at once. This one can do the next step.
+            message += " The step is too large for one request. If no other agent can do it, ask "
+            message += "for less at once."
         else:
             until = pool.mark_unavailable(agent, message)
+            if about_limit(message):  # "Overloaded" or a refused key is no used-up quota.
+                named = when_it_said(message, datetime.now(UTC))
+                note(self.db, agent, told(0.0, named, source=REFUSED))
         # Each agent gets one turn, however short the wait was that it named.
         capable = self._capable_agents(is_read_only_task(task), task)
         plan = self.orchestrator.choose_senior(task, capable, tried=tried)
-        alone = plan.selected is None and result.reason_code != "AGENT_UNAVAILABLE"
+        waits = _NOT_THIS_ONE | {"AGENT_UNAVAILABLE"}
+        alone = plan.selected is None and result.reason_code not in waits
         if not alone:
             self._say(message, style="yellow")
         if until is not None:
             self._say(f"{agent} is left out until {until.astimezone():%d %b %H:%M}.", style="dim")
+            if about_sign_in(message) and (command := sign_in_command(agent)):
+                self._say(
+                    f"{agent} is not signed in. Sign in with `{command}` in another window. "
+                    f"After that: /run {agent}",
+                    style="yellow",
+                )
             if agent in CODING_AGENTS and until - datetime.now(UTC) > LONG_WAIT:
                 sooner = "agentos tasks execute --provider" if self._from_shell else "/run"
                 self._say(
@@ -1331,6 +1754,14 @@ class AgentOSTerminal(GuidedWork):
             return None  # Nobody can make up for it, so it is reported as a failure.
         # Nothing is wrong with the step itself, so it stays ready whatever comes next.
         self._reopen(task)
+        if plan.selected is None and result.reason_code == "AGENT_NOT_ALLOWED":
+            # Waiting changes nothing about that.
+            connect = "agentos providers doctor" if self._from_shell else "/connect"
+            self._error(
+                f"No other senior agent can do it now, so the step waits. Connect one ({connect}), "
+                "or name the file in your request if a hosted model may read it."
+            )
+            return None
         if plan.selected is None:
             capable = self._capable_agents(is_read_only_task(task), task)
             self._error(self._commands_for_shell(self._when_available(capable, plan)))
@@ -1388,6 +1819,7 @@ class AgentOSTerminal(GuidedWork):
             self._say_nothing_ready(project)
             return
         read_only = is_read_only_task(task)
+        self._photos_first(task)
         provider, decision = self._choose_agent(task, provider_name)
         from app.memory.markdown_store import MarkdownMemoryStore
 
@@ -1397,7 +1829,7 @@ class AgentOSTerminal(GuidedWork):
         try:
             if not read_only:
                 if scope is None and not service.declared_scope(task):
-                    scope = self._ask_scope(task)
+                    scope = service.scope_before(task) or self._ask_scope(task)
                 if scope is not None:
                     service.declare_scope(project, task, scope)
                 mode = self.orchestrator.permission_guard.mode
@@ -1426,7 +1858,19 @@ class AgentOSTerminal(GuidedWork):
                     with progress:
                         return await service.run(project, task, agent, resume_session_id=session)
 
-                result = run_to_the_end(turn())
+                try:
+                    result = run_to_the_end(turn())
+                except CodingRunError as exc:
+                    if exc.code != "AGENT_SWITCHED_OFF" or provider == provider_name:
+                        raise
+                    # After it was chosen. Nothing has begun, so another one is chosen.
+                    self._say(f"{provider} was switched off just now.", style="yellow")
+                    provider, decision = self._choose_agent(task, None)
+                    resume_session_id = None
+                    progress, service = self._agent_run(
+                        provider, task, human, takes_over=bool(tried)
+                    )
+                    continue
                 failed = result.status == "failed"
                 self.orchestrator.note_senior_turn(
                     decision,
@@ -1442,7 +1886,8 @@ class AgentOSTerminal(GuidedWork):
                     break
                 tried.append(provider)
                 following = self._hand_over(task, provider, result, tried)
-                if following is None and result.reason_code != "AGENT_UNAVAILABLE":
+                waits = _NOT_THIS_ONE | {"AGENT_UNAVAILABLE"}
+                if following is None and result.reason_code not in waits:
                     break
                 if following is None:
                     return
@@ -1453,7 +1898,7 @@ class AgentOSTerminal(GuidedWork):
             if self.guided and exc.code == "CONFIRMATION_DENIED":
                 self._say("Not started, and nothing was changed. /run asks again.")
             elif self.guided and exc.code == "SCOPE_IN_USE":
-                self._say_files_wait()
+                self._say_files_wait(exc)
             else:
                 self._error(self._commands_for_shell(f"{exc.code}: {exc}"))
             self._failed_to_start = True
@@ -1508,6 +1953,8 @@ class AgentOSTerminal(GuidedWork):
             takes_over=takes_over,
             resources=self.resources,
             mend=self._mend,
+            look=self._look,
+            local_only=self.active_mode in _STAYS_ON_THIS_MAC,
             in_terminal=lambda work: progress.paused(lambda: while_blocking(work)),
         )
         return progress, service
@@ -1520,6 +1967,28 @@ class AgentOSTerminal(GuidedWork):
         self, task: Task, name: str, text: str, points: list[str]
     ) -> str | None:
         """Send one file of a step back down to a free model, while the step goes on."""
+        return await self._with_free_models(
+            task, lambda step, project, own: step.mend(project, own, name, text, points)
+        )
+
+    async def _look(
+        self, task: Task, contents: dict[str, str], pictures: dict[str, Picture] | None = None,
+        by_scripts: dict[str, set[str]] | None = None,
+    ) -> Looked | None:  # fmt: skip
+        """Let a free model read the finished texts once more, or look at the finished pictures.
+
+        It only says what it misses.
+        """
+        return await self._with_free_models(
+            task,
+            lambda step, project, own: step.last_look(
+                project, own, contents, pictures or {}, by_scripts
+            ),
+        )
+
+    async def _with_free_models(
+        self, task: Task, ask: Callable[[DelegatedStepService, Project, Task], Awaitable[Any]]
+    ) -> Any:
         from app.credentials.manager import CredentialManager
         from app.inference.discovery import build_default_inference_providers
         from app.inference.worker_pool import InferenceWorkerPool
@@ -1538,7 +2007,7 @@ class AgentOSTerminal(GuidedWork):
                     db, adapters, config=config, resources=self.resources, project_id=project.id
                 )
                 step = DelegatedStepService(db, pool, routing_mode=self.active_mode)
-                return await step.mend(project, own, name, text, points)
+                return await ask(step, project, own)
             finally:
                 for adapter in adapters.values():
                     await adapter.close()
@@ -1558,6 +2027,57 @@ class AgentOSTerminal(GuidedWork):
                 f"({plain_step_name(task)})"
             )
 
+    def _say_quality(self, change: IntegrationProposal) -> None:
+        """In a few lines what was checked, and what nobody has looked at."""
+        try:
+            entries = quality_of(self.db, change)
+        except Exception as exc:  # The decision itself must never fail because of this.
+            log_event("quality_not_shown", component="terminal", fields={"error": repr(exc)})
+            self._say("What was checked cannot be shown. Take it as not checked.", style="yellow")
+            return
+        if not entries:
+            return
+        self._say("What was checked:")
+        for line in in_short(entries):
+            self._say(f"  {line}", style="dim")
+        self._hint(f"All of it: /quality {short_id(change.id)}", style="dim")
+
+    def _found_wrong(self, change: IntegrationProposal) -> str:
+        """So that nobody reads "Checks passed" above something that is known to be wrong."""
+        try:
+            wrong = wrong_ones(quality_of(self.db, change))
+        except Exception:  # It was said before that this cannot be shown.
+            return ""
+        return f", but {wrong}" if wrong else ""
+
+    def _cmd_files(self, argument: str) -> None:
+        """Move or rename files in a folder that the person names. No agent or model takes part."""
+        try:
+            files.run_words(self.db, argument, self.orchestrator.permission_guard, self._say)
+        except FileMoveError as exc:
+            self._error(str(exc))
+
+    def _cmd_quality(self, argument: str) -> None:
+        """Every sentence, condition and program of a change, with what is known about it."""
+        waiting = self._open_changes()
+        if not argument.strip() and len(waiting) != 1:
+            raise UsageError("Say which change: /quality <proposal>. /diff lists them.")
+        change = self._proposal(self._one(argument)[0]) if argument.strip() else waiting[0]
+        entries = quality_of(self.db, change)
+        for dimension, lines in one_by_one(entries):
+            self._say(dimension, style="bold")
+            for line in lines:
+                self._say(indented(line, self.console.width))
+        for line in in_short(entries) or ["Nothing is known about this change yet."]:
+            self._say(line, style="bold")
+        self._say(NOT_ALL, style="dim")
+
+    def _say_doubts(self, task_id: str) -> None:
+        if doubts := doubts_about(self.db, task_id):
+            self._say("Look at this before you decide. A free model can be wrong about it:")
+            for doubt in doubts:
+                self._say(f"  - {doubt}", style="yellow")
+
     def _report_run(self, task: Task, result: CodingRunResult) -> None:
         if result.status == "failed":
             self._error(result.message or "The run failed.")
@@ -1572,13 +2092,18 @@ class AgentOSTerminal(GuidedWork):
         used = f"{tokens:,} tokens" if isinstance(tokens, int) else "token use not reported"
         self._say(f"Done in {result.elapsed_seconds:.0f}s, {used}.", style="green")
         if result.output:
-            answer = readable_plan(with_readable_parts(without_all_clear(result.output)))
+            wish = task.description.rpartition("\nObjective:")[2]
+            answer = readable_plan(with_readable_parts(without_all_clear(result.output)), wish)
             # The end of a review may hold the finding that matters.
             whole = self.guided or task.role_required in REVIEWER_ROLES
             shown = answer if whole else answer[:4000]
             print_answer(
                 self.console, shown + ("\n\n[shortened]" if len(answer) > len(shown) else "")
             )
+        if not self.guided:  # Else they stand below the change, where the question is.
+            if (made := latest_proposal(self.db, task)) is not None:
+                self._say_quality(made)
+            self._say_doubts(task.id)
         if result.security_note:
             self._say(
                 f"The agent says this affects security: {result.security_note} "
@@ -1666,15 +2191,18 @@ class AgentOSTerminal(GuidedWork):
 
     def _reopen(self, task: Task) -> None:
         """Make an interrupted, paused or failed task ready to run again."""
-        status = TaskStatus(task.status)
-        if status in {TaskStatus.INTERRUPTED, TaskStatus.PAUSED, TaskStatus.BLOCKED}:
-            transition_task(task.status, TaskStatus.READY)
-            task.status = TaskStatus.READY.value
-            task.error_message = None
-            self.db.commit()
-        elif status is TaskStatus.FAILED:
-            DAGScheduler(self.db).retry(task.id)
-        elif status not in {TaskStatus.READY, TaskStatus.QUEUED}:
+        status = TaskStatus(fresh(self.db, task).status)
+        if (cause := blocked_by(self.db, task)) is not None:
+            raise self._needs_other_step(task, cause)
+        try:
+            if status in {TaskStatus.INTERRUPTED, TaskStatus.PAUSED, TaskStatus.BLOCKED}:
+                move(self.db, task, TaskStatus.READY, error_message=None)
+                settle_dependents(self.db, task.project_id)
+            elif status is TaskStatus.FAILED:
+                DAGScheduler(self.db).retry(task.id)
+        except ChangedElsewhereError as exc:
+            raise CodingRunError("CHANGED_ELSEWHERE", str(exc)) from exc
+        if status not in _STOPPED and status not in {TaskStatus.READY, TaskStatus.QUEUED}:
             raise CodingRunError(
                 "NOTHING_TO_RESUME", f"Task {short_id(task.id)} is {task.status}."
             )
@@ -1874,6 +2402,9 @@ class AgentOSTerminal(GuidedWork):
             )
             if self.guided and proposal.status in WAITING:
                 self._decide_and_go_on(proposal, shown=True)
+            elif proposal.status in WAITING:
+                self._say_quality(proposal)
+                self._say_doubts(proposal.task_id)
             return
         waiting = self._open_changes() if self.guided else []
         if len(waiting) == 1:
@@ -2098,6 +2629,15 @@ class AgentOSTerminal(GuidedWork):
 
     def _cmd_status(self, _argument: str) -> None:
         self.render_banner()
+        self._say_what_stopped(self._steps_of_now())
+
+    def _steps_of_now(self) -> list[Task]:
+        """The steps of what was asked for last, the oldest first."""
+        if (project := self.project) is None:
+            return []
+        settle_dependents(self.db, project.id)
+        rows = self.db.query(Task).filter(Task.parent_task_id == self._current_objective(project))
+        return rows.order_by(Task.created_at).all() if self._objective_id else []
 
     def _cmd_tasks(self, argument: str) -> None:
         _positions, flags, _ = parse_arguments(argument, flags=("--all",))
@@ -2114,6 +2654,7 @@ class AgentOSTerminal(GuidedWork):
 
     def _cmd_dag(self, _argument: str) -> None:
         self._print_dag("Tasks")
+        self._say_what_stopped(self._steps_of_now())
 
     def _cmd_sessions(self, _argument: str) -> None:
         project = self.project
@@ -2264,18 +2805,69 @@ class AgentOSTerminal(GuidedWork):
         if left := len(models) - len(usable):
             self._say(f"{left} more cannot be used. `agentos models discover --all` lists them.")
 
-    def _cmd_agents(self, _argument: str) -> None:
-        table = self._table("Agents", "Agent", "Kind", "State")
-        table.add_row("orchestrator", "AgentOS", "active")
+    def _switch_agent(self, word: str, name: str) -> None:
+        """Switch a provider on or off, in all windows."""
+        on = word == "on"
+        driver = TerminalPromptDriver(stdin=sys.stdin, stdout=sys.stdout)
+        if on and not driver.is_interactive():
+            raise CodingRunError(
+                "NEEDS_A_PERSON", f"Only a person at a terminal can switch {name} on again."
+            )
+        busy = [] if on else at_work(self.db, name)
+        if busy:
+            names = ", ".join(f"'{plain_step_name(task)}'" for task in busy)
+            question = f"{name} is working on {names}. Stop it now? Its files are kept."
+            if not driver.confirm_ask(question):
+                raise CodingRunError(
+                    "CONFIRMATION_DENIED", f"{name} stays on. Stopping its work needs your yes."
+                )
+        try:
+            stopped = switch(
+                self.db, name, on=on, actor="terminal", at_terminal=driver.is_interactive()
+            )
+        except UnknownProviderError as exc:
+            raise CodingRunError("UNKNOWN_PROVIDER", str(exc)) from exc
+        if on:
+            self._say(f"{name} is switched on and can be chosen again.", style="green")
+            return
+        self._say(f"{name} is switched off. It gets no new work until you switch it on.")
+        for task in at_work(self.db, name):
+            self._error(
+                f"'{plain_step_name(task)}' is still running and could not be stopped. Press "
+                f"Ctrl+C in its window, or type /cancel {short_id(task.id)}"
+            )
+        for task in stopped:
+            self._say(
+                f"'{plain_step_name(task)}' was stopped. The window that runs it hands it to "
+                f"another agent; else continue it with /resume {short_id(task.id)}"
+            )
+
+    def _cmd_agents(self, argument: str) -> None:
+        if argument.strip():
+            words = argument.lower().split()
+            if len(words) != 2 or words[0] not in {"on", "off"}:
+                raise UsageError("Say /agents on <name> or /agents off <name>.")
+            self._switch_agent(*words)
+            return
+        table = self._table("Agents", "Agent", "Kind", "State", "Quota")
+        table.add_row("orchestrator", "AgentOS", "active", "")
         rows = {row.provider_type: row for row in self.db.query(Provider).all()}
         for name in self._agents():
             state = rows[name].health_status if name in rows else "not used yet"
             if until := SeniorPool(self.db).unavailable_until(name):
                 state = f"left out until {until.astimezone():%d %b %H:%M}"
+            if SeniorPool(self.db).signed_out(name):
+                state = "not signed in"
+            if name in rows and not rows[name].enabled:
+                state = "switched off by you"
             kind = "API model at senior level" if is_api_senior(name) else "coding agent"
-            table.add_row(name, kind, state if self._installed(name) else "not installed")
+            here = self._installed(name)
+            off = name in rows and not rows[name].enabled
+            quota = "" if off or not here else about_quota(self.db, name)
+            table.add_row(name, kind, state if here else "not installed", quota)
         for agent in self.db.query(Agent).all():
-            table.add_row(agent.logical_role, "role", "enabled" if agent.enabled else "disabled")
+            state = "enabled" if agent.enabled else "disabled"
+            table.add_row(agent.logical_role, "role", state, "")
         self.console.print(table)
 
     def _cmd_tools(self, _argument: str) -> None:

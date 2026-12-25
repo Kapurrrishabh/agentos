@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from app.core.switched_off import is_off
 from app.inference.base import InferenceProvider
 from app.inference.config import InferenceConfig
 from app.inference.providers.cloudflare.adapter import CloudflareWorkersAIProvider
@@ -120,6 +121,9 @@ async def discover_inference_ecosystem(
 
     for ptype, adapter in adapters.items():
         try:
+            if registry is not None and is_off(registry.db, ptype):
+                errors[ptype] = "switched off by you"
+                continue
             health = await adapter.health_check()
             health_results.append(health)
             if registry is not None:

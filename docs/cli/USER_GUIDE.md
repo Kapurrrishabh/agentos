@@ -46,7 +46,10 @@ AgentOS takes any task that ends in files: a post, a script, a report from a tab
 
 - **Folder without Git:** AgentOS offers to start a history, so that you can see and undo every change. It stays on your Mac.
 - **Limits you name are measured:** words, speaking time, columns, length and size of a video, content that has to be there. For a script, put what is not spoken into [brackets].
-- **Facts:** put them into a file such as `brand.md`. Free models may only claim what stands there or in your request, and a second one checks that.
+- **Facts:** put them into a file such as `brand.md`. Free models may only claim what stands there or in your request. Each sentence is compared with that, if possible by another model than the one that wrote it.
+- **Follow-ups:** "Make it shorter" keeps what you asked for before, unless you say otherwise.
+- **Doubts:** when the senior is done, a free model reads the result once more. What it doubts stands under "Look at this before you decide". It can be wrong, and it changes nothing. Ctrl+C skips this look and keeps the work.
+- **Tests of a code project:** if a free model wrote the change, AgentOS offers to run them before the senior reads it, in a closed copy without network. You can see the whole change first. After the review they run once more as usual.
 - **Programs:** some results need one, for example a chart or a video. A model writes it, and you are asked before each version runs. You can look at it first. It runs in the sandbox of macOS: no network, and none of your other files.
 - **Before you decide,** AgentOS shows what came out, and "Look at the result" opens it. Tables, documents and web pages are only shown in the Finder, because they can load something from the internet.
 - **Your files:** a file that is there is only changed if you ask for that. New results get new names.
@@ -119,9 +122,15 @@ AgentOS
 
 **Answers are judged.** If a senior agent refuses or answers something else, another one takes over. For free models AgentOS also checks that names, files and sources exist and that the answer fits the step. An explanation that later steps build on has to quote the code it is about. A weak answer goes to another model, then to a senior. It cannot check that an explanation is right, so `/run --senior <task>` asks a senior for the same step. AgentOS shows that command under each answer. A model that keeps failing at one kind of task is not asked for it for up to a week.
 
-**No single quota stops the work.** If a senior agent has no quota left, is not signed in or crashes, the task goes to the next one with the files as far as they are. `/status` shows when each one can work again. Antigravity and Codex tell AgentOS what is left without using a turn, so a new account or a renewed quota is noticed by itself. The agent with the fewest turns in the last 24 hours goes first, and a review prefers an agent that did not write the change. To try one anyway: `/run <agent>`.
+**No single quota stops the work.** If a senior agent has no quota left, is not signed in or crashes, the task goes to the next one with the files as far as they are. `/status` shows when each one can work again. Antigravity and Codex tell AgentOS what is left without using a turn. They are asked every half hour while you work. `/agents` and `agentos providers usage` show for each agent what is known: how much is left, used up until when, or that it is **not known**: nobody has asked yet, the agent cannot be asked (Copilot), or it gave no answer. An agent whose quota is not known is used, one whose quota is used up is not. A time is only shown if the agent named one. If an agent is not signed in any more, AgentOS says so and names the command. The agent with the fewest turns in the last 24 hours goes first, and a review prefers an agent that did not write the change. To try one anyway: `/run <agent>`.
 
 **API models can be seniors too.** Mark a strong model of a free plan with `agentos models allow gemini --senior`. It then takes over plans, reviews and code changes when your coding agents cannot work, under the same rules and with your approval before a merge. Only if none of all these is left does a step wait. See [Providers](PROVIDER_SETUP.md#api-models-at-senior-level).
+
+**A step waits if what it needs has failed.** It does not start on files that are not there. `/status` names the step that failed, why, and what waits for it. `/resume <task>` tries the failed step again and frees the others. `/replan` plans the whole request another way, and the new plan knows what went wrong.
+
+**One file belongs to one step.** If you work in two windows, only one of them can get a file. The other one is told which step has it, since when, and how to go on. If a window crashed, its files are free again as soon as somebody needs them, unless there is unsaved work in its copy.
+
+**You can switch an agent or a provider off.** `/agents off copilot` in the terminal, or `agentos providers disable copilot`. It gets nothing new, in no window. If it is working right now, AgentOS asks you, stops it, keeps its files and gives the step to another agent. A request that a free model is already answering still ends. `/agents on copilot` switches it on again. `/agents` shows who is off.
 
 **Security work** is recognised from your words, but not always. The senior agent also says when a change affects security, and AgentOS then turns the code review into a security review. If the change decides who may do what, or handles passwords or personal data, free models also stop writing for this objective. If you already know: `/plan --workflow security_remediation <objective>`.
 
@@ -132,6 +141,24 @@ AgentOS
 ## Research
 
 Name a page in your question and AgentOS reads it: `Compare Decimal and float, see https://docs.python.org/3/library/decimal.html`. To search the web as well, connect Tavily, Brave or Exa and allow its free plan: `agentos models allow-search tavily`. The search gets the question you typed and nothing from your project. Answers name their sources.
+
+Some pages show nothing until their scripts have run. AgentOS opens such a page in an invisible browser, if Chrome, Brave, Edge or Chromium is installed. That browser has an empty profile and no network of its own: AgentOS fetches the scripts and data for it, from public addresses only. It cannot sign in, send a form or download anything. To switch it off: `agentos policy set --no-open-pages`.
+
+## Sorting your own files
+
+```
+agentos files sort ~/Downloads
+agentos files sort ~/Downloads --by month
+agentos files rename ~/Pictures/Trip --to "Trip {n}" --only "*.jpg"
+agentos files aside ~/Downloads --only "*.dmg" --days 90
+agentos files undo
+```
+
+In AgentOS you can also type `/files sort ~/Downloads`, or just `sort my downloads` and `bring my files back`.
+
+You always see the whole list first, and nothing moves before you say yes, in every permission mode. No file is replaced and none is deleted: `aside` puts files into a folder "To delete" that you empty yourself. `undo` brings everything back, also when you have changed a file since. No agent and no model takes part, and no file name leaves your Mac.
+
+Only the files directly in the folder are sorted. Folders in it, links, locked files, unfinished downloads and documents that are open stay where they are. AgentOS refuses your home folder itself, Library, whole disks, Git projects and folders of programs. In a new name, `{n}` is a number, `{date}` the day of the file and `{name}` the old name.
 
 ## Project memory
 
@@ -157,6 +184,25 @@ agentos memory propose "Use integers only for amounts"
 
 The files are in AgentOS's data folder. `agentos memory share on` also keeps a copy in `.agentos/context/` of your project. Git ignores that copy, so nothing is committed unless you add it. If you edit a file that AgentOS writes, your version is kept aside and the index says where.
 
+### Lessons: a mistake is corrected once
+
+When a senior corrects what a free model wrote, or you send a change back with a reason, AgentOS keeps the correction. Once you have taken the change, a free model works out at the start of the next task what it teaches. You see it as a line such as:
+
+```text
+Learned from what was corrected before (see agentos memory lessons): Avoid claims like completely or locally that no fact supports. Wrong was: "completely"
+```
+
+From then on free models get at most five of these rules with work of the same kind (text, table or code) in this project. No senior pays for them. A rule that has no effect six times in a row is no longer given.
+
+```bash
+agentos memory lessons                                      # all rules, and how often each one was needed
+agentos memory lessons --add "Write as one friend to another."   # your own rule, it counts at once
+agentos memory lessons --remove 392bf043                    # a rule that is wrong or unwanted; it does not come back
+```
+
+Adding and removing need your yes at the terminal. `--for table` or `--for code` makes your rule count for tables or code. Rules stay in their project. Nothing is learned from security work, from files that sound private and that you did not name, or from what programs printed in a project with private files. `AGENTOS_LESSONS=false` switches all of it off.
+
+
 ## What it cost
 
 `agentos usage` shows turns and tokens of each side, how many answers were accepted for each kind of task, and how much context workers got. Every number is marked as observed, estimated or unknown.
@@ -178,6 +224,60 @@ AgentOS can run your tests before you approve a change. Put the commands in `.ag
 The other names are `lint`, `typecheck` and `security`. AgentOS looks for programs in the standard folders only, not in your shell's `PATH` or an active virtual environment. For a tool in your project's environment, give the full path, such as `/Users/you/code/my-project/.venv/bin/ruff check .`.
 
 Each command needs your approval first, because it runs with your own rights on this Mac. AgentOS asks when the terminal is interactive. Otherwise use `agentos verification-approvals list` and `approve`, then `/verify <proposal>`. An approval lasts 15 minutes and covers that exact command.
+
+### Private files
+
+Free models never get a file whose name sounds private (salaries, contracts, customers, diary, passwords and similar, in English and German) unless your request names it. That also holds for what a plan, an error message or your own remark repeats from such a file: then a senior does the step. Saying "do not use salaries.md" releases nothing. API models that you allowed as seniors cannot open such files either.
+
+For tables, settings and other data files (`.csv`, `.xlsx`, `.json`, `.yaml`, `.xml` and similar), naming the file is a yes. A clear no keeps it here: "do not use orders.csv", "orders.csv must not be shown", "orders.csv is confidential", "keep orders.csv to yourself". **Say it plainly:** hints such as "that file is none of your business" are not understood yet, and then the file counts as named. If AgentOS took a sentence for a no and you meant yes, end your request with "Use orders.csv."
+
+This is about free models and API models. Codex, Copilot and Antigravity work in a copy of your project and can open its files.
+
+A file that you have merged is an ordinary project file, whatever stands in it.
+
+### What was checked, and what was not
+
+Below each change you see in a few lines what is known about it:
+
+```
+What was checked:
+  Facts: 3 confirmed, 11 a free model agrees, 2 without proof, 1 wrong, 1 open
+  What you asked for: 1 confirmed, 2 a free model agrees
+  Files agree: 1 open
+  Nobody has checked: how it looks, safety
+All of it: /quality 3fa9c1d2
+```
+
+| | |
+|---|---|
+| confirmed | AgentOS measured it, or a free model said yes and one of your files says it with the same words, values and conditions. That is rare, because most texts say it in other words |
+| a free model agrees | It said yes, but the sentence only follows from your files, or it is a matter of opinion. Look at it yourself if it matters |
+| without proof | A model said yes, but named no line that fits, or it judged its own text |
+| wrong | It speaks against your facts, your request or a condition |
+| open | Nobody has looked. That is never counted as right |
+
+`/quality 3fa9c1d2`, or `agentos integration quality 3fa9c1d2`, lists every sentence, condition and program with its source. **Confirmed is not certain:** a small model misses about one mistake in ten, so read what matters to you yourself.
+
+A length that you ask for is measured if it is clearly one of the whole text. Lengths of a part ("each at most 40 words", "a headline of at most 8 words") are not measured. AgentOS then says so below the change: `Not measured: 'each at most 40 words' ... Please check it yourself.`
+
+If a result has several files, AgentOS compares their dates, weekdays, times, durations, prices, percentages, years, phone numbers, e-mail addresses, house numbers and numbers of things. It cannot see swapped values, names and some other ways of writing a value.
+
+### How it looks
+
+Charts, pictures and pages that a task makes can be looked at by a free model that sees. It says whether something is empty, cut off or cannot be read. The senior agent hears of it before it judges. For this you need two things:
+
+1. A model that sees, at Groq or Cloudflare: `agentos models allow cloudflare @cf/qwen/qwen3.8-27b`. AgentOS tests with a small picture of its own whether the model really sees. No other provider ever gets a picture.
+2. In `ASK` mode, your yes. You are asked once for each task, and can look at the pictures first. In `AUTO_EDIT` mode AgentOS does not ask.
+
+If a picture can show your own photos or scans, you are asked in every mode. A chart that may come from a private file stays here. Place, time and other hidden data are taken out of each picture. To switch it off: `agentos policy set --no-show-pictures`.
+
+Pages are opened in the invisible browser, without a network. AgentOS then says which scripts fail and which files are missing. What a page loads from elsewhere, or asks a server for, cannot be seen that way and is listed as open. A page that another program fills in first cannot be shown at all.
+
+A free model also reads the words of a page of a text task, such as a flyer, and compares them with your facts: a missing address or a wrong price is told to the senior and to you. It gets no code. If the page loads a table or a private file that your request does not name, its words stay here, and the check says so.
+
+**Your own photos.** Name them, and a free model that sees says what is in them before the texts are written: `Write captions.md for the photos in trip/`. You are asked first, in every mode. AgentOS sends a small copy without place, time and device. What the model saw goes to Codex, Copilot and models at Groq and Cloudflare, not to Gemini or Antigravity. It can be wrong, so a sentence that rests on it is never called confirmed. A free model looks at eight photos for a request. If nobody has looked at a photo, AgentOS says why, and the texts leave a gap there.
+
+What nobody has looked at stands there as **open**, with the reason. AgentOS cannot look at videos, PDF files and slides yet.
 
 ## Typing
 

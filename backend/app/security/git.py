@@ -12,7 +12,7 @@ import re
 import shlex
 import subprocess
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from app.security.env_policy import EnvProfile, SubprocessEnvSanitizer
@@ -131,8 +131,9 @@ class ShownFiles:
     that is ignored. If there is a repository and it cannot answer, nothing is shown.
     """
 
-    def __init__(self, root: str | Path) -> None:
-        self.root = Path(root).resolve()
+    def __init__(self, root: str | Path, *, but: Callable[[str], bool] | None = None) -> None:
+        """``but`` says which of them stay here all the same, by their name."""
+        self.root, self._but = Path(root).resolve(), but
         self._names: frozenset[str] | None = None  # Without Git nothing is ignored.
         listed = run_git(
             self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False
@@ -146,6 +147,8 @@ class ShownFiles:
         try:
             real = (self.root / name).resolve().relative_to(self.root).as_posix()
         except (OSError, RuntimeError, ValueError):
+            return False
+        if self._but is not None and self._but(real):
             return False
         # Git lists composed letters, also for a file whose name is stored in the other form.
         return (

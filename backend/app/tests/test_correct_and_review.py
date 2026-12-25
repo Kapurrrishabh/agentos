@@ -345,7 +345,9 @@ def test_run_names_what_stopped_or_waits(
     term, _log = fix_calc(repo, agents, production_db, *turns)
     term.type("/run copilot --scope src/")
     task = term.task("fix").id[:8]
-    assert f"FAILED. Continue it with /resume {task}" in term.type("/run copilot")
+    said = " ".join(term.type("/run copilot").split())
+    assert "is FAILED: The agent changed no files" in said, "with the reason"
+    assert f"nothing to review. Continue it with /resume {task}" in said
     term.type(f"/resume {task}")
     short = proposal_in(term.type("/run copilot"))
     assert f"waits for your decision: /diff {short}" in term.type("/run copilot")
@@ -444,6 +446,21 @@ def test_a_review_can_start_before_tests_and_docs_are_written(
     command = re.search(r"before the merge: (/run [0-9a-f]{8})", out)
     assert command is not None, out
     assert "Reviewed." in term.type(command.group(1).replace("/run", "/run copilot"))
+
+
+def test_an_id_without_a_digit_is_no_agent(
+    repo: Path, agents: Path, production_db: Session  # noqa: F811
+) -> None:
+    """A task was called acecdfdf, and /run took that for the name of an agent."""
+    term, _log = fix_calc(repo, agents, production_db, {"write": {"src/calc.py": FIXED}})
+    old, new = term.task("fix"), "acecdfdf-0000-4000-8000-000000000000"
+    twin = Task(id=new, project_id=old.project_id, name="Another", role_required="maker",
+                description="d", status="COMPLETED")  # fmt: skip
+    production_db.add(twin)
+    production_db.commit()
+    assert "Unknown coding agent" not in term.type("/run copilot acecdfdf")
+    assert "Unknown coding agent 'cafe'" in term.type("/run copilot cafe")
+    assert "Unknown coding agent 'cursor'" in term.type("/run cursor")
 
 
 def test_a_check_that_waits_for_a_person_costs_no_turn(

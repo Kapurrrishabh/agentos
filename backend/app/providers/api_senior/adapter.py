@@ -24,10 +24,11 @@ from uuid import uuid4
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
+from app.core.switched_off import how_to_switch_on, is_off
 from app.inference.base import InferenceError
 from app.inference.config import SENIOR_REQUESTS, InferenceConfig, PaidApiUsageConfig
 from app.inference.context_manager import ContextManager
-from app.inference.free_models import senior_models
+from app.inference.free_models import StaysHereError, senior_models
 from app.inference.rate_limiter import RateLimiter
 from app.inference.schemas.capability import BudgetPolicy, RoutingMode
 from app.inference.schemas.model import ModelProfileInfo
@@ -467,6 +468,8 @@ class ApiSeniorProvider(AgentProvider):
         """
         pool.db.commit()  # Ends the old view of the database.
         pool.db.expire_all()
+        if is_off(pool.db, self.name):
+            raise _LimitError(how_to_switch_on(pool.db, self.name))
         key = self._model(pool.db)
         info = pool.registry.get_model(key[1], provider_type=key[0]) if key else None
         if info is None or not info.context_limit:
@@ -503,6 +506,7 @@ class ApiSeniorProvider(AgentProvider):
             try:
                 reply, _plan = await pool.execute_routed(
                     requirement=RoutingRequirement(
+                        texts_of=turn.config.get("task_id"),
                         task_type=TASK_TYPE,
                         complexity="medium",
                         max_output_tokens=answer,
@@ -624,6 +628,12 @@ class ApiSeniorProvider(AgentProvider):
         *,
         overloaded: bool = False,
     ) -> None:
+        gone = pool.rate_limiter.not_there_until(info.provider_type, info.model_id)
+        if gone is not None and gone > datetime.now(UTC):
+            raise ApiSeniorError(  # Its quota has nothing to do with it.
+                f"The provider does not know the model of {self.name} any more. "
+                "To see which ones there are: agentos models discover"
+            )
         until = pool.rate_limiter.cooldown_until(info.provider_type, info.model_id)
         wait = (until - datetime.now(UTC)).total_seconds() + 0.5 if until else 30.0
         if wait > LONGEST_PAUSE or turn.pauses == MAX_PAUSES:
@@ -684,8 +694,19 @@ class ApiSeniorProvider(AgentProvider):
     # -- actions -------------------------------------------------------------------------------
 
     async def _act(self, turn: _Turn, action: Action) -> str:
+        """Do what the model asks for. What comes back is sent to it, so it is looked at first."""
+        told = await self._do(turn, action)
+        # An overview that another senior made can repeat a private file under a harmless name.
+        repeats = turn.config.get("repeats")
+        if repeats is not None and (name := repeats(told)) is not None:
+            raise StaysHereError(
+                f"{action.path or 'A file of the task'} repeats what stands in {name}."
+            )
+        return told
+
+    async def _do(self, turn: _Turn, action: Action) -> str:
         root = Path(turn.config["cwd"])
-        tools = SharedDevToolService(root)
+        tools = SharedDevToolService(root, stays=turn.config.get("stays"))
         try:
             if action.action == "read_file":
                 text = self._read(turn, tools, action)

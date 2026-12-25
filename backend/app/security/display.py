@@ -17,6 +17,8 @@ def visible(text: str) -> str:
     Text from an agent, a file name or a diff could otherwise move the cursor, hide what was
     printed before, or reverse the reading direction.
     """
+    # More than two marks on one letter are not writing. They would cover the lines around it.
+    text = _MARKS.sub(lambda run: run.group().encode("unicode_escape").decode(), text)
     return "".join(
         ch
         if (ch.isprintable() and ch not in _LOOKS_BLANK) or ch in "\n\t"

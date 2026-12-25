@@ -193,6 +193,21 @@ def of_one_turn(first: Any, final: Any) -> dict[str, Any] | None:
     return {"last": used, "total": (end or {}).get("total")}
 
 
+# What a token counts, compared with one of new input: (input it has just seen, output). Taken from
+# the rate card of Codex, and confirmed by what 109 requests took from the quota of an account.
+_COUNTS_AS = {"codex": (0.1, 5.0)}
+
+
+def quota_units(agent: str, tokens: dict[str, Any] | None) -> int | None:
+    """What a turn takes from the quota. ``None`` where nobody knows how the agent counts."""
+    known, counts = _COUNTS_AS.get(agent), tokens or {}
+    given, said = counts.get("input_tokens"), counts.get("output_tokens")
+    if known is None or not isinstance(given, int) or not isinstance(said, int):
+        return None
+    seen = min(given, counts.get("cached_input_tokens") or 0)
+    return round(given - seen + known[0] * seen + known[1] * said)
+
+
 class ProviderUsage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     max_retries: int = 3
     # One turn of a coding agent on a real task often takes several minutes.
     execution_timeout_seconds: int = 900
+    # Rules for free models, learned from what seniors corrected in the same project.
+    lessons: bool = True
+    # Ask seniors to leave sentences alone that were traced back to a fact. An experiment (E-15):
+    # off until real runs show that it saves quota and that no text gets worse.
+    keep_right_sentences: bool = False
+    # E-20: several texts in one request become one part each, without a plan of a senior.
+    several_results: bool = False
+    # E-17: ask whether a shortened or translated text still says all that the old one said.
+    find_lost_rules: bool = False
 
 
 @lru_cache

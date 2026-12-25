@@ -56,7 +56,16 @@ _USEFUL = {
 }
 _TEXTS = frozenset(".md .txt .rst .srt .vtt .html".split())
 # These can hold customers or prices, so they are only shown if the person or the plan names them.
-_DATA = frozenset(".csv .tsv .json .yaml .yml .toml .ini".split())
+_DATA = frozenset(
+    ".csv .tsv .json .yaml .yml .toml .ini .jsonl .ndjson .geojson .gpx .vcf .ics .xml .log "
+    ".sql".split()
+)
+_TABLES = frozenset(".xlsx .xls .ods .numbers .parquet .sqlite .sqlite3 .db .pdf .docx".split())
+# What a page consists of. Whatever else it reads by itself can be data of somebody.
+_OF_A_PAGE = frozenset(
+    ".html .htm .css .js .mjs .map .png .jpg .jpeg .gif .webp .avif .svg .ico .woff .woff2 .ttf "
+    ".otf .eot .mp3 .wav .ogg .m4a .mp4 .webm .mov .md .txt".split()
+)
 # Files that usually hold what every text has to follow.
 _RULES = re.compile(
     r"(?<![a-z])(?:brand|facts?|style|tone|guide|guidelines?|rules?|brief|voice|readme|notes?|about)"
@@ -89,7 +98,7 @@ def left_out_of_git(root: Path, wish: str = "") -> list[str]:
         name
         for name in listed
         if (kind := PurePosixPath(name).suffix.lower()) in MEDIA_SUFFIXES - {".pdf"}
-        or (kind in _LARGE_DATA and _is_named(name, wish))
+        or (kind in _LARGE_DATA and is_named(name, wish))
     ]
     return [name for name in found if not _hidden(name) and not is_sensitive_name(name)]
 
@@ -124,27 +133,235 @@ def about_files(root: Path, wish: str = "") -> str:
 
 
 MAX_OTHERS = 6
-_PRIVATE = re.compile(
-    r"diar(?:y|ies)|journal|salar|payroll|private|personal|confidential|secret|medical|health|"
-    r"\btax|bank|invoice|contract|resume|\bcv\b|applica(?:tion|nt)|customer|client|password|intern(?:al)?\b",
-    re.I,
+# No letter before or after: "internal_prices" has an underscore, and "berechnung" is no "rechnung".
+_BEGIN, _END = r"(?<![^\W\d_])", r"(?![^\W\d_])"
+_STRONG = (
+    rf"diar(?:y|ies)|salar|payroll|payslip|{_BEGIN}wages?{_END}|privat|confidential|secret|medical|"
+    r"patient|password|gehalt|geh(?:\u00e4|ae)lt|(?<!be)lohn(?!en|t)|l\u00f6hne|vertraulich|geheim|"
+    r"tagebuch|passw(?:o|\u00f6|oe)rt|krankmeld|krankenakt|passport|personalausweis|reisepass"
+)
+_WEAK = (
+    rf"journal|personal|health|{_BEGIN}tax|bank|invoice|contract|resume|{_BEGIN}cv{_END}|"
+    rf"applica(?:tion|nt)|customer|client|{_BEGIN}intern(?:al)?{_END}|employee|kunden|vertrag|"
+    r"vertr(?:\u00e4|ae)ge?|(?<!be)rechnung|steuer(?!ung)|bewerb|lebenslauf|mitarbeiter|gesundheit"
+)
+# Folders of a program. That counts only for what belongs to one: "internal/strategy.md" is private.
+_OF_CODE = frozenset("client internal application".split())
+_PAGES_IN = frozenset("templates views src app public static client".split())
+_PRIVATE = re.compile(f"{_STRONG}|{_WEAK}", re.I)
+# These look like programs, and often hold what was in a table.
+_HOLDS_DATA = frozenset(".sql .ipynb .r".split())
+_LOOKS = frozenset(".css .scss .less .ico .svg .woff .woff2 .ttf .otf .eot .map .lock".split())
+# "Do not use salaries.md" releases nothing. Any "not" in the same thought counts, so in doubt a
+# senior does the step. Of the words of a person all are in small letters, and "\u00df" is "ss".
+_NO_LIMIT = re.compile(r"\b(?:no|not) (?:more|longer|less|fewer) than\b|\bnot only\b")
+_ALL_BUT = re.compile(
+    r"\b(?:everything|anything|all|alles|every|each)(?: \w+){0,2} (?:but|except|ausser|bis auf)\s*$"
+)
+_KEEPS_OUT = re.compile(
+    rf"{_BEGIN}(?:not|cannot|(?:do|does|did|must|should|ca|wo|need|is|are)n['\u2019]?t|never|"
+    r"neither|nor|without|except|avoid|ignore|leave|no|nothing|instead of|nicht\w*|kein\w*|nie|"
+    rf"niemals|weder|ohne|ausser|statt|lass\w*){_END}"
+)
+_KEPT_OUT = re.compile(
+    rf"\W*(?:out|aside|alone|away|weg|aussen vor|weglassen){_END}|"
+    rf"\W*(?:\w+\W+){{0,2}}?(?:not|never|nicht|nie|private|confidential|secret|privat|geheim|"
+    rf"vertraulich){_END}"
+)
+_KEEP_SO = re.compile(r"\W*(?:short|simple|brief|friendly|formal|clear|as it is|as is)")
+_THEN_NOT = re.compile(
+    r"[^.!?\n]*[.!?]\s+(?:please |bitte )?(?:do not|don['\u2019]?t|never|nicht|nie)[^.!?\n]*"
+    r"\b(?:it|them|that|this|file|sie|es|diese|datei)\b"
+)
+_WITHOUT_THAT = re.compile(r"^\W*(?:without|ohne)\b[^,]*,")
+
+
+def _is_left_out(before: str, after: str) -> bool:
+    """Whether a file is named so that it is not used."""
+    # A list belongs to the line above it, and the dot of "e.g." ends nothing.
+    before = re.sub(r"\s*\n\s*[-*\u2022]\s*", " ", before[-400:])
+    sentence = re.split(r"(?<!\b\w)[.!?](?:\s|$)|[;\n]", before)[-1]
+    if _ALL_BUT.search(sentence):
+        return True
+    # "Do not change the layout, but use a.md", "Without changing the meaning, shorten a.md".
+    same = _WITHOUT_THAT.sub("", re.split(r"\b(?:but|aber|sondern)\b", sentence)[-1])
+    if _KEEPS_OUT.search(_NO_LIMIT.sub(" ", same)):
+        return True
+    if re.search(r"\b(?:keep|halte|behalte)\b[^,]*$", same) and not _KEEP_SO.match(after):
+        return True
+    rest = re.split(r"[.!?](?:\s|$)|[,;\n]|\b(?:and|but|und|aber)\b", after[:100])[0]
+    return _KEPT_OUT.match(rest) is not None or _THEN_NOT.match(after[:300]) is not None
+
+
+# A clear no about a file, and nothing else. In doubt this is no refusal: a flyer "from orders.csv"
+# that is written without the orders helps nobody. Longer lists were tried, and each of them took
+# ordinary requests for a refusal: "sales.csv, do not show the legend", "a.py does not send mails".
+_USE = (
+    r"(?:use|using|used|read|reading|open|opening|opened|show|showing|shown|send|sending|sent|"
+    r"share|sharing|shared|include|including|included|quote|quoting|quoted|"
+    r"look(?:ing)? (?:at|into)|"
+    r"take|taking|taken|upload|uploading|uploaded|publish|published|print|"
+    r"printed|display|displayed|disclose|disclosed|reveal|revealed|copy|copied|pass on|seen|"
+    r"benutzen|benutze|benutzt|verwenden|verwende|verwendet|nutzen|nutze|nimm|nehmen|zeigen|zeige|"
+    r"gezeigt|lesen|lies|gelesen|senden|sende|gesendet|schicken|schicke)"
+)
+# Between the verb and the name: only what belongs to the name, and other names before it.
+_THE = (
+    r"(?:(?:the|my|our|any|anything|data|numbers|rows|values|file|table|from|in|of|die|der|das|"
+    r"den|daten|zahlen|aus|von|(?:[\w/.-]+\.\w{1,8},?)|and|or|nor|und|oder) )*"
+)
+_DO_NOT = (
+    r"(?:^|[,;:(\u2013-] ?|\b(?:please|and|but|also|just|bitte|und|aber) )"
+    r"(?:do not|don['\u2019]?t|never|you must not|you mustn['\u2019]?t|not) (?:ever |please )?"
+)
+_PRIVATELY = r"(?:private|confidential|secret|off limits|privat|geheim|vertraulich)"
+_MAC = r"(?:here|on (?:this|the|my) (?:mac|computer|laptop)|hier)"
+_MORE_NAMES = r"(?:(?:, ?| and | or |, and | und | oder )[\w/.-]+\.\w{1,8})*"
+_REFUSED_BEFORE = re.compile(
+    rf"{_DO_NOT}{_USE} {_THE}$|"
+    rf"\b(?:nobody|no one|niemand) (?:may|should|must|darf|soll) {_USE.replace('seen', 'see')} "
+    rf"{_THE}$|"
+    rf"\b(?:without|except|except for|instead of|rather than|apart from|aside from|neither|ohne|"
+    rf"ausser|statt)(?: {_USE})? {_THE}$|"
+    # "Exclude rows from sales.csv where the amount is 0" is work with that file.
+    r"\b(?:excluding|exclude|ignore|skip|omit|leave out) (?:(?:the|my|our|file|table) )*$|"
+    rf"\b(?:everything|anything|all) but {_THE}$|"
+    r"\btell (?:anyone|anybody|people) what is in $"
+)
+_REFUSED_AFTER = re.compile(
+    rf"{_MORE_NAMES}[ ,:]*(?:"
+    rf"(?:must|should|may|shall) (?:not|never) be {_USE}\b|(?:is|are) not to be {_USE}\b|"
+    rf"(?:must|should|may) (?:not|never) leave\b|"
+    rf"(?:(?:that|which) )?(?:is|are|stays?|ist|bleibt) (?:strictly |very |streng )?{_PRIVATELY}\b|"
+    rf"[(\u2013-]* ?{_PRIVATELY}(?=\s*(?:[.,;!?)]|$))|"
+    rf"(?:has to |must )?stays? {_MAC}\b|(?:is|are) (?:only |just )?for me\b|"
+    rf"(?:do not|don['\u2019]?t|never) {_USE}(?=\s*(?:[.,;!?)]|$))|"
+    rf"(?:darf |soll |bitte )(?:bitte )?nicht {_USE}\b|weg(?=\s*(?:[.,;!?)]|$)))"
+)
+_IT = r"(?:it|them|(?:the|this|that|these|those) (?:file|table|data)|sie|die (?:datei|tabelle))"
+# "Read orders.csv, but do not show it to anybody". "Do not change it" is no such thing.
+_REFUSED_LATER = re.compile(
+    # Right after the name. Further on, "do not include it" can mean a row or a logo.
+    rf"[ .,;:!()\u2013-]*(?:(?:please|and|but) )*"
+    rf"(?:do not|don['\u2019]?t|never) {_USE} (?:from )?{_IT}\b|"
+    rf"[^\n]{{0,120}}?(?:\bkeep {_IT} (?:{_PRIVATELY}|to yourself|{_MAC})\b|"
+    rf"\b{_IT} (?:is|stays|must stay|has to stay) (?:strictly |very )?(?:{_PRIVATELY}|{_MAC})\b)"
+)
+_KEEPS = re.compile(rf"\b(?:keep|leave|halte|lass) {_THE}$")
+_KEPT_HERE = re.compile(
+    rf"{_MORE_NAMES}[ ,]*(?:{_PRIVATELY}|to yourself|{_MAC}|hidden|out|aside|alone|away|weg)\b"
 )
 
 
-def _is_named(name: str, wish: str) -> bool:
-    """Whether the words of a wish name this file, by its name or as "the sales table"."""
+# Of a text. "Do not copy menu.md word for word" and "do not publish post.md yet" are wishes about
+# the work with it.
+_TEXT_BEFORE = re.compile(
+    rf"\b(?:nobody|no one|niemand) (?:may|should|must|darf|soll) "
+    rf"(?:see|read|sehen|lesen) {_THE}$"
+)
+_TEXT_AFTER = re.compile(
+    rf"[ ,:]*(?:(?:(?:that|which) )?(?:is|stays?|ist|bleibt) (?:strictly |very |streng )?"
+    rf"{_PRIVATELY}|must (?:not|never) leave)\b"
+)
+
+
+def _is_refused(before: str, after: str, *, text: bool = False, table: bool = False) -> bool:
+    """Whether the words around the name of a file clearly say that nobody may use or show it."""
+    before = re.sub(r"\s*\n\s*[-*\u2022]\s*", " ", before[-400:])
+    sentence = re.split(r"(?<!\b\w)[.!?](?:\s|$)|[;\n]", before)[-1].lstrip()
+    if _KEEPS.search(sentence) and _KEPT_HERE.match(after):
+        # "Leave package.json alone" means not to change it, "leave orders.csv alone" hands off.
+        if table or not re.match(rf"{_MORE_NAMES}[ ,]*alone\b", after):
+            return True
+    if text:
+        return bool(_TEXT_BEFORE.search(sentence) or _TEXT_AFTER.match(after[:120]))
+    return any((
+        _REFUSED_BEFORE.search(sentence), _REFUSED_AFTER.match(after[:120]),
+        _REFUSED_LATER.match(after[:200]),
+    ))  # fmt: skip
+
+
+def _sounds(name: str) -> bool:
+    """Whether the name of a file, or of a folder that it is in, sounds private."""
+    path = PurePosixPath(name)
+    kind, folders = path.suffix.lower(), [part.casefold() for part in path.parts[:-1]]
+    if kind == ".sql" and "migrations" in folders:
+        return False
+    if kind in {".html", ".htm"}:
+        # "templates/customers/list.html" is a page of a program, "private/app/a.html" is not.
+        folders = folders[: next((n for n, f in enumerate(folders) if f in _PAGES_IN), None)]
+    text = kind in _TEXTS | _TABLES | {".csv", ".tsv", ".doc", ".rtf", ".odt"}
+    if not text or path.stem.casefold() == "readme" or kind in {".html", ".htm"}:
+        folders = [part for part in folders if part not in _OF_CODE]
+    return any(_PRIVATE.search(part) for part in [path.name, *folders])
+
+
+def is_named(name: str, wish: str, *, refusals: bool = True) -> bool:
+    """Whether the words of a wish name this file, by its name or as "the sales table".
+
+    Without ``refusals`` it is an alarm: then "do not show salaries.md" names it all the same.
+    """
     path, words = PurePosixPath(name), wish.casefold()
     stem = re.escape(path.stem.casefold())
-    # "For our customers" does not name customers.csv, but "the customers table" does.
-    return (
-        re.search(
-            rf"(?<![\w.]){re.escape(path.name.casefold())}(?!\w)|"
-            rf"\b{stem}[ -](?:files?|tables?|lists?|data|spreadsheet|csv|json)\b|"
-            rf"\b(?:file|table|data|csv|json) {stem}\b",
-            words,
-        )
-        is not None
+    # "For our customers" does not name customers.csv, but "the customers table" does. "How we
+    # protect customer data" is about something else, so for what sounds private that is no name.
+    private = _sounds(name)
+    kinds = "files?|tables?|lists?|spreadsheet|csv|json" + ("" if private else "|data")
+    named = re.finditer(
+        rf"(?<![\w.]){re.escape(path.name.casefold())}(?!\w)|\b{stem}[ -](?:{kinds})\b|"
+        rf"\b(?:file|table|csv|json{'' if private else '|data'}) {stem}"
+        rf"(?:{re.escape(path.suffix.lower())})?(?!\w)",
+        words,
     )
+    if not private and is_code(name) and path.suffix.lower() not in _HOLDS_DATA:
+        return next(named, None) is not None  # "Do not use legacy.py": do not build on it.
+    text = not private and not _holds_rows(name)
+    table = path.suffix.lower() in _TABLES | {".csv", ".tsv"}
+    # One after the other, and only what the rules look at: a log can name a file a thousand times.
+    around = ((words[max(0, hit.start() - 400) : hit.start()], words[hit.end() : hit.end() + 300])
+              for hit in named)  # fmt: skip
+    # "Make a flyer. Do not use orders.csv" released that table.
+    return any(
+        not (refusals and _is_refused(before, after, text=text, table=table))
+        and not (private and _is_left_out(before, after))
+        for before, after in around
+    )
+
+
+def _holds_rows(name: str) -> bool:
+    """Whether it is neither a program nor a text nor a part of a page, by its name."""
+    kind = PurePosixPath(name).suffix.lower()
+    return kind in _HOLDS_DATA or not (is_code(name) or kind in _OF_A_PAGE | _TEXTS | {""})
+
+
+def is_refused(name: str, words: str) -> bool:
+    """Whether the person names this file, and only to say that nobody may use or show it."""
+    if PurePosixPath(name).stem.casefold() not in words.casefold():
+        return False  # Asked about every file of a project, and nearly all of them end here.
+    return is_named(name, words, refusals=False) and not is_named(name, words)
+
+
+_BUILD_FILES = frozenset(
+    "package.json package-lock.json pyproject.toml setup.cfg tox.ini pytest.ini tsconfig.json "
+    "pom.xml androidmanifest.xml strings.xml sitemap.xml "
+    "composer.json cargo.toml .agentos.json .pre-commit-config.yaml .prettierrc.json "
+    "mkdocs.yml application.yml application.yaml application.properties".split()
+)
+
+
+def says_how_it_is_built(name: str) -> bool:
+    """``pyproject.toml`` holds no data of anybody, other than ``customers.json``."""
+    known = PurePosixPath(name).name.casefold()
+    return known in _BUILD_FILES and (known.startswith("application.") or not _sounds(name))
+
+
+def texts_to_name(root: Path, wish: str) -> list[str]:
+    """Texts of the project whose names a free model may read. A name can be private in itself."""
+    return [
+        name
+        for name in project_files(root)
+        if PurePosixPath(name).suffix.lower() in _TEXTS and may_be_shown(name, wish)
+    ]
 
 
 def may_be_shown(name: str, wish: str) -> bool:
@@ -152,8 +369,41 @@ def may_be_shown(name: str, wish: str) -> bool:
 
     What sounds private, and tables, only if the wish names them.
     """
-    data = PurePosixPath(name).suffix.lower() in _DATA
-    return _is_named(name, wish) or not (data or _PRIVATE.search(name))
+    if is_named(name, wish):
+        return True
+    data = PurePosixPath(name).suffix.lower() in _DATA | _TABLES
+    # Whatever it is, the person says not to use it: "Do not use orders.dat".
+    return not (data or _sounds(name) or is_refused(name, wish))
+
+
+def sounds_private(name: str, wish: str) -> bool:
+    """Whether the name of a file sounds private and the person has not named it.
+
+    ``client.py`` is a program and holds nothing of a client.
+    """
+    kind = PurePosixPath(name).suffix.lower()
+    holds_nothing = (is_code(name) and kind not in _HOLDS_DATA) or kind in _LOOKS
+    holds_nothing = holds_nothing or says_how_it_is_built(name)
+    return not holds_nothing and _sounds(name) and not is_named(name, wish)
+
+
+def needs_a_word(name: str, words: str) -> bool:
+    """Whether what a page shows of this file stays here until the person names the file.
+
+    A page reads a table by itself, so its rows get out without anybody having named it.
+    """
+    if is_named(name, words):
+        return False
+    # Also "application.yml": no page needs it, and it can hold a password.
+    return PurePosixPath(name).suffix.lower() not in _OF_A_PAGE or sounds_private(name, words)
+
+
+def how_to_release(name: str, words: str) -> str:
+    """What the person can write so that a file may be shown."""
+    if PurePosixPath(name).name.casefold() in words.casefold():
+        end = "at the end of your request if it may be shown"
+        return f'your request seems to leave it out. Write "Use {name}." {end}'
+    return "name that file in your request if it may be shown"
 
 
 def fact_files(root: Path, *, wish: str = "", limit: int = 6) -> list[str]:
@@ -165,8 +415,8 @@ def fact_files(root: Path, *, wish: str = "", limit: int = 6) -> list[str]:
     for name in project_files(root):
         path = PurePosixPath(name)
         kind = path.suffix.lower()
-        named = kind in _DATA and _is_named(name, wish)
-        if _PRIVATE.search(name) and not _is_named(name, wish):
+        named = kind in _DATA and is_named(name, wish)
+        if _sounds(name) and not is_named(name, wish):
             continue  # Whoever needs it can be told its name.
         if _hidden(name) or not (kind in _TEXTS or named):
             continue
@@ -197,15 +447,23 @@ def text_of(root: Path, name: str) -> str | None:
         return None
 
 
-def facts_shown(root: Path, *, wish: str = "", limit: int = 6000) -> str:
-    """The text of the files that hold rules and facts, as far as there is room."""
-    parts, left = [], limit
+def facts_by_file(root: Path, *, wish: str = "", limit: int = 6000) -> dict[str, str]:
+    """The files that hold rules and facts, as far as there is room. With their own lines."""
+    found: dict[str, str] = {}
+    left = limit
     for name in fact_files(root, wish=wish):
-        text = (text_of(root, name) or "").strip()
-        if text and len(text) <= left:
-            parts.append(f"--- {name} ---\n{text}")
-            left -= len(text)
-    return "\n\n".join(parts)
+        text = text_of(root, name) or ""
+        size = len(text.strip())
+        if size and size <= left:
+            found[name] = text
+            left -= size
+    return found
+
+
+def facts_shown(root: Path, *, wish: str = "", limit: int = 6000) -> str:
+    """The text of these files, for whoever writes or checks something."""
+    found = facts_by_file(root, wish=wish, limit=limit)
+    return "\n\n".join(f"--- {name} ---\n{text.strip()}" for name, text in found.items())
 
 
 def facts_and_rest(root: Path, *, wish: str, limit: int = 9000) -> tuple[str, list[str]]:
@@ -215,7 +473,7 @@ def facts_and_rest(root: Path, *, wish: str, limit: int = 9000) -> tuple[str, li
     """
     parts, rest, left = [], [], limit
     found = fact_files(root, wish=wish, limit=200)
-    wanted = [n for n in found if _RULES.search(PurePosixPath(n).name) or _is_named(n, wish)]
+    wanted = [n for n in found if _RULES.search(PurePosixPath(n).name) or is_named(n, wish)]
     # A few others show the tone. What sounds private is left out of ``found`` and only named.
     others = [name for name in found if name not in wanted][:MAX_OTHERS]
     chosen = [name for name in found if name in wanted or name in others]

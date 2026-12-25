@@ -18,6 +18,11 @@ MEDIA_SUFFIXES = frozenset(
     ".mp4 .mov .m4v .m4a .mp3 .wav .aac .flac .ogg .webm .mkv .avi .gif .png .jpg .jpeg .webp "
     ".heic .tiff .psd .svgz .pdf".split()
 )
+# What a camera, a phone or a scanner makes, so that it can show a person or a paper.
+PHOTO_SUFFIXES = frozenset(
+    ".png .jpg .jpeg .jfif .gif .webp .avif .heic .heif .tiff .tif .bmp .psd .raw .dng .cr2 .cr3 "
+    ".nef .arw .orf .rw2 .pdf".split()
+)
 # Kinds that ``read_media`` knows. If it cannot read one of these, the file is broken.
 READABLE = frozenset(".mp4 .mov .m4v .m4a .wav .gif .png .jpg .jpeg".split())
 _BOXES = frozenset({b"moov", b"trak", b"mdia"})

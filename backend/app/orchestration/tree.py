@@ -21,11 +21,13 @@ from app.orchestration.outcome import (
     RULES,
     Outcome,
     Program,
+    forgotten_times,
     is_code,
     is_media,
     script_of,
     sound_condition,
     sound_program,
+    that_fit,
     with_room,
 )
 from app.orchestration.parts import Part, sound_parts
@@ -260,9 +262,15 @@ def _with_scripts(parts: list[object], programs: list[Program]) -> list[object]:
     return whole
 
 
-def readable_plan(plan: str) -> str:
-    """The plan as a person reads it: no job descriptions and no JSON."""
+def readable_plan(plan: str, wish: str = "") -> str:
+    """The plan as a person reads it: no job descriptions and no JSON.
+
+    With ``wish`` it also names what AgentOS measures because the person said it and the plan did
+    not. Else a length would be checked that nobody has seen on the screen.
+    """
     span, tree = _span(plan), read_tree(plan)
+    if tree is not None and wish:
+        _add_forgotten(tree, wish)
     if span is None:
         return plan
     _raw, start, end = span
@@ -312,10 +320,41 @@ def plan_before(db: Session, task: Task) -> str | None:
     return None
 
 
+def _add_forgotten(tree: Tree, wish: str) -> None:
+    files = [name for part in tree.parts for name in part.files]
+    more = forgotten_times(wish, files, tree.outcome.conditions)
+    tree.outcome.conditions = [*tree.outcome.conditions, *more]
+    settle_lengths(tree)
+
+
+NOT_MEASURED = "Not measured: "
+
+
+def settle_lengths(tree: Tree, left: list[tuple[str, str]] | None = None) -> None:
+    """Say which lengths are not measured, instead of measuring them at the wrong text.
+
+    It stands in front, for the senior and in the record. No free model is asked about it: it would
+    say no to a text of 100 words because of the 40 for a post.
+    """
+    tree.outcome.conditions, odd = that_fit(tree.outcome.conditions)
+    notes = [
+        (item.file, f"'{(item.because or str(item))[:200]}' does not fit the other lengths")
+        for item in odd
+    ]
+    notes += [(file, f"'{said[:200]}' is about something else") for file, said in left or []]
+    known = {item.ask for item in tree.questions}
+    asks = [(file, f"{NOT_MEASURED}{said} in the request") for file, said in dict.fromkeys(notes)]
+    fresh = [Question(file=file, ask=ask) for file, ask in asks if ask not in known]
+    notes_there = [item for item in tree.questions if item.ask.startswith(NOT_MEASURED)]
+    others = [item for item in tree.questions if item not in notes_there]
+    tree.questions = [*notes_there, *fresh, *others[:MAX_QUESTIONS]]
+
+
 def tree_of(db: Session, task: Task) -> Tree | None:
     """The tree for ``task``: from its lead, or what a free model read out of the request."""
     plan = plan_before(db, task)
     if plan is not None and (tree := read_tree(plan)) is not None:
+        _add_forgotten(tree, task.description.rpartition("\nObjective:")[2])
         return tree
     row = (
         db.query(Artifact)

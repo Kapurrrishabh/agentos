@@ -210,8 +210,9 @@ class GuidedWork:
             if self._installed(name):
                 until = pool.unavailable_until(name)
                 shown = name.split(":", 1)[-1].rsplit("/", 1)[-1] if is_api_senior(name) else name
-                again = f" (again {until.astimezone():%d %b %H:%M})" if until else ""
-                mark, style = ("○", "yellow") if until else ("●", "green")
+                again = " (sign in)" if pool.signed_out(name) else ""
+                again = again or (f" (again {until.astimezone():%d %b %H:%M})" if until else "")
+                mark, style = ("○", "yellow") if again else ("●", "green")
                 seniors.append((mark, style, shown + again))
         models = InferenceModelRegistry(self.db).list_models()
         free = [model for model in models if model.cost_classification in FREE_COSTS]
@@ -368,6 +369,8 @@ class GuidedWork:
         if self._seen_change[0] != seen:  # After a review it is still on the screen.
             self._seen_change = (seen, self._show_change(change))
         whole = self._seen_change[1]
+        self._say_quality(change)
+        self._say_doubts(change.task_id)
         if change.status == "CHECKS_FAILED":
             return self._after_failed_checks(change)
         place, names = self._show_results(change)
@@ -399,6 +402,7 @@ class GuidedWork:
                 for number, choice in enumerate(choices)
                 if choice.value == value
             )
+            checks += self._found_wrong(change)
             answer = choose(f"{checks}. What should happen with this change?", choices,
                             selected=harmless)  # fmt: skip
             self.db.refresh(change)
@@ -617,8 +621,15 @@ class GuidedWork:
             self._say("Nothing was started. Up brings your text back.")
         return answer == "go"
 
-    def _say_files_wait(self) -> None:
-        names = ", ".join(f"/diff {short_id(change.id)}" for change in self._open_changes())
+    def _say_files_wait(self, exc: Exception) -> None:
+        """Whoever holds the files may wait for a decision, or be a step that has not even run."""
+        found = getattr(exc.__cause__, "conflicts", None) or []
+        holders = {str(item.get("existing_task_id")) for item in found}
+        waiting = [change for change in self._open_changes() if change.task_id in holders]
+        if not waiting:
+            self._error(str(exc))
+            return
+        names = ", ".join(f"/diff {short_id(change.id)}" for change in waiting)
         self._error("These files belong to a change that still waits for your decision.")
         self._say(f"Decide about it first: {names or '/diff'}. Then /run goes on here.")
 

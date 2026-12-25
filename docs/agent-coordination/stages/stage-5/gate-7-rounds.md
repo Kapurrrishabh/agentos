@@ -124,4 +124,53 @@ These are single runs. Whether the texts are good is for the owner to judge.
 
 Run `g28a`, 24 December 2026, 01:12, wheel `22d95d5056c6cb52`, source fingerprint `bd4c8cea6cacc653`: 2,580 passed, 2 skipped, 0 failed against the installed wheel; clean installation, upgrade, `ruff`, `pip check` and `pip-audit` without findings. Installed on the owner's Mac. The last two repairs after the final looks of the reviewers were three lines with tests.
 
+## Phase 12: one session or two (24 December, 10:55)
+
+The recorded plan and review messages of `w3-c-2`, `m1-c-6` and `d1-c-7` were sent again three times each, with the lean settings of Codex. The review went once into the session of the plan and once into a session of its own. Quota units: new input 1, cached input 0.1, output 5.
+
+| Project | Review in | New input | Cached | Output | Quota units, mean | Result |
+|---|---|---:|---:|---:|---:|---|
+| Text in two languages | a session of its own | 2,034 | 2,176 | 517 | 4,835 | 6 of 6 in all three |
+| Text in two languages | the session of the plan | 1,972 | 4,146 | 460 | 4,685 | 6 of 6 once, 5 of 6 twice |
+| Launch package | a session of its own | 3,268 | 2,176 | 1,052 | 8,746 | 10 of 10 twice, 9 of 10 once |
+| Launch package | the session of the plan | 3,385 | 4,441 | 803 | 7,846 | 10 of 10, but once five missing files stayed |
+| Sales report | a session of its own | 8,341 | 2,176 | 1,824 | 17,679 | 7 of 7 in all three |
+| Sales report | the session of the plan | 8,222 | 4,054 | 431 | 10,782 | 7 of 7 in all three, once without a usable answer |
+
+New input is the same within 300 tokens. The large difference for the sales report comes from the output: twice, the senior rebuilt the chart with a scale and a grid. Decision: two sessions stay.
+
+## Phase 12: real runs with the new version (24 December, 11:25 to 11:52)
+
+| Project | Runs | Before, billed | Now, billed | Change | Change without cache | Hidden checks |
+|---|---:|---:|---:|---:|---:|---|
+| Text in two languages | 4 | 16,208 | 8,866 | −45% | −27% | 6 of 6 in all four |
+| LinkedIn post | 3 | 3,854 | 2,921 | −24% | −28% | AgentOS's own checks, three times |
+| Launch package, six files | 3 | 19,908 | 14,742 | −26% | −6% | 10, 10 and 9 of 10 |
+| Sales report with chart | 2 | 21,810 | 16,182 | −26% | −12% | 7 of 7 twice |
+| Code: export for `notes` | 2 | 18,808 | 26,056 | +39% | −17% | 12 of 12 twice |
+| **All five together** | 14 | 80,588 | 68,767 | **−15%** | **−16%** | |
+
+Runs: `w3-r-1` to `-3`, `w3-t-1`, `w1-r-1` to `-3`, `m1-t-1` to `-3`, `d1-u-1`, `d1-v-1`, `n3-p-1`, `n3-v-1`. The versions between them differ in repairs that these runs led to. `m1-r-1` to `-3` are not counted: there, all checking models were at their limit, and the senior wrote everything anew (F-305). In `d1-u-1`, seven false doubts stood under a right report; in `n3-v-1`, the tests were offered although the main part was missing. Both are repaired.
+
+Check of the package: run `g12c`, 24 December, 12:01, wheel `4fc0a01c7e478632`, source `c16cd7b4495e47f3`: 2,706 passed, 2 skipped, 0 failed; clean installation, upgrade, `ruff`, `pip check` and `pip-audit` without findings. Installed on the owner's Mac.
+
 Solution of `docs/BLIND_COMPARISON.md`: with free models are 1 B, 2 A and 3 B; the senior alone wrote 1 A, 2 B and 3 A.
+
+## AgentOS 2.0, phase 2: lessons (24 December, 15:40 to 16:42)
+
+One project (`w1`), two tasks that taught (a post, a launch package), then the same new task `t2` (a plan and three texts for freelancers) with and without lessons, taking turns. Runs `t2-a-on1` to `-3`, `t2-a-off1` to `-3` (teaching runs in `w1-l-4`), `t2-b-on1`, `t2-b-off1` (newer version, `w1-l-5`). Not counted: `t2-b-on2`, `t2-b-off2`, where no free model had quota left, and `t2-c-on1`, which was stopped for the same reason.
+
+| Run | Quota as billed | Without cache | Files changed by the senior | Exaggerating words per 100, draft and finished | Hidden checks |
+|---|---:|---:|---:|---:|---|
+| `t2-a-on1` | 20,833 | 22,907 | 3 of 4 | 1.5, 0.6 | 10 of 10 |
+| `t2-a-on2` | 18,531 | 20,605 | 3 of 4 | 1.9, 0.0 | 10 of 10 |
+| `t2-a-on3` | 21,884 | 23,958 | 4 of 4 | 1.1, 0.5 | 10 of 10 |
+| `t2-b-on1` | 16,064 | 22,400 | 4 of 4 | 1.2, 0.0 | 10 of 10 |
+| `t2-a-off1` | 18,265 | 20,339 | 2 of 4 | 2.4, 1.9 | 10 of 10 |
+| `t2-a-off2` | 17,348 | 23,684 | 4 of 4 | 3.2, 0.0 | 10 of 10 |
+| `t2-a-off3` | 13,765 | 23,211 | 3 of 4 | 2.7, 1.4 | 10 of 10 |
+| `t2-b-off1` | 20,002 | 22,076 | 3 of 4 | 2.1, 1.0 | 10 of 10 |
+
+Drafts alone, without a senior, and the reasons for the design: `docs/AGENTOS_LEARNING_MEMORY.md`. Tools: `~/agentos-live/bench/` (`next.sh`, `take.sh`, `fork.sh`, `arms.sh`, `chain.sh`), `~/agentos-live/tools/improvement/arms.py`, hidden checks `general/t2.py`.
+
+Check of the package: run `g13b`, 24 December, wheel `e18841fe8c3c925e`, source `3a1f052a2e3af1a3`: 2,828 passed, 2 skipped, 0 failed; clean installation, upgrade, `ruff`, `pip check` and `pip-audit` without findings. The first run (`g13a`) had two failures outside the product: the generated list of commands was old, and a stand-in in a test lacked a method.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,7 +33,9 @@ class SharedDevToolService:
         *,
         policy_config: FilePolicyConfig | None = None,
         redactor: SecretRedactor | None = None,
+        stays: Callable[[str], bool] | None = None,
     ) -> None:
+        self.stays = stays  # Files that a free model may not see, by their name.
         self.project_root = Path(project_root).resolve()
         self.policy_config = policy_config or FilePolicyConfig()
         self.file_policy = SafeFilePolicy()
@@ -52,8 +55,10 @@ class SharedDevToolService:
         target = self._safe_path(path, FileOperation.READ)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {path}")
-        if path not in ShownFiles(self.project_root):
-            raise PermissionError("Access denied (GIT_IGNORED): Git does not list this file.")
+        if path not in ShownFiles(self.project_root, but=self.stays):
+            raise PermissionError(
+                "Access denied (GIT_IGNORED): Git does not list this file, or it is private."
+            )
         if target.stat().st_size > MAX_FILE_BYTES:
             raise ValueError("The file is too large to read. Search for a part of it instead.")
         content = self.redactor.redact_text(target.read_text(encoding="utf-8", errors="replace"))
@@ -77,7 +82,7 @@ class SharedDevToolService:
         allowed = self.file_policy.filter_list_entries(
             self.project_root, raw_candidates, self.policy_config
         )
-        shown = ShownFiles(self.project_root)
+        shown = ShownFiles(self.project_root, but=self.stays)
         entries: list[str] = []
         for decision in allowed:
             if not decision.allowed or not decision.relative_path:
@@ -94,7 +99,7 @@ class SharedDevToolService:
         q_low = query.lower()
         if not q_low.strip():
             raise ValueError("Nothing to search for.")
-        shown = ShownFiles(self.project_root)
+        shown = ShownFiles(self.project_root, but=self.stays)
         for rel in self._files():
             if rel not in shown:
                 continue  # A link to a file that Git ignores.

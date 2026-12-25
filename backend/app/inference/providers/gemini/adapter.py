@@ -255,7 +255,7 @@ class GeminiInferenceProvider(InferenceProvider):
         )
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         client = self._ensure_client()
         contents, config = self._build_contents_and_config(request)
         started = time.monotonic()
@@ -311,7 +311,7 @@ class GeminiInferenceProvider(InferenceProvider):
         )
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamChunk]:
-        request = await self._gate_tool_definitions(request)
+        request = await self._checked(request)
         client = self._ensure_client()
         contents, config = self._build_contents_and_config(request)
         try:

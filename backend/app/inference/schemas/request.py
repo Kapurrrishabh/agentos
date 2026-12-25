@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.pictures import Picture
 from app.inference.schemas.capability import (
     BudgetPolicy,
     PrivacyPolicy,
@@ -25,6 +26,8 @@ class ChatMessage(BaseModel):
     content: str
     name: str | None = None
     tool_call_id: str | None = None
+    # Only for the providers in ``SEES_PICTURES``. All others refuse the whole request.
+    pictures: list[Picture] = Field(default_factory=list, repr=False, exclude=True)
 
 
 class ToolDefinition(BaseModel):
@@ -70,6 +73,9 @@ class RoutingRequirement(BaseModel):
 
     task_id: str | None = None
     parent_task_id: str | None = None
+    # Whose texts are sent, if that is not to be counted under this task: an API model at senior
+    # level is counted as a senior already.
+    texts_of: str | None = None
     task_type: str = "general_reasoning"
     # Models to leave out as long as another one can do it, such as the author of a text that is
     # to be judged, or those that write another draft of it.

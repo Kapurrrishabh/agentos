@@ -20,6 +20,7 @@ class ExecutionCategory(StrEnum):
     HOSTED_INFERENCE = "hosted_inference"
     CODING_AGENT = "coding_agent"
     BROWSER_SEARCH = "browser_search"
+    PAGE_BROWSER = "page_browser"  # A real browser for one page. It needs as much as a model.
     LIGHT_TOOL = "light_tool"
 
 
@@ -197,6 +198,7 @@ class AdaptiveResourceManager:
             ExecutionCategory.LOCAL_OLLAMA: self.limits.max_local_ollama_workers,
             ExecutionCategory.HOSTED_INFERENCE: self.limits.max_hosted_inference_workers,
             ExecutionCategory.BROWSER_SEARCH: self.limits.max_browser_search_workers,
+            ExecutionCategory.PAGE_BROWSER: 1,
             ExecutionCategory.LIGHT_TOOL: self.limits.max_light_tools,
         }[category]
         if under_pressure and category in {
@@ -361,6 +363,18 @@ class AdaptiveResourceManager:
                 ),
                 backpressure=True,
                 unload_ollama_models=list(self._loaded_ollama),
+            )
+
+        # On a Mac with 8 GB there is room for a local model or a browser, not for both.
+        heavy = {
+            ExecutionCategory.PAGE_BROWSER: ExecutionCategory.LOCAL_OLLAMA,
+            ExecutionCategory.LOCAL_OLLAMA: ExecutionCategory.PAGE_BROWSER,
+        }
+        if (other := heavy.get(category)) is not None and self._active_cat.get(other.value, 0):
+            return AdmissionDecision(
+                admitted=False,
+                reason=f"Category '{other.value}' is active and needs the memory.",
+                backpressure=True,
             )
 
         cat_limit = self._category_limit(category, pressure)

@@ -18,7 +18,7 @@ from app.database.session import (
 from app.paths import AppPaths, resolve_app_paths
 
 # Must equal the newest file in alembic/versions; a test checks it.
-SCHEMA_REVISION = "e2b7a9c4d815"
+SCHEMA_REVISION = "f3c8a1d5b926"
 
 
 class DatabaseUpgradeError(RuntimeError):

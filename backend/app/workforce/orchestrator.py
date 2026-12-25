@@ -105,7 +105,7 @@ def _select_workflow_id(objective: str, root: Path | None = None) -> str:
         if not intent.changes_code and intent.kind is ObjectiveKind.SECURITY:
             return "general_review"
         if intent.changes_code:
-            return "small_task" if is_small(objective) else "general_task"
+            return "small_task" if is_small(objective, root) else "general_task"
     if intent.kind is ObjectiveKind.SECURITY:
         return "security_remediation" if intent.changes_code else "security_review"
     return _WORKFLOW_BY_KIND[intent.kind]
@@ -245,7 +245,7 @@ class ChiefOrchestrator:
         allowed = {named} if named is not None else set(installed)
         register_installed_agents(self.db, allowed)
         if named is not None:
-            SeniorPool(self.db).mark_working(named)  # The person knows better.
+            SeniorPool(self.db).mark_working(named, "you asked for it again")
         return CodingAgentRouter(self.db).route(
             task,
             requirement=CodingTaskRequirement(

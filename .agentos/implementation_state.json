@@ -89,5 +89,21 @@
   "onboarding_report": "PROVIDER_ONBOARDING_ACCEPTANCE.md",
   "tooling_report": "UNIVERSAL_TOOLING_ACCEPTANCE.md",
   "workspace_report": "AGENTOS_NATIVE_WORKSPACE_ACCEPTANCE.md",
-  "last_checkpoint_timestamp": "2026-12-20T15:44:00Z"
+  "last_checkpoint_timestamp": "2026-12-20T15:44:00Z",
+  "agentos_2_0": {
+    "as_of": "2026-12-25T06:35+05:30",
+    "installed": "ac09cc8b05010118",
+    "full_check": "g21a: 4287 passed, 2 skipped, 0 failed",
+    "phases": {
+      "0": "done",
+      "1": "built, comparison with three runs open",
+      "2": "built",
+      "3": "built",
+      "4": "built, several_results off",
+      "5": "built, picture quality with a real model open",
+      "6": "form and register"
+    },
+    "authoritative": "docs/agent-coordination/PROJECT_STATE.md",
+    "next": "docs/WHO_MAY_READ_A_FILE.md (F-379)"
+  }
 }

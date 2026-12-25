@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-EXPECTED_HEAD = "e2b7a9c4d815"
+EXPECTED_HEAD = "f3c8a1d5b926"
 
 
 def _write_temp_alembic_ini(tmp_path: Path, default_db: Path) -> Path:

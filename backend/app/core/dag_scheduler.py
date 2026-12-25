@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
+from app.core.alone import move, set_status
+from app.core.dependents import blocked_by, settle_dependents
 from app.core.liveness import process_token
 from app.core.process_manager import ProviderProcessManager
 from app.core.task_state import TRANSITIONS, transition_task
@@ -38,8 +40,18 @@ OBJECTIVE_ROLE = "objective"
 STATUS_POLL_SECONDS = 0.5
 
 
-def _why_no_retry(task: Task) -> str:
+def _cause_in_words(task: Task, cause: Task) -> str:
+    """Why a step waits, and the command that helps."""
+    if cause.status == TaskStatus.CANCELLED.value:
+        return f"{task.error_message}. Have it planned another way: `agentos tasks replan " \
+            f"{cause.id[:8]}`"
+    return f"{task.error_message}. Try that step again: `agentos tasks retry {cause.id[:8]}`"
+
+
+def _why_no_retry(task: Task, cause: Task | None = None) -> str:
     """Only failed and paused tasks start over. Say what to do with any other one."""
+    if cause is not None:
+        return f"Task cannot be retried from {task.status}. {_cause_in_words(task, cause)}"
     reasons = {
         TaskStatus.VERIFYING.value: "Its change waits for your decision. See it with "
         "`agentos integration proposals`",
@@ -239,24 +251,26 @@ class DAGScheduler:
         self.db.refresh(checkpoint)
         return checkpoint
 
-    def pause(self, task_id: str) -> Task:
-        task = self.db.get(Task, task_id)
+    def _as_it_is(self, task_id: str) -> Task:
+        """The step as it is now. A window that was open for long remembers something else."""
+        self.db.commit()
+        task = self.db.get(Task, task_id, populate_existing=True)
         if task is None:
             raise ValueError("Task not found")
+        return task
+
+    def pause(self, task_id: str) -> Task:
+        task = self._as_it_is(task_id)
         if task.status not in {TaskStatus.RUNNING.value, TaskStatus.BLOCKED.value}:
             raise ValueError(f"Task cannot be paused from {task.status}")
-        transition_task(task.status, TaskStatus.PAUSED)
-        task.status = TaskStatus.PAUSED.value
-        self.db.commit()
+        move(self.db, task, TaskStatus.PAUSED)
         self._stop_execution(task_id, TaskStatus.PAUSED)
         self.checkpoint(task, "paused", {"paused_at": datetime.now(UTC).isoformat()})
         self.db.refresh(task)
         return task
 
     def cancel(self, task_id: str) -> Task:
-        task = self.db.get(Task, task_id)
-        if task is None:
-            raise ValueError("Task not found")
+        task = self._as_it_is(task_id)
         if task.status == TaskStatus.COMPLETED.value:
             raise ValueError("Completed task cannot be cancelled")
         changes = self.db.query(IntegrationProposal).filter_by(task_id=task.id)
@@ -274,11 +288,11 @@ class DAGScheduler:
                 TaskStatus.STARTING.value,
             }:
                 raise
-        task.status = TaskStatus.CANCELLED.value
-        self.db.commit()
+        set_status(self.db, task, TaskStatus.CANCELLED.value, seen=task.status)
         self._stop_execution(task_id, TaskStatus.CANCELLED)
         self._give_up_change(task)
         self.checkpoint(task, "cancelled", {"cancelled_at": datetime.now(UTC).isoformat()})
+        settle_dependents(self.db, task.project_id)
         self.db.refresh(task)
         return task
 
@@ -295,36 +309,34 @@ class DAGScheduler:
             FileOwnershipManager(self.db).release_workspace(task.workspace_id, actor_id="agentos")
 
     def resume(self, task_id: str) -> Task:
-        task = self.db.get(Task, task_id)
-        if task is None:
-            raise ValueError("Task not found")
+        task = self._as_it_is(task_id)
         if task.status != TaskStatus.PAUSED.value:
-            raise ValueError(f"Task cannot be resumed from {task.status}")
-        target = TaskStatus.READY if self._dependencies_complete(task) else TaskStatus.BLOCKED
-        transition_task(task.status, target)
-        task.status = target.value
-        self.db.commit()
+            cause = blocked_by(self.db, task)
+            why = f". {_cause_in_words(task, cause)}" if cause is not None else ""
+            raise ValueError(f"Task cannot be resumed from {task.status}{why}")
+        ready = self._dependencies_complete(task)
+        move(self.db, task, TaskStatus.READY if ready else TaskStatus.BLOCKED)
         self.checkpoint(task, "resumed", {"resumed_at": datetime.now(UTC).isoformat()})
         self.db.refresh(task)
         return task
 
     def retry(self, task_id: str) -> Task:
-        task = self.db.get(Task, task_id)
-        if task is None:
-            raise ValueError("Task not found")
+        task = self._as_it_is(task_id)
         if task.status not in {
             TaskStatus.FAILED.value,
             TaskStatus.PAUSED.value,
         }:
-            raise ValueError(_why_no_retry(task))
-        task.retry_count += 1
-        task.error_message = None
-        transition_task(task.status, TaskStatus.RETRY_PENDING)
-        task.status = TaskStatus.RETRY_PENDING.value
-        transition_task(task.status, TaskStatus.QUEUED)
-        task.status = TaskStatus.QUEUED.value
-        self.db.commit()
+            raise ValueError(_why_no_retry(task, blocked_by(self.db, task)))
+        move(
+            self.db,
+            task,
+            TaskStatus.RETRY_PENDING,
+            TaskStatus.QUEUED,
+            retry_count=task.retry_count + 1,
+            error_message=None,
+        )
         self.checkpoint(task, "retry", {"retry_count": task.retry_count})
+        settle_dependents(self.db, task.project_id)
         self.db.refresh(task)
         return task
 
@@ -493,6 +505,7 @@ class DAGScheduler:
                 pending[execution] = task.id
 
             if not pending:
+                settle_dependents(self.db, project_id)
                 if not self.get_ready_tasks(project_id):
                     break
                 await asyncio.sleep(0)

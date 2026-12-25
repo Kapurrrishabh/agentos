@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.core.alone import alone
 from app.core.dag_scheduler import OBJECTIVE_ROLE, DAGScheduler
 from app.core.task_state import transition_task
 from app.database.models import Task, TaskDependency, TaskStatus
@@ -92,6 +93,14 @@ _LOOK = WorkflowStepSpec(
     ),
     role=WorkforceRole.GENERAL_INFERENCE_WORKER,
 )
+_PLAN = WorkflowStepSpec(
+    step_id="plan",
+    name="Plan",
+    description="Decide what the result is, its parts, and what done means.",
+    role=WorkforceRole.SENIOR_ARCHITECT,
+    required_capabilities=["read", "reasoning"],
+    depends_on=["look"],
+)
 _MAKE = WorkflowStepSpec(
     step_id="make",
     name="Make It",
@@ -113,14 +122,7 @@ def general_workflows() -> list[WorkflowTemplate]:
             plan_summary="A senior leads, free models make the parts, the senior judges.",
             steps=[
                 _LOOK,
-                WorkflowStepSpec(
-                    step_id="plan",
-                    name="Plan",
-                    description="Decide what the result is, its parts, and what done means.",
-                    role=WorkforceRole.SENIOR_ARCHITECT,
-                    required_capabilities=["read", "reasoning"],
-                    depends_on=["look"],
-                ),
+                _PLAN,
                 _MAKE.model_copy(update={"depends_on": ["plan"]}),
             ],
             approval_points=["integration_apply"],
@@ -572,6 +574,61 @@ CHANGING_ROLES = frozenset(
 )
 # For work of any kind. The others are for program code.
 GENERAL_WORKFLOWS = frozenset({"general_task", "small_task", "general_question", "general_review"})
+
+
+def plan_first(db: Session, look: Task) -> Task | None:
+    """Put a plan of a senior between ``look`` and the making. Returns the new step.
+
+    The request looked like one short text, and whoever read it found more than one result. One
+    plan too many costs a little quota. One too few loses a result, and nobody notices (F-350).
+    """
+    if look.parent_task_id is None:
+        return None
+    objective = look.description.rpartition("\nObjective:")[2].strip()
+    with alone(db):  # Another window could begin with the making right now.
+        steps = (
+            db.query(Task)
+            .filter(Task.parent_task_id == look.parent_task_id)
+            .populate_existing()
+            .all()
+        )
+        make = next((s for s in steps if s.role_required == WorkforceRole.MAKER.value), None)
+        planned = any(s.role_required == WorkforceRole.SENIOR_ARCHITECT.value for s in steps)
+        waiting = {TaskStatus.PLANNED.value, TaskStatus.READY.value}
+        if make is None or planned or make.status not in waiting:
+            return None
+        plan = Task(
+            project_id=look.project_id,
+            parent_task_id=look.parent_task_id,
+            name=f"[general_task:{_PLAN.step_id}] {_PLAN.name}",
+            description=f"{_PLAN.description}\nObjective: {objective}",
+            role_required=_PLAN.role.value,
+            status=TaskStatus.PLANNED.value,
+            acceptance_criteria=[],
+        )
+        db.add(plan)
+        db.flush()
+        contract = make_contract(
+            role=plan.role_required,
+            text=f"{plan.name}\n{plan.description}",
+            complexity=_PLAN.complexity,
+            capabilities=_PLAN.required_capabilities,
+            about_code=mentions_code(objective),
+        )
+        store_contract(db, plan, allocate_plane(contract))
+        for row in db.query(TaskDependency).filter_by(
+            task_id=make.id, depends_on_task_id=look.id
+        ):
+            row.depends_on_task_id = plan.id
+        db.add(
+            TaskDependency(
+                task_id=plan.id, depends_on_task_id=look.id, dependency_type="workflow_step"
+            )
+        )
+        if make.status == TaskStatus.READY.value:
+            transition_task(make.status, TaskStatus.PLANNED)
+            make.status = TaskStatus.PLANNED.value
+    return plan
 
 
 class WorkflowEngine:

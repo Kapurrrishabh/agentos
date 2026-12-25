@@ -13,6 +13,7 @@ the audit log are the same for each:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -114,10 +115,11 @@ def project_broker(
     project: Project,
     resources: AdaptiveResourceManager | None = None,
     root: Path | None = None,
+    stays: Callable[[str], bool] | None = None,
 ) -> ToolBroker:
     """The one place that decides which tools exist for the workers of ``project``."""
     registry = ToolRegistry()
-    register_reading_tools(registry, SharedDevToolService(root or project.root_path))
+    register_reading_tools(registry, SharedDevToolService(root or project.root_path, stays=stays))
     _register_graph_tools(registry, project)
     return ToolBroker(
         registry,

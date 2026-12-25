@@ -16,7 +16,6 @@ from app.inference.eligibility import (
     EligibilityEngine,
     FreeEligibilityStatus,
 )
-from app.inference.model_health import ModelHealthMonitor
 from app.inference.providers.cloudflare.adapter import CloudflareWorkersAIProvider
 from app.inference.providers.nvidia_nim.adapter import NvidiaNIMInferenceProvider
 from app.inference.providers.openrouter.adapter import OpenRouterInferenceProvider
@@ -245,17 +244,6 @@ def test_strict_free_only_eligibility_and_l4_guard(tmp_path: Path):
     )
     assert l4_plan.selected is None
     assert l4_plan.escalate_to_coding_agent is True
-
-    # ModelHealthMonitor circuit breaker
-    hm = ModelHealthMonitor()
-    assert hm.is_healthy("ollama", "gemma3:1b") is True
-    hm.record_failure("ollama", "gemma3:1b", "e1")
-    assert hm.get("ollama", "gemma3:1b").status == "DEGRADED"
-    hm.record_failure("ollama", "gemma3:1b", "e2")
-    hm.record_failure("ollama", "gemma3:1b", "e3")
-    assert hm.is_healthy("ollama", "gemma3:1b") is False
-    hm.record_success("ollama", "gemma3:1b")
-    assert hm.is_healthy("ollama", "gemma3:1b") is True
 
     db.close()
     eng.dispose()

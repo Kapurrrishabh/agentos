@@ -834,7 +834,7 @@ def display_native_privilege_warning() -> None:
 def _ask_about_program(approval: VerificationCommandApproval) -> bool:
     """Yes, no, or first a look at the script. Nothing but a clear yes starts it."""
     from app.orchestration.outcome import script_of
-    from app.services.outcomes import shown_with
+    from app.services.outcomes import changed_since_commit, shown_with
     from app.tui.menu import Choice, choose
 
     folder = Path(approval.canonical_working_dir)
@@ -843,9 +843,13 @@ def _ask_about_program(approval: VerificationCommandApproval) -> bool:
     except ValueError:
         script = None
     files = shown_with(folder, script) if script and _is_plain_file(folder, script) else []
+    since = [str(item) for item in approval.scopes_json or [] if "changed-since-" in str(item)]
+    if since:  # Tests run whatever was changed, so that is what has to be seen.
+        files = changed_since_commit(folder, since[0].removeprefix("changed-since-"))
     choices = [Choice("no", "No"), Choice("yes", "Yes, run it")]
     if files:
-        choices.append(Choice("show", f"Show {' and '.join(files[:3])} first"))
+        more = f" and {len(files) - 3} more" if len(files) > 3 else ""
+        choices.append(Choice("show", f"Show {' and '.join(files[:3])}{more} first"))
     while True:
         answer = choose("May this program run?", choices)
         if answer != "show" or not files:

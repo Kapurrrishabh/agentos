@@ -75,6 +75,9 @@ def _delta(event: ProviderEvent) -> str:
     return said if isinstance(said, str) else ""
 
 
+_FOR_AGENTOS = re.compile(r"\W*(?:EDITS|TREE|PARTS)\W*:\W*$")
+
+
 class RunProgress:
     """What happens now, on a terminal redrawn in place; plain lines anywhere else."""
 
@@ -136,12 +139,19 @@ class RunProgress:
         self._lines: deque[str] = deque(maxlen=_KEPT_LINES)
         self._unfinished = ""
         self._in_key = False
+        self._for_agentos = False
 
     def _hear(self, piece: str) -> None:
         """Keep the last lines. The text of a private key is dropped as soon as it begins."""
         *lines, self._unfinished = (self._unfinished + piece).split("\n")
         for line in lines:
-            if "-----BEGIN" in line and "PRIVATE KEY" in line:
+            if _FOR_AGENTOS.match(line) and not self._in_key and not self._for_agentos:
+                # What follows is code for a program. The files are shown when it is done.
+                self._for_agentos = True
+                self._lines.append("Writes it down for AgentOS ...")
+            elif self._for_agentos:
+                continue
+            elif "-----BEGIN" in line and "PRIVATE KEY" in line:
                 self._in_key = True
                 self._lines.append(REDACTED_MARKER)
             elif not self._in_key:
@@ -152,7 +162,7 @@ class RunProgress:
 
     def _answer_rows(self, width: int) -> list[str]:
         # A secret can arrive in pieces. The last word is shown when it is complete.
-        begun = "" if self._in_key else re.sub(r"\S+\Z", "", self._unfinished)
+        begun = "" if self._in_key or self._for_agentos else re.sub(r"\S+\Z", "", self._unfinished)
         if "-----BEGIN" in begun:
             begun = ""
         begun = _VALUE_BEGUN.sub(r"\1", begun)

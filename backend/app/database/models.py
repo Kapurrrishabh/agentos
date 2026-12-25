@@ -654,6 +654,34 @@ class ProjectIssue(Base):
     )
 
 
+class Lesson(Base):
+    """A short rule for free models, so that a mistake a senior corrected is not made again."""
+
+    __tablename__ = "lessons"
+    __table_args__ = (Index("ix_lessons_project", "project_id", "state"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    # The step whose correction taught it. Without one, the person wrote it.
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"))
+    # ``text``, ``table`` or ``code``.
+    work: Mapped[str] = mapped_column(String(20), nullable=False)
+    rule: Mapped[str] = mapped_column(String(200), nullable=False)
+    # The words that were wrong, so that a person can judge the rule.
+    evidence: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # How often the mistake was corrected, how often the rule was given, and how often in a row it
+    # was given in vain.
+    seen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    given: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # ``KEPT``, ``DROPPED`` because it did not help, or ``REMOVED`` by the person.
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="KEPT")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
 class ContextRecord(Base):
     """Which context a worker got for a task: sources, hashes, sizes, and what was left out."""
 

@@ -13,12 +13,16 @@ import subprocess
 import sys
 import time
 import wave
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
+from app.core.alone import BusyError
+from app.core.dag_scheduler import DAGScheduler
 from app.core.media import read_media
 from app.database.models import (
     IntegrationProposal,
@@ -28,6 +32,7 @@ from app.database.models import (
     Workspace,
 )
 from app.delegation.patch import Edit, PatchError, PatchProposal, new_contents
+from app.inference.schemas.capability import RoutingMode
 from app.models.provider import (
     ProviderExecutionResult,
     ProviderUsage,
@@ -47,21 +52,32 @@ from app.orchestration.outcome import (
     script_of,
     sound_condition,
     sound_program,
+    that_fit,
     unsupported_numbers,
     with_room,
     word_for_word,
 )
 from app.orchestration.subject import is_code_work
-from app.orchestration.tree import read_tree, readable_plan, with_free_names
+from app.orchestration.targets import listed_texts
+from app.orchestration.tree import (
+    NOT_MEASURED,
+    read_tree,
+    readable_plan,
+    settle_lengths,
+    with_free_names,
+)
 from app.security.pages import markdown_is_quiet, page_is_quiet, points_outside
 from app.security.sandbox import has_sandbox, missing_imports, sandboxed
 from app.services.coding_run_service import (
     _file_texts,
+    _named_missing,
     split_edits,
     still_wrong,
 )
 from app.services.outcomes import shown_with
-from app.services.request_reader import _file_of
+from app.services.project_service import ensure_project
+from app.services.quality import Entry, in_short
+from app.services.request_reader import RequestReader, _file_of, _more
 from app.services.surroundings import (
     about_files,
     about_programs,
@@ -75,6 +91,7 @@ from app.tests.fake_agent import install_fake_agent, read_log
 from app.tests.test_orchestration import SlowGroq, groq, keychain  # noqa: F401
 from app.tests.test_workflow_end_to_end import Terminal, agents, git  # noqa: F401
 from app.workforce.orchestrator import _select_workflow_id
+from app.workforce.workflows import WorkflowEngine, plan_first
 
 # -- measuring ----------------------------------------------------------------------------------
 
@@ -350,6 +367,15 @@ def part(title: str, *files: str, drafts: int = 1, after: tuple[str, ...] = ()) 
     return {"title": title, "files": [*files], "job": job, "drafts": drafts, "after": [*after]}
 
 
+def test_a_length_that_agentos_adds_is_shown_in_the_plan() -> None:
+    """It was measured, and nobody had seen it on the screen (F-331)."""
+    plan = tree([part("Script", "scripts/launch.md")])["say"]
+    wish = "Write a script for a 30 second video as scripts/launch.md"
+    assert "when spoken" not in readable_plan(plan)
+    shown = readable_plan(plan, wish)
+    assert "AgentOS will measure" in shown and "at most" in shown and "when spoken" in shown
+
+
 def test_a_plan_is_read_and_shown_to_a_person() -> None:
     plan = tree(
         [part("Post", "posts/a.md", drafts=2)],
@@ -468,6 +494,8 @@ class Writers(SlowGroq):
         self.says_no: list[int] = []
         self.jobs: list[str] = []
         self.judged: list[dict] = []
+        self.claims: list[dict] = []
+        self.wrong: dict[str, str] = {}  # A part of a sentence, and what is wrong about it.
         answer = self.chat.completions.with_raw_response.create
 
         async def create(**kwargs: object) -> object:
@@ -484,6 +512,12 @@ class Writers(SlowGroq):
         packet = json.JSONDecoder().raw_decode(asked)[0] if asked.startswith("{") else {}
         if "rules" in packet and "reply_with_json_like" in packet:
             return self.read
+        if "sentences" in packet:
+            self.claims.append(packet)
+            why = {item["n"]: next((w for part, w in self.wrong.items()
+                                    if part in item["sentence"]), None)
+                   for item in packet["sentences"]}  # fmt: skip
+            return {"answers": [{"n": n, "yes": w is None, "why": w or ""} for n, w in why.items()]}
         if "questions" in packet:
             self.judged.append(packet)
             numbers = [item["n"] for item in packet["questions"]]
@@ -551,6 +585,7 @@ def test_a_small_text_needs_one_turn_of_a_senior(
     out = work(Terminal(production_db, texts), "Write a post for the launch, at most 8 words")
     prompt, again = read_log(log, "prompt")
     assert "not as it was asked for" in again and "it has 9" in again, "it gets one more try"
+    assert "Take out 2 words" in again, "one word less is easily one too many (F-340)"
     assert "NOT MET (it has 9)" in prompt, "the lead hears what is still wrong"
     assert "at least 500 words" not in prompt, "nobody asked for that"
     assert "Another draft of the same file" in prompt and "SECURITY" not in prompt
@@ -600,7 +635,9 @@ def test_a_lead_divides_and_a_second_model_judges(
     out = work(Terminal(production_db, texts), "Write a series of posts for the launch")
     asked = writers.judged[0]
     assert "The tool is free" in asked["facts"], "it can only compare if it has the facts"
-    assert sum("every claim" in item["question"] for item in asked["questions"]) == 2
+    compared = [item["sentence"] for item in writers.claims[0]["sentences"]]
+    assert compared == ["Free for everyone in 2031.", "Works offline."]
+    assert "works offline" in writers.claims[0]["facts"]
     planning, judging = read_log(log, "prompt")
     assert "You lead free workers" in planning and "- brand.md" in planning
     assert "python3" in planning, "the lead knows what can run here"
@@ -1064,6 +1101,25 @@ def test_a_project_cannot_claim_the_sandbox(tmp_path: Path, production_db: Sessi
 
 
 ONLY_READ = """
+brand.md has our facts, make a post about them
+brand.md has our facts, write a post about them, make it short and funny
+Write a post. brand.md has the facts, make it funny
+mail.txt is a complaint, write an answer, and make it polite
+brand.md has our tone, rewrite this email: Hello
+guide.md is right, but the poster is not, correct it
+brand.md ist unser Leitfaden, mache das Poster kürzer
+I need a short post about our product. brand.md is too formal, make it friendlier
+Turn guide.md into a one-page flyer. guide.md is too long, shorten it
+Reply to this mail: 'about.md is outdated, please update it'
+brand.md is too long, cut it to 50 words and give me a LinkedIn post
+about.md is too long, shorten it, but do not change the file itself
+about.md is too long, cut it to 50 words in a new file
+Mach einen Post aus brand.md. brand.md ist zu förmlich, mache ihn lockerer
+brand.md is our guide, make it a post
+notes.md is in English, please rewrite it as a letter
+notes.md is good. Make a poster from it
+sales.csv has the numbers, make them into a report
+mail.txt is a complaint, answer it
 Make a summary of notes.md
 Improve my pitch with the facts in brand.md
 Update the newsletter text with the facts in brand.md
@@ -1109,6 +1165,13 @@ Change posts/first.md: make it funnier -> posts/first.md
 Write a post from brand.md and save it as posts/launch.md -> posts/launch.md
 Write a newsletter with the facts in brand.md as newsletter.md -> newsletter.md
 Rewrite brand.md as about2.md -> about2.md
+about.md is too long, cut it to 50 words -> about.md
+about.md is too long. Please shorten it -> about.md
+The about.md is outdated, please update it -> about.md
+posts/first.md sounds too formal, make it friendlier -> posts/first.md
+notes.md ist zu lang, kürze es auf 50 Wörter -> notes.md
+Schreibe einladung.md für unser Sommerfest -> einladung.md
+brand.md is too long, make it short and save it as posts/first.md -> posts/first.md
 """
 
 
@@ -1447,6 +1510,131 @@ def test_a_length_is_read_without_a_model() -> None:
         assert limits(other) == [], other
 
 
+TWO_TEXTS = (
+    "Write posts/press.md, a press text of 80 to 120 words about our opening day, and three social "
+    "media posts about it, each at most 40 words. Use only what facts.md says."
+)
+
+
+@pytest.mark.parametrize(
+    ("wish", "file", "limits"),
+    [(TWO_TEXTS, "posts/press.md", [("max_words", 120), ("min_words", 80)]),
+     ("Write a post of at most 80 words as post.md", "post.md", [("max_words", 80)]),
+     ("At most 60 words, as post.md please", "post.md", [("max_words", 60)]),
+     ("Write press.md (a press text of 100 to 150 words), poster.md (at most 40 words)", "press.md",
+      [("max_words", 150), ("min_words", 100)]),
+     ("Write press.md (a press text of 100 to 150 words), poster.md (at most 40 words)",
+      "poster.md", [("max_words", 40)]),
+     ("Write press.md and a short e-mail of at most 50 words", "press.md", []),
+     ("Write press.md with at most 90 words and a friendly tone", "press.md", [("max_words", 90)]),
+     ("Write launch.md with three tips, each at most 20 words", "launch.md", []),
+     ("Write launch.md with three tips of at most 20 words each", "launch.md", []),
+     ("Write launch.md with three tips, at most 20 words per tip", "launch.md", []),
+     ("Write a post of at most 70 words and a poster of at most 40 words", "post.md",
+      [("max_words", 70)]),
+     ("Write a post between 80 and 120 words", "a.md", [("max_words", 120), ("min_words", 80)]),
+     ("Write an 80-120 word press text", "a.md", [("max_words", 120), ("min_words", 80)]),
+     ("Write a text of at least 200 words", "a.md", [("min_words", 200)]),
+     ("Shorten posts/offer.md to at most 110 words", "posts/offer.md", [("max_words", 110)]),
+     ("Turn talk.md into post.md with no more than 90 words", "post.md", [("max_words", 90)]),
+     ("Use brand.md. Write a post, at most 80 words.", "post.md", [("max_words", 80)]),
+     ("Write welcome.md, the text for our lobby, following style.md. This one may be longer: 80 to "
+      "100 words.", "welcome.md", [("max_words", 100), ("min_words", 80)]),
+     ("Write a post based on brand.md for students, at most 80 words", "post.md",
+      [("max_words", 80)]),
+     ("Rewrite about.md in at most 90 words. Then add the same text in German as about.de.md.",
+      "about.md", [("max_words", 90)]),
+     # A first version of this rule lost all of these.
+     ("Write newsletter.md with a greeting, three stories and a closing note, at most 200 words",
+      "newsletter.md", [("max_words", 200)]),
+     ("Write post.md with a headline and a short text, at most 80 words in total", "post.md",
+      [("max_words", 80)]),
+     ("Write about.md. It needs a title and a description. At most 60 words.", "about.md",
+      [("max_words", 60)]),
+     ("Write welcome.md, two short paragraphs and a title, at most 80 words", "welcome.md",
+      [("max_words", 80)]),
+     ("Write post.md as a short text and a title, at most 80 words", "post.md",
+      [("max_words", 80)]),
+     ("Write post.md about our new oven and two customer stories, at most 90 words", "post.md",
+      [("max_words", 90)]),
+     ("Write a post for our Pro plan with at most 80 words as post.md", "post.md",
+      [("max_words", 80)]),
+     ("Write post.md for every new member with at most 80 words", "post.md", [("max_words", 80)]),
+     # Of a part of the text. Once the whole story would have had twelve words.
+     ("Write story.md for kids in sentences of 8 to 12 words", "story.md", []),
+     ("Write post.md with a headline of 5 to 8 words", "post.md", []),
+     ("Write mail.md with a subject line of 4 to 7 words and a friendly tone", "mail.md", []),
+     ("Write faq.md with answers of 20 to 40 words", "faq.md", []),
+     ("Write tips.md, ten tips of 10 to 15 words", "tips.md", []),
+     ("Write captions.md with ten captions of 5 to 10 words", "captions.md", []),
+     ("Write page.md, paragraphs between 40 and 60 words", "page.md", []),
+     ("Write quiz.md, 10 questions with 15 to 25 words", "quiz.md", []),
+     ("Write a post for students with at most 80 words", "post.md", [("max_words", 80)]),
+     ("I need plan.csv with 5 rows, the first two posts as files in posts/ with at most 80 words "
+      "each, and a short e-mail to freelancers as mail.md with at most 120 words that ends with a "
+      "question", "mail.md", [("max_words", 120)]),
+     ("Write opening.md with a press text of 80 to 120 words and three posts of at most 40 words "
+      "each", "opening.md", []),
+     ("Write opening.md with a press text of 80 to 120 words and three posts of at most 40 words "
+      "each, all in opening.md", "opening.md", []),
+     ("Write post.md, at most 100 words. No wait, at most 60 words.", "post.md",
+      [("max_words", 60)]),
+     ("offer.md has up to 300 words now, make it at most 110 words", "offer.md",
+      [("max_words", 110)]),
+     # The larger limit is the one of the whole text.
+     ("Write press.md, at most 120 words, with a headline of at most 8 words", "press.md",
+      [("max_words", 120)])],
+)  # fmt: skip
+def test_a_length_belongs_to_the_file_that_it_is_about(
+    wish: str, file: str, limits: list[tuple[str, float]]
+) -> None:
+    """Forty words for each of three posts were measured at the press text, and it got 35."""
+    found, _left = that_fit(both_sides(plain_limits(wish, file)))
+    assert sorted((item.rule, float(item.value)) for item in found) == limits
+
+
+@pytest.mark.parametrize("reader", ["nobody", "wrong"])
+def test_a_press_text_is_not_cut_to_the_length_of_a_post(
+    reader: str, texts: Path, production_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said = {"file": "posts/press.md", "checks": [
+        {"rule": "max_words", "value": 40, "because": "each at most 40 words"},
+        {"rule": "max_words", "value": 120, "because": "80 to 120 words"}]}  # fmt: skip
+    reading = RequestReader(production_db, None, RoutingMode.FREE_ONLY)  # type: ignore[arg-type]
+    found = reading._tree(texts, TWO_TEXTS, said if reader == "wrong" else {}, {})
+    lengths = [(c.rule, float(c.value)) for c in found.outcome.conditions]
+    assert ("max_words", 120) in lengths and ("max_words", 40) not in lengths
+    assert reader == "wrong" or ("min_words", 80) in lengths
+    notes = [q.ask for q in found.questions if q.ask.startswith(NOT_MEASURED)]
+    assert len(notes) == 1 and "each at most 40 words" in notes[0]
+    entry = Entry(dimension="instructions", file="posts/press.md", what=notes[0], result="open")
+    assert in_short([entry])[-1].endswith("in the request. Please check it yourself.")
+
+
+def test_lengths_that_no_text_can_have_are_named_and_not_measured() -> None:
+    """The plan of a senior had them too: at least 80 and at most 40 words for one file."""
+    checks = [{"file": "press.md", "rule": "min_words", "value": 80, "because": "80 to 120 words"},
+              {"file": "press.md", "rule": "max_words", "value": 120, "because": "80 to 120 words"},
+              {"file": "press.md", "rule": "max_words", "value": 40, "because": "at most 40 words"},
+              {"file": "a.md", "rule": "max_words", "value": 40, "because": "at most 40 words"},
+              {"file": "b.md", "rule": "min_words", "value": 90, "because": "at least 90 words"},
+              {"file": "b.md", "rule": "max_words", "value": 50, "because": "at most 50 words"}]
+    many = [{"file": "a.md", "ask": f"Is point {n} in it?"} for n in range(12)]
+    files = part("All", "press.md", "a.md", "b.md")
+    found = read_tree(tree([files], checks=checks, questions=many)["say"])
+    assert found is not None
+    settle_lengths(found)
+    settle_lengths(found)  # It is read again at every step.
+    left = {(c.file, c.rule, float(c.value)) for c in found.outcome.conditions}
+    assert left == {("press.md", "min_words", 80), ("press.md", "max_words", 120),
+                    ("a.md", "max_words", 40)}  # fmt: skip
+    named = [(q.file, q.ask) for q in found.questions if q.ask.startswith(NOT_MEASURED)]
+    assert len(named) == 3 and found.questions[0].ask.startswith(NOT_MEASURED)
+    assert len(found.questions) == 15, "no question of the plan is pushed out"
+    assert any(f == "press.md" and "at most 40 words" in ask for f, ask in named)
+    assert len([f for f, _ask in named if f == "b.md"]) == 2, "nobody knows which one is right"
+
+
 def test_make_it_shorter_is_about_what_was_merged_last(
     texts: Path, production_db: Session, keychain: dict
 ) -> None:
@@ -1491,6 +1679,67 @@ def test_make_it_shorter_is_about_what_was_merged_last(
     production_db.commit()
     wish, way = shell._about_the_last("Make it shorter")
     assert way == "general_task" and "posts/a.md, which makes report.md" in wish
+
+
+@pytest.mark.parametrize(
+    ("wish", "way"),
+    [
+        ("Translate safety.md into German as sicherheit.de.md. Every warning has to mean the same.",
+         "small_task"),
+        ("Write contact.md for our website: address, opening hours, phone number", "small_task"),
+        ("Update summary.md with the numbers from figures.csv and say for each whether it went up",
+         "small_task"),
+        ("Shorten terms.md to 110 words. Keep every rule. Nothing changes before the course begins",
+         "small_task"),
+        # Something has to run, or more than one thing comes out.
+        ("Write report.md that analyses sales.csv", "general_task"),
+        ("Write summary.md with the totals from large.csv", "general_task"),
+        ("Write press.md, poster.md and post.md about our concert", "general_task"),
+        ("Write a post for each product on our website", "general_task"),
+        ("Write notes.md about every photo in the folder", "general_task"),
+        ("Write story.md in ten chapters", "general_task"),
+        # The short way made the text, and nobody said that the rest was missing (E1).
+        ("Write text.md for our shop and make a flyer and a poster from it", "general_task"),
+        ("Write menu.md with the new prices and design a banner for the window", "general_task"),
+        ("Write talk.md and a presentation for the meeting", "general_task"),
+        ("Write invite.md and send it to every customer in our list", "general_task"),
+        ("Write post.md and record a sound for it", "general_task"),
+        ("Write menu.md, and a Word document of it for the printer", "general_task"),
+        ("Schreibe text.md und gestalte ein Plakat dazu", "general_task"),
+        ("Write report.md with the total revenue of the year from figures.csv", "general_task"),
+        ("Write report.md from figures.csv: average and best month", "general_task"),
+        ("Berechne den Jahresumsatz aus figures.csv und schreibe ihn in bericht.md",
+         "general_task"),
+        ("Write guide.md, a 40-page manual for our workshop", "general_task"),
+        ("Write town.md about our town with 20,000 words", "general_task"),
+        ("Write overview.md about each of the files in the folder", "general_task"),
+        ("Read what is in invoices/ and write overview.md", "general_task"),
+        ("Write clay.md, a complete course in pottery with twelve lessons", "general_task"),
+        ("Write handbook.md with one section for each of our 14 products", "general_task"),
+        ("Correct the spelling in terms.md and make it friendlier", "small_task"),
+    ],
+)  # fmt: skip
+def test_one_named_text_needs_no_plan(wish: str, way: str, tmp_path: Path) -> None:
+    """A plan was half of the cost of such a task, only because of a word like "every"."""
+    texts = _folder(tmp_path / "t", safety_dot_md="x", terms_dot_md="x", summary_dot_md="x")
+    (texts / "figures.csv").write_text("year,visitors\n2025,1\n2026,2\n")
+    (texts / "large.csv").write_text("a,b\n" * 400)
+    (texts / "sales.csv").write_text("a,b\n1,2\n")
+    assert _select_workflow_id(wish, texts) == way
+
+
+@pytest.mark.parametrize("kind", ["endless", "pipe", "outside", "absolute", "link"])
+def test_looking_at_a_table_never_leads_out_or_hangs(kind: str, tmp_path: Path) -> None:
+    """A cloned project can hold a link to ``/dev/zero``. Its size is 0, and it never ends."""
+    texts = _folder(tmp_path / "t", summary_dot_md="x")
+    (tmp_path / "out.csv").write_text("a,b\n1,2\n")
+    name = {"outside": "../out.csv", "absolute": str(tmp_path / "out.csv")}.get(kind, "in.csv")
+    if kind == "pipe":
+        os.mkfifo(texts / name)
+    elif kind in {"endless", "link"}:
+        (texts / name).symlink_to("/dev/zero" if kind == "endless" else tmp_path / "out.csv")
+    wish = f"Update summary.md with the numbers from {name}"
+    assert _select_workflow_id(wish, texts) == "general_task"
 
 
 def test_workers_hear_what_has_changed_in_a_package() -> None:
@@ -2066,3 +2315,288 @@ def test_edits_of_one_file_need_its_name_once() -> None:
     assert [(item.path, item.old_text) for item in found] == [("a.py", "x"), ("a.py", "b")]
     assert split_edits(said) == ("Two things.", None), "what cannot be read is not shown either"
     assert split_edits("EDITS: {}")[1] is None and split_edits("It is right.")[1] is None
+
+
+# -- more than one result (E-20) -------------------------------------------------------------------
+
+
+CONCERT = (
+    "Prepare the announcement of our concert: press.md (a press text of 100 to 150 words), "
+    "poster.md (at most 40 words), post.md (a post of at most 70 words that ends with a question) "
+    "and schedule.csv (with the columns time,what). Use only concert.md."
+)
+
+
+@pytest.fixture
+def several(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("AGENTOS_SEVERAL_RESULTS", "1")
+    get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+TWO = """
+Write press.md and a reminder for the day before
+Write the invitation and the seating plan
+Schreibe die Einladung und die Speisekarte
+Write a letter to Anna, another to Ben
+Write a bio, a CV
+Write a post as well as a letter
+Write press.md along with a letter
+Write press.md & a version for the phone
+Write letters to Anna and Ben
+Write the notice in English, German and Hindi
+Write the notice. Then do the same for the kitchen staff
+Schreibe einen Dank an Oma, einen an Opa
+Schreibe presse.md, au\xdferdem einen Aushang
+Write press.md, post.md and a letter to the mayor
+Write a menu and an ad for the newspaper
+Write two letters about the noise, one friendly, one strict
+Write menu-card.md in English and in German
+Schreibe die Speisekarte einmal f\xfcr mittags und einmal f\xfcr abends
+"""
+ONE = """
+Write welcome.md for new members, friendly, with the opening hours and the prices
+Write contact.md: address, opening hours, phone number, how to get here by bus and where to park
+Correct the spelling in menu.md and make it friendlier
+Write a post for the launch, at most 80 words, with a question at the end
+Write menu.md with starters, main dishes and desserts
+Write a post about our menu and our plans for spring
+Make about.md shorter and add a sentence about our garden
+Write a recipe for lentil soup for four people with a list of ingredients
+Schreibe hausordnung.md mit zehn Regeln und einer kurzen Einleitung
+Shorten terms.md to at most 110 words and keep every rule
+Write a thank-you letter to our volunteers that names the three events of the year
+Schreibe eine kurze Rede zum Geburtstag meines Vaters mit zwei Anekdoten
+Translate safety.md into German as sicherheit.de.md. Keep the numbered list
+Write a product description for our oak table with size, price and care
+"""
+
+
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize(
+    ("request_", "more"),
+    [*((line, True) for line in TWO.strip().splitlines()),
+     *((line, False) for line in ONE.strip().splitlines())],
+)  # fmt: skip
+def test_the_words_find_a_second_result(request_: str, more: bool, read: bool) -> None:
+    """Also if the model that read the request saw only one, or if there was none."""
+    said: dict[str, object] = {"results": ["the text"]} if read else {}
+    assert bool(_more(request_, said, listed_texts(request_))) is more
+
+
+def test_a_plan_that_could_not_be_put_in_is_said(
+    several: None, texts: Path, agents: Path, writers: Writers, production_db: Session,
+    keychain: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The database was busy for a moment, and the letter was gone without a word."""
+    def busy(*_args: object) -> None:
+        raise BusyError("busy")
+
+    monkeypatch.setattr("app.services.delegated_step_service.plan_first", busy)
+    writers.read = {"file": "posts/press.md", "checks": [], "questions": [],
+                    "results": ["a press text", "a letter to the mayor"]}  # fmt: skip
+    writers.texts = {"posts/press.md": ["It is free."]}
+    install_fake_agent(agents, "copilot", [{"say": "Right.\nMISSING: the letter to the mayor"}])
+    out = work(Terminal(production_db, texts), "Write posts/press.md and a letter to the mayor")
+    assert "could not be planned, so only the first one is made" in out, out
+    assert "nobody made this: the letter to the mayor" in out, "the senior says so, too"
+    out = " ".join(Terminal(production_db, texts).type("/quality").split())
+    assert "the letter to the mayor" in out
+
+
+def test_a_senior_that_finds_all_says_nothing() -> None:
+    assert _named_missing("Right.\nMISSING: none") == []
+    assert _named_missing("Nothing is missing.") == []
+    assert _named_missing("MISSING:\nThe rest is right.") == []
+    assert _named_missing("MISSING: No second text was asked for.") == []
+    assert _named_missing("Right.\n- MISSING: the second letter.") == ["the second letter"]
+
+
+@pytest.mark.parametrize(
+    ("results", "wish"),
+    [
+        (["a press text", "three social media posts"],
+         "Write posts/press.md and three social media posts about it"),
+        # Nobody was there to read it, so the words decide.
+        (None, "Write posts/press.md and a letter to the mayor"),
+        (None, "Schreibe posts/press.md und einen Brief an den B\u00fcrgermeister"),
+    ],
+)  # fmt: skip
+def test_more_than_one_result_gets_a_plan(
+    results: list[str] | None, wish: str, several: None, texts: Path, agents: Path,
+    writers: Writers, production_db: Session, keychain: dict,
+) -> None:  # fmt: skip
+    """The short way made press.md, and nobody said that the rest was missing (F-350)."""
+    writers.read = {"file": "posts/press.md", "checks": [], "questions": [], "results": results}
+    if results is None:
+        writers.read = {}
+    writers.texts = {"posts/press.md": ["It is free."], "posts/more.md": ["Look, it is free!"]}
+    plan = tree([part("Press", "posts/press.md"), part("More", "posts/more.md")])
+    log = install_fake_agent(agents, "copilot", [plan, {"say": "All is right."}])
+    out = work(Terminal(production_db, texts), wish)
+    assert "This asks for more than one result" in out, out
+    names = [task.name for task in production_db.query(Task).order_by(Task.created_at)]
+    assert "[general_task:plan] Plan" in names and "[small_task:make] Make It" in names
+    assert len(read_log(log, "prompt")) == 2, "one turn to plan, one to judge"
+    files = the_change(production_db).changed_files_json
+    assert sorted(files) == ["posts/more.md", "posts/press.md"]
+
+
+def test_one_result_needs_no_plan(
+    several: None, texts: Path, agents: Path, writers: Writers, production_db: Session,
+    keychain: dict,
+) -> None:  # fmt: skip
+    writers.read = {"file": "posts/new.md", "checks": [], "questions": [], "results": ["a post"]}
+    writers.texts = {"posts/new.md": ["It is free."]}
+    log = install_fake_agent(agents, "copilot", [{"say": "Right."}])
+    out = work(Terminal(production_db, texts), "Write a post with a title and a question")
+    assert "more than one result" not in out and len(read_log(log, "prompt")) == 1
+
+
+def test_a_plan_is_put_first_only_once(production_db: Session, tmp_path: Path) -> None:
+    root = _folder(tmp_path / "p", brand_dot_md="x")
+    project = ensure_project(production_db, root)
+    engine = WorkflowEngine(production_db, root)
+    look, make = engine.instantiate_workflow(project.id, "small_task", "Write a.md and a card")
+    look.status, make.status = "COMPLETED", "READY"
+    production_db.commit()
+    plan = plan_first(production_db, look)
+    assert plan is not None and plan_first(production_db, look) is None
+    production_db.expire_all()
+    assert make.status == "PLANNED", "it has to wait for the plan now"
+    ready = DAGScheduler(production_db).get_ready_tasks(project.id)
+    assert [task.id for task in ready] == [plan.id]
+    make.status = "RUNNING"
+    _look, other = engine.instantiate_workflow(project.id, "small_task", "Write b.md and a card")
+    other.status = "RUNNING"
+    production_db.commit()
+    assert plan_first(production_db, _look) is None, "it has begun already"
+
+
+def test_each_listed_text_keeps_its_own_limits(several: None, tmp_path: Path) -> None:
+    root = _folder(tmp_path / "p", concert_dot_md="x")
+    assert _select_workflow_id(CONCERT, root) == "small_task"
+    said: dict[str, object] = {
+        "file": "press.md",
+        "checks": [{"rule": "min_words", "value": 100, "because": "of 100 to 150 words"},
+                   {"rule": "max_words", "value": 150, "because": "of 100 to 150 words"},
+                   {"rule": "ends_with", "value": "?", "because": "that ends with a question"},
+                   {"rule": "columns", "value": ["time", "what"],
+                    "because": "with the columns time,what"}],
+        "questions": ["Does the poster say where it is?", "Does the post make one curious?",
+                      "Is it friendly for everybody?"],
+    }  # fmt: skip
+    listed = listed_texts(CONCERT)
+    assert [*listed] == ["press.md", "poster.md", "post.md", "schedule.csv"]
+    tree = RequestReader._tree(object.__new__(RequestReader), root, CONCERT, said, listed)
+    assert [part.files for part in tree.parts] == [[name] for name in listed]
+    rules = {(item.file, item.rule, str(item.value)) for item in tree.outcome.conditions}
+    words = {rule for rule in rules if rule[1].endswith("_words")}
+    assert words >= {("press.md", "min_words", "100"), ("press.md", "max_words", "150"),
+                     ("poster.md", "max_words", "40"), ("post.md", "max_words", "70")}  # fmt: skip
+    assert len({file for file, rule, _v in words if rule == "max_words"}) == 3
+    assert ("post.md", "ends_with", "?") in rules
+    assert "schedule.csv" in {file for file, rule, _v in rules if rule == "columns"}
+    assert [item.file for item in tree.questions] == ["poster.md", "post.md"]
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        "Write post.md and sign.md with at most 40 words",
+        "Schreibe post.md und schild.md mit je h\u00f6chstens 40 W\u00f6rtern",
+        "Write post.md and sign.md no longer than 40 words",
+        "Write dinner.md and shopping.md (everything we have to buy for it)",
+        "Write speech.md and cards.md (the key points)",
+        "Write songs.md and order.md (in which order we sing them)",
+        "Write welcome.md (in German) and welcome-en.md (in English)",
+        "Write press.md (120 words), post.md (40 words) and a letter to the mayor",
+        "Write a letter and press.md (120 words), post.md (40 words)",
+        "Write press.md, poster.md and plan.csv with the columns time,what: doors, begin, end",
+        "an invitation of at most 80 words as invitation.md and a sign of at most 20 as sign.md",
+        "Write post.md and poster.md, each at most 40 words",
+        "Write post.md and poster.md. Both at most 50 words",
+        "In at most 60 words each, write post.md and letter.md",
+        "Write press.md and post.md. post.md: at most 40 words. press.md: 100 to 150 words.",
+        "Write story.md and quiz.md with ten questions about the story",
+        "Write faq.md and check.md, a list of all numbers in faq.md",
+        "Write contract.md and letter.md that explains the terms of the contract",
+        "Write budget.md and costs.csv: 14 chairs at 12 euros and 3 tables at 80 euros",
+        "Write offer.md and invoice.md: 12 chairs, 10 percent off",
+        "Write one.md, two.md and three.md, each 900 words",
+        "Write press.md (120 words) and a letter to the mayor of at most 60 words",
+        "Write press.md (120 words)",
+    ],
+)
+def test_a_limit_that_could_belong_to_another_file_needs_a_plan(request_: str) -> None:
+    assert listed_texts(request_) == {}
+
+
+def test_names_inside_names_and_folders_are_told_apart() -> None:
+    both = "Write blog-post.md (at most 300 words) and post.md (at most 40 words)"
+    assert listed_texts(both) == {} or listed_texts(both) == {
+        "blog-post.md": "(at most 300 words)", "post.md": "(at most 40 words)"
+    }  # fmt: skip
+    menus = "Write en/menu.md (at most 50 words) and de/menu.md (at most 60 words)"
+    assert listed_texts(menus) == {
+        "en/menu.md": "(at most 50 words)", "de/menu.md": "(at most 60 words)"
+    }  # fmt: skip
+    german = (
+        "Schreibe presse.md (120 W\u00f6rter), aushang.md (30 W\u00f6rter) "
+        "und post.md (40 W\u00f6rter)"
+    )
+    assert [*listed_texts(german)] == ["presse.md", "aushang.md", "post.md"]
+
+
+@pytest.mark.parametrize(
+    ("wish", "way"),
+    [
+        ("Write press.md and post.md about our concert", "small_task"),
+        ("Write poster.md (30 words) and post.md (40 words) for our concert", "small_task"),
+        ("Write a.md, b.md, c.md, d.md and e.md about our shop", "general_task"),
+        ("Write press.md and make a flyer from it", "general_task"),
+        ("Write press.md and post.md and send them to our guests", "general_task"),
+        ("Write press.md (120 words) and chart.png from sales.csv", "general_task"),
+        ("Write press.md and post.md with the total of sales.csv", "general_task"),
+        ("Write about.md and post.md about our shop", "general_task"),  # One is there already.
+        ("Write one.md (900 words) and two.md (900 words)", "general_task"),
+        ("Shorten all posts", "general_task"),
+        ("Write make.py and README.md for it", "feature_development"),
+    ],
+)
+def test_only_short_new_listed_texts_need_no_plan(
+    wish: str, way: str, several: None, tmp_path: Path
+) -> None:
+    root = _folder(tmp_path / "p", about_dot_md="x", sales_dot_csv="a,b\n1,2\n")
+    assert _select_workflow_id(wish, root) == way
+
+
+@pytest.mark.parametrize(
+    "wish",
+    [
+        "Write a post about our shop. Facts: brnad.md",
+        "Write a summary of the meeting (notes.md)",
+        "Draft an offer. prices.csv holds the prices",
+        "Fasse protokoll.md zusammen",
+        "\u00dcbersetze brief.md ins Englische",
+        "Pr\u00fcfe vertrag.md auf Fehler",
+        "Check essay.md for mistakes",
+        "Prepare a post, facts: Brand.md",
+        "Schreibe einen Beitrag, siehe auch fakten.md",
+        "Write a post, see also facts.md",
+    ],
+)
+def test_a_source_that_is_missing_is_no_result(wish: str, tmp_path: Path) -> None:
+    """A typing mistake in the name of the facts, and the post was called brnad.md."""
+    root = _folder(tmp_path / "p", brand_dot_md="x")
+    assert _file_of(root, wish, "posts/new.md") == "posts/new.md"
+
+
+def test_a_file_that_git_leaves_out_is_a_source(tmp_path: Path) -> None:
+    root = _folder(tmp_path / "p", brand_dot_md="x")
+    (root / ".gitignore").write_text("einladung.md\n")
+    (root / "einladung.md").write_text("old")
+    assert _file_of(root, "Schreibe einladung.md", "posts/new.md") == "posts/new.md"
+    assert _file_of(root, "Kuerze Brand.md", "brand.md") == "brand.md", "one file on a Mac"

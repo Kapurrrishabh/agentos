@@ -11,10 +11,11 @@ import re
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
+from app.config import get_settings
 from app.core.media import MEDIA_SUFFIXES
 from app.orchestration.intent import security_signals
 from app.orchestration.outcome import CODE_SUFFIXES
-from app.orchestration.targets import about_all, written_files
+from app.orchestration.targets import about_all, listed_texts, named_texts, written_files
 from app.security.git import run_git
 
 _FILE = re.compile(r"[\w./-]*\w\.[A-Za-z][A-Za-z0-9]{0,5}\b")
@@ -80,6 +81,35 @@ _NEEDS_A_LEAD = re.compile(
     r"organi[sz]e|move|delete|remove (?:the |all |my )?(?:\w+ )?files?|erase|merge the files)\b",
     re.I,
 )
+# If one text file is named as the result, these are only words about it: "every warning has to mean
+# the same", "for our website", "before the course begins".
+_ONLY_WORDS = re.compile(r"\b(?:each|every|websites?|courses?)\b", re.I)
+# Then all else that needs a lead still does. One plan too many costs a little quota. One too few
+# lost the flyer in "write text.md for our shop and make a flyer from it".
+_NEEDS_MORE = re.compile(
+    r"\b(?:and|then|also|plus|und|dann|sowie)\s+(?:also\s+)?(?:make|create|design|write|record|draw|"
+    r"build|prepare|draft|translate|produce|generate|mach\w*|erstell\w*|gestalt\w*|schreib\w*|"
+    r"\u00fcbersetz\w*)\s+(?!(?:it|them|sure|this|that|clear|sie|es|ihn|down)\b)|"
+    r"\b(?:send|publish|upload|e-?mail (?:it|them)|post it|put (?:it|them) (?:on|in)|"
+    r"for the printer|schick\w*|send\w*|ver\u00f6ffentlich\w*|druck\w*)\b|"
+    r"\b(?:pr\u00e4sentation\w*|folien|plakat\w*|word[- ]dokument\w*|tabellen?|bild(?:er)?|"
+    r"lessons?|lektion\w*|kapiteln?|handbook|handbuch|manual)\b|"
+    r"\b(?:each|every|all|jede\w*|alle)\b(?:\W+\w+){0,4}?\W+(?:files?|folders?|pictures?|photos?|"
+    r"images?|invoices?|documents?|products?|customers?|dateien|bilder|fotos|rechnungen|produkte)\b|"
+    r"(?<![\w/])[\w-]+/(?=[\s,.;]|$)|"
+    r"\b(?:[2-9]|\d{2,})[ -]?(?:pages?|seiten?|seitig\w*)\b",
+    re.I,
+)
+_ADDS_UP = re.compile(
+    r"\b(?:totals?|sums?|averages?|mean|median|growth|per (?:month|year|week|day)|add(?:ed)? up|"
+    r"altogether|percent(?:age)?s?|summen?|gesamt\w*|insgesamt|durchschnitt\w*|jahres\w+|"
+    r"berechne\w*|prozent)\b|%",
+    re.I,
+)
+_LENGTH = re.compile(r"(\d[\d.,]*)\s*(?:words|w\u00f6rter|worte)\b", re.I)
+MAX_SHORT_WORDS = 1_000
+MAX_READ_ROWS = 20
+MAX_READ_TABLE = 2_000
 _LOOKS_UP = re.compile(
     r"\b(?:research|look up|find out|latest|newest|current(?:ly)?|today['’]s|trends?|trending|news|"
     # "Shows the price" is about a price that is known. "Prices of laptops" have to be found.
@@ -128,20 +158,99 @@ def mostly_code(root: Path) -> bool:
     return kinds[True] > 0 and kinds[True] * 3 >= kinds[False]
 
 
-def is_small(objective: str) -> bool:
+def is_small(objective: str, root: Path | None = None) -> bool:
     """One short result that needs no plan. In doubt a lead plans it: that gains the most."""
+    if get_settings().several_results and _lists_new_texts(objective, root):
+        return True
+    if root is not None and sum(not (root / name).exists() for name in named_texts(objective)) > 1:
+        return False  # "Write one.md (900 words) and two.md": the second one was lost.
+    if (
+        len(objective.split()) > 60
+        or len(_MANY.findall(objective)) >= 3
+        or len(written_files(objective)) > 1  # The short way writes one file.
+        or _VERSIONS.search(objective)
+        or about_all(objective)
+        or _LOOKS_UP.search(objective)
+    ):
+        return False
+    if _writes_one_text(objective):
+        return not _is_more_than_a_text(objective) and _is_readable(objective, root)
     return (
-        len(objective.split()) <= 60
-        and len(_MANY.findall(objective)) < 3
-        and len(set(_files(objective))) <= 2
-        and len(written_files(objective)) <= 1  # The short way writes one file.
-        and not _VERSIONS.search(objective)
-        and not about_all(objective)
+        len(set(_files(objective))) <= 2
         and not _NEEDS_A_LEAD.search(objective)
         and not any(PurePosixPath(name).suffix.lower() in _DATA for name in _files(objective))
-        and not _LOOKS_UP.search(objective)
         and not mentions_code(objective)
     )
+
+
+MAX_TEXTS = 4  # Of so many a senior still sees all at once.
+
+
+def _lists_new_texts(objective: str, root: Path | None) -> bool:
+    """Whether a request lists some short new texts by name, each with its own limits."""
+    listed = listed_texts(objective)
+    if root is None or not 2 <= len(listed) <= MAX_TEXTS or len(objective.split()) > 90:
+        return False
+    # "poster.md" is a text that the person has named, and no order for a poster.
+    words = _FILE.sub(" ", objective)
+    if (
+        any((root / name).exists() for name in listed)
+        or _NEEDS_A_LEAD.search(_ONLY_WORDS.sub(" ", words))
+        or _NEEDS_MORE.search(words)
+        or _LOOKS_UP.search(words)
+        or about_all(objective)
+        or mentions_code(words)
+    ):
+        return False
+    long = [int(re.sub(r"\D", "", number) or 0) for number in _LENGTH.findall(objective)]
+    read = [name for name in _files(objective) if name not in listed]
+    texts = all(PurePosixPath(name).suffix.lower() in {".md", ".txt"} for name in read)
+    return sum(long) <= MAX_SHORT_WORDS and len(set(read)) <= 2 and texts
+
+
+def _writes_one_text(objective: str) -> bool:
+    """Whether the person names the one text that comes out, and at most two others to read."""
+    names = set(_files(objective))
+    texts = [name for name in written_files(objective)
+             if PurePosixPath(name).suffix.lower() in {".md", ".txt"}]  # fmt: skip
+    code = any(PurePosixPath(name).suffix.lower() in CODE_SUFFIXES for name in names)
+    return len(texts) == 1 and len(names) <= 3 and not code
+
+
+def _is_more_than_a_text(objective: str) -> bool:
+    long = any(int(re.sub(r"\D", "", number) or 0) > MAX_SHORT_WORDS
+               for number in _LENGTH.findall(objective))  # fmt: skip
+    table = any(PurePosixPath(name).suffix.lower() in _DATA for name in _files(objective))
+    return (
+        long
+        or _NEEDS_A_LEAD.search(_ONLY_WORDS.sub(" ", objective)) is not None
+        or _NEEDS_MORE.search(objective) is not None
+        or (table and _ADDS_UP.search(objective) is not None)
+    )
+
+
+def _is_readable(objective: str, root: Path | None) -> bool:
+    """A table that a free model can read as a whole needs no program."""
+    data = [name for name in _files(objective) if PurePosixPath(name).suffix.lower() in _DATA]
+    if not data:
+        return True
+    from app.services.surroundings import readable
+
+    if root is None or any(PurePosixPath(name).suffix.lower() not in {".csv", ".tsv"}
+                           for name in data):  # fmt: skip
+        return False
+    for name in data:
+        # A cloned project can hold a link to a file that never ends, or to one outside of it.
+        path = readable(root, name)
+        try:
+            if path is None or path.stat().st_size > 4 * MAX_READ_TABLE:
+                return False
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        if len(text) > MAX_READ_TABLE or len(text.splitlines()) > MAX_READ_ROWS:
+            return False
+    return True
 
 
 def looks_up(objective: str) -> bool:

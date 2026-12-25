@@ -22,6 +22,8 @@ from app.inference.schemas.model import ModelProfileInfo
 APPROVAL = "approval"  # Key in ``ModelEligibility.conditions_json``.
 APPROVAL_DAYS = 30
 HOSTED_PROVIDERS = ("groq", "gemini", "sambanova", "openrouter", "cloudflare", "nvidia_nim")
+# Who may get a picture. Google may let people read what a free plan sends, so Gemini never does.
+SEES_PICTURES = frozenset({"groq", "cloudflare"})
 # Lists a price for every model, so a missing one is a reason not to use the model.
 _LISTS_PRICES = frozenset({"openrouter"})
 
@@ -74,6 +76,26 @@ def senior_models(db: Session) -> dict[tuple[str, str], datetime]:
 def senior_names(db: Session) -> list[str]:
     """How they are called where a senior agent is named, such as ``gemini:gemini-2.5-pro``."""
     return sorted(":".join(key).lower() for key in senior_models(db))
+
+
+class StaysHereError(RuntimeError):
+    """Something that a hosted model on a free plan may not get. Another senior does the step."""
+
+
+def may_see(provider_type: str, model_id: str) -> bool:
+    """Cloudflare also passes requests on to others. Only what it runs itself begins with @cf/."""
+    return provider_type in SEES_PICTURES and (
+        provider_type != "cloudflare" or model_id.startswith("@cf/")
+    )
+
+
+def may_hear_of_photos(agent: str) -> bool:
+    """Whether a senior agent may be told what stands in a photo of the person.
+
+    By name, so that an agent that is added later has to be thought about first.
+    """
+    provider, _, model = agent.partition(":")
+    return may_see(provider, model) if model else provider in {"codex", "copilot"}
 
 
 def is_api_senior(agent: str) -> bool:

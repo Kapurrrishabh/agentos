@@ -116,7 +116,7 @@ class CodingAgentRouter:
         if preferred_provider_type and preferred_provider_type not in preferred_order:
             preferred_order.insert(0, preferred_provider_type)
 
-        query = self.db.query(Provider).filter(Provider.enabled.is_(True))
+        query = self.db.query(Provider).populate_existing()
         if allowed_provider_types is not None:
             query = query.filter(Provider.provider_type.in_(allowed_provider_types))
         candidates = query.order_by(Provider.provider_type.asc()).all()
@@ -130,6 +130,9 @@ class CodingAgentRouter:
             matrix = caps.get("capability_matrix")
             matrix_dict = matrix if isinstance(matrix, dict) else {}
 
+            if not provider.enabled:
+                excluded.append({"provider": provider.provider_type, "reason": "switched_off"})
+                continue
             # Strictly exclude inference-only providers from coding-agent routing
             if caps.get("category") == "inference":
                 excluded.append(

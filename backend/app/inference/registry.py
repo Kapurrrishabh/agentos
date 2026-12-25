@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Container
 from datetime import UTC, datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.provider_rows import db_get_or_create_provider
 from app.database.models import ModelProfile, Provider
 from app.inference.capability_manager import CapabilityManager
 from app.inference.capability_probe import ProbeRecord
@@ -63,7 +65,13 @@ class InferenceModelRegistry:
                 last_health_check=datetime.now(UTC),
             )
             self.db.add(provider)
-            self.db.flush()
+            try:
+                self.db.commit()
+            except IntegrityError:
+                # Another window has just written the same provider for the first time.
+                self.db.rollback()
+                provider = self.db.query(Provider).filter_by(provider_type=health.provider_type)
+                return provider.one()
         else:
             existing_caps = dict(provider.capabilities_json or {})
             existing_caps.update(caps)
@@ -77,23 +85,10 @@ class InferenceModelRegistry:
         return provider
 
     def upsert_model(self, info: ModelProfileInfo) -> ModelProfile:
-        provider = (
-            self.db.query(Provider)
-            .filter(Provider.provider_type == info.provider_type)
-            .one_or_none()
-        )
-        if provider is None:
-            provider = Provider(
-                provider_type=info.provider_type,
-                display_name=info.provider_type.title(),
-                health_status="HEALTHY",
-                authentication_status="AUTHENTICATED",
-                capabilities_json={"category": "inference"},
-                concurrency_limit=1,
-                enabled=True,
-            )
-            self.db.add(provider)
-            self.db.flush()
+        provider = db_get_or_create_provider(
+            self.db, provider_type=info.provider_type, display_name=info.provider_type.title(),
+            capabilities_json={"category": "inference"},
+        )  # fmt: skip
 
         row = (
             self.db.query(ModelProfile)

@@ -93,6 +93,9 @@ class _RateLimits(BaseModel):
         if not windows:
             return None
         fullest = max(windows, key=lambda window: window.usedPercent)
+        if used_up := [w for w in windows if w.usedPercent >= 98]:
+            # It can work again when the last of them is renewed, not the first.
+            fullest = max(used_up, key=lambda window: window.resetsAt or 0)
         renewed = datetime.fromtimestamp(fullest.resetsAt, UTC) if fullest.resetsAt else None
         return max(0.0, 1 - fullest.usedPercent / 100), renewed
 
@@ -106,6 +109,36 @@ def _reasoning_effort(level: object) -> Any | None:
         return None
 
 
+# Codex describes all of this in every turn, used or not. AgentOS hands out work itself, and no
+# step may start agents of its own or reach the apps that are connected to the account.
+_NOT_NEEDED = dict.fromkeys(
+    (
+        "apps",
+        "browser_use",
+        "computer_use",
+        "config_tools",
+        "defer_async_user_messaging",
+        "goals",
+        "image_generation",
+        "in_app_browser",
+        "memories",
+        "model_catalog_in_context",
+        "model_catalog_lookup",
+        "multi_agent",
+        "multi_agent_v2",
+        "plugins",
+        "skills",
+        "sleep_tool",
+        "tool_suggest",
+    ),
+    False,
+)
+_LEAN: dict[str, Any] = {
+    "include_plan_tool": False,
+    "agents": {"enabled": False},
+    "skills": {"include_instructions": False, "bundled": {"enabled": False}},
+    "features": _NOT_NEEDED,
+}
 _TEXT_ONLY: dict[str, Any] = {
     "base_instructions": (
         "You are an experienced lead: editor, analyst and reviewer in one. Everything you need "
@@ -113,15 +146,16 @@ _TEXT_ONLY: dict[str, Any] = {
         "in text only, in exactly the form that is asked for."
     ),
     "config": {
+        **_LEAN,
         "web_search": "disabled",
         "include_apply_patch_tool": False,
-        "include_plan_tool": False,
         "features": {
+            **_NOT_NEEDED,
+            "code_mode_host": False,
+            "hooks": False,
             "shell_tool": False,
             "unified_exec": False,
-            "multi_agent": False,
-            "apps": False,
-            "skills": False,
+            "view_image": False,
         },
     },
 }
@@ -319,7 +353,7 @@ class CodexSDKProvider(AgentProvider):
             thread_source="ci",
             # Its instructions for work in a code base and its tools take about 6,000 tokens of
             # each session. Judging texts that stand in the message needs neither.
-            **(_TEXT_ONLY if config.get("text_only") is True else {}),
+            **(_TEXT_ONLY if config.get("text_only") is True else {"config": _LEAN}),
         )
         provider_session_id = str(thread.id)
         self._on_event = config.get("on_event")
@@ -342,6 +376,7 @@ class CodexSDKProvider(AgentProvider):
             provider_session_id,
             sandbox=sdk.Sandbox.read_only,
             approval_mode=sdk.ApprovalMode.deny_all,
+            config=_LEAN,
         )
         self._threads[provider_session_id] = thread
         return ProviderSession(

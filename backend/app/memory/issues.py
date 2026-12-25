@@ -129,8 +129,14 @@ def issues_from_review(
 
 def issues_from_checks(db: Session, proposal: IntegrationProposal) -> None:
     """Follow the project's own checks. The caller commits."""
-    for check in (proposal.verification_json or {}).get("checks") or []:
+    checks = (proposal.verification_json or {}).get("checks") or []
+    for check in checks:
         key = f"check:{proposal.task_id}:{check.get('check_type')}"
+        if check.get("check_type") == "condition":
+            # Each one is a thing of its own. One that passes says nothing about another.
+            # By its exact words: "contains '€'" and "contains '$'" differ only in a sign.
+            words = str(check.get("command"))
+            key += f":{hashlib.sha256(words.encode()).hexdigest()[:24]}"
         status = str(check.get("status"))
         if status == "FAILED":
             report_issue(
@@ -148,6 +154,13 @@ def issues_from_checks(db: Session, proposal: IntegrationProposal) -> None:
             known = db.query(ProjectIssue).filter_by(project_id=proposal.project_id, issue_key=key)
             rows = [row for row in known if row.state != VERIFIED]
             _move(rows, VERIFIED, "The check passes.", proposal.head_commit)
+    conditions = [item for item in checks if item.get("check_type") == "condition"]
+    if conditions and all(item.get("status") == "PASSED" for item in conditions):
+        # Until December 2026 all conditions of a task shared this one.
+        old = f"check:{proposal.task_id}:condition"
+        known = db.query(ProjectIssue).filter_by(project_id=proposal.project_id, issue_key=old)
+        rows = [row for row in known if row.state != VERIFIED]
+        _move(rows, VERIFIED, "All conditions are met.", proposal.head_commit)
 
 
 def issue_from_person(db: Session, proposal: IntegrationProposal, reason: str) -> None:

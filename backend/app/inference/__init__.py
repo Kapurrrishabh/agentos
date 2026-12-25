@@ -11,7 +11,6 @@ from app.inference.eligibility import (
     EligibilityRecord,
     FreeEligibilityStatus,
 )
-from app.inference.model_health import ModelHealthMonitor, ModelHealthRecord
 from app.inference.queue import InferenceQueue
 from app.inference.rate_limiter import RateLimiter
 from app.inference.registry import InferenceModelRegistry
@@ -37,8 +36,6 @@ __all__ = [
     "InferenceRouter",
     "InferenceToolExecutor",
     "InferenceWorkerPool",
-    "ModelHealthMonitor",
-    "ModelHealthRecord",
     "NoEligibleModelError",
     "RateLimiter",
     "RouteCandidate",
