@@ -354,7 +354,11 @@ def tree_of(db: Session, task: Task) -> Tree | None:
     """The tree for ``task``: from its lead, or what a free model read out of the request."""
     plan = plan_before(db, task)
     if plan is not None and (tree := read_tree(plan)) is not None:
-        _add_forgotten(tree, task.description.rpartition("\nObjective:")[2])
+        from app.orchestration.rule_tests import add_rule_tests  # It builds on this module.
+
+        wish = task.description.rpartition("\nObjective:")[2]
+        _add_forgotten(tree, wish)
+        add_rule_tests(tree, wish)
         return tree
     row = (
         db.query(Artifact)

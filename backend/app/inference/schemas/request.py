@@ -84,6 +84,8 @@ class RoutingRequirement(BaseModel):
     think_little: bool = False
     # Set if ``max_output_tokens`` is a wish: a model that can give this much is good enough.
     least_output_tokens: int | None = None
+    # A whole file: cut off, it is worth nothing. Free plans with much room may give more.
+    whole_files: bool = False
     task_tier: TaskTier | None = None
     profile: TaskProfile | None = None
     complexity: Literal["low", "medium", "high"] = "medium"

@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     execution_timeout_seconds: int = 900
     # Rules for free models, learned from what seniors corrected in the same project.
     lessons: bool = True
+    # Coding agents at work at the same time, each in a window of its own. The owner raised it
+    # from one to three on 25 December. Short memory still allows only one.
+    coding_agents: int = Field(default=3, ge=1, le=3)
+    # Seniors plan and judge, free models carry out (the owner's rule of 25 December). A senior
+    # names what is wrong, and writes only what no free model could. Off: it dictates corrections.
+    seniors_only_review: bool = True
     # Ask seniors to leave sentences alone that were traced back to a fact. An experiment (E-15):
     # off until real runs show that it saves quota and that no text gets worse.
     keep_right_sentences: bool = False

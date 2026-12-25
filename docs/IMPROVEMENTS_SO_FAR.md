@@ -17,6 +17,8 @@ measured, and what brought nothing. The version described here is installed on y
   and what was not, two windows can no longer get in each other's way, and what sounds private stays away from
   free models at every door.
 - **New in the night:** AgentOS sorts your folders, opens pages in a browser, and can look at pictures and photos.
+- **New on 25 December, afternoon:** three seniors at once, a test for each rule of your request, programs that can
+  really be installed, and a fair comparison with Codex alone (`TREE_AGAINST_ONE_SENIOR.md`). Installed at 20:20.
 - **Not reached:** a proven saving for code, and a cheaper senior through lessons. See "What brought little
   or nothing".
 

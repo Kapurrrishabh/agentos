@@ -14,6 +14,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -30,6 +31,7 @@ from app.core.pictures import Picture
 from app.database.models import Project, Task, TaskStatus
 from app.database.session import create_session_factory
 from app.delegation.patch import (
+    MAX_WHOLE_REPAIR,
     PATCH_ANSWER_TOKENS,
     PATCH_TASK,
     Edit,
@@ -96,6 +98,10 @@ GATE_SECONDS = 60.0
 MAX_PEER_CHARS = 12_000
 # One question about the whole text missed "founded in 2019 by 34 volunteers", where the facts say
 # that they grew to 34 since then. Sentence by sentence, two free models found it at once.
+# How often the parts wait for the next minute of the free plans. The best of the free writers can
+# give one long answer in two or three minutes. With one wait, a senior wrote the whole program.
+WAITS = 3
+
 CLAIMS = (
     "A colleague wrote these sentences. For each one: does everything it claims follow from what "
     "is given here: request, earlier_requests, found_before, facts, text_before? Look at who, "
@@ -301,8 +307,11 @@ class TreeWork:
         self.step.db.commit()  # The workers have sessions of their own and see what is saved.
         missing: list[Part] = []
         order = self._order() if any(part.drafts > 1 for part in self.parts) else []
-        for second in (False, True):
-            todo, missing, busy = (missing if second else self.parts), [], False
+        todo = self.parts
+        bad: Counter[str] = Counter()  # Answers of a part that could not be used.
+        lost: list[Part] = []
+        for left in range(WAITS, -1, -1):
+            missing, busy, again = [], False, False
             for planned in in_waves(todo):
                 # A worker that builds on something that is not there can only guess.
                 wave = [p for p in planned if not self._lacks(p) and not self._stays(p)]
@@ -326,16 +335,24 @@ class TreeWork:
                     mine = [r for (p, _n), r in zip(jobs, results, strict=True) if p is part]
                     if not self._take(part, mine):
                         missing.append(part)
-                        busy = busy or any(self.step.is_busy(_problem(item)) for item in mine)
+                        if any(self.step.is_busy(_problem(item)) for item in mine):
+                            busy = True
+                        else:
+                            bad[part.title] += 1
+                            again = again or bad[part.title] < 2
                         self.made.why[part.title] = f"failed: {_said(mine)}"
-            if second or not busy:
+            if not left or not (busy or again):
                 break
             # Free plans count by the minute. Waiting for one costs less than a senior's work.
-            await asyncio.sleep(pause)
-            for part in missing:
+            if busy:
+                await asyncio.sleep(pause)
+            lost += [part for part in missing if bad[part.title] > 1]
+            todo = [part for part in missing if part not in lost]
+            for part in todo:
                 self.made.why.pop(part.title, None)  # They all get another chance.
         self.step.db.expire_all()
-        self.made.missing = [*(part.title for part in missing), *self.made.missing]
+        left_out = [part.title for part in [*lost, *missing]]
+        self.made.missing = [*dict.fromkeys(left_out), *self.made.missing]
 
     def _places(self) -> int:
         return workers_beside(self.step.db, self.step.pool.registry.list_models())
@@ -1245,12 +1262,13 @@ class TreeWork:
                     f"{name} is nearly right. Repair only these points and leave everything else "
                     "as it is:\n" + "\n".join(f"- {point}" for point in points) + runs + how
                 ),
-                task_type="making",
+                task_type="code_generation" if is_code(name) else "making",
                 relevant_files=[name],
                 supplied_context=self._rules(name),
                 is_draft=True,
                 is_patch=True,
                 only_files=[name],
+                as_files=len(text) <= MAX_WHOLE_REPAIR,
                 conditions=[item for item in conditions if item.file == name],
                 runs_with=str(python) if python is not None else None,
                 avoid=avoid or [],

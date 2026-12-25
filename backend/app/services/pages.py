@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
 from app.core.media import PHOTO_SUFFIXES
-from app.core.page_view import OWN, Answer, PageViewError, Seen, open_page
+from app.core.page_view import OWN, PHONE, Answer, PageViewError, Seen, open_page
 from app.core.pictures import Picture, PictureError, is_one_colour, picture_of
 from app.security.file_policy import is_sensitive_name
 from app.services.outcomes import plain_file
@@ -274,6 +274,11 @@ def _judge(name: str, seen: Seen, told: dict[str, str], found: Opened) -> None:
         wrong.append(f"these files are not there: {', '.join(dict.fromkeys(missing[:6]))}")
     if seen.blank and not lacks:
         wrong.append("it shows nothing at all")
+    if seen.wide > PHONE + 1 and not lacks:
+        wrong.append(
+            f"it says that it is made for phones, but with {PHONE} pixels it gets {seen.wide} "
+            f"wide and sticks out at the side ({seen.sticks_out})"
+        )
     wrong += [
         f"{file} is called {real} on the disk, and most web servers do not find it then"
         for file, real in list(found.other_case.items())[:3]

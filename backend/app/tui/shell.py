@@ -46,6 +46,7 @@ from app.database.models import (
     MemoryProposal,
     Project,
     Provider,
+    ProviderTurn,
     Task,
     TaskCheckpoint,
     TaskDependency,
@@ -75,12 +76,14 @@ from app.routing.coding_agent_router import (
 )
 from app.routing.quota import (
     ASK_AGAIN,
+    ENOUGH_TURNS,
     REFUSED,
     about_quota,
     newest,
     note,
     says_the_same_as_before_it_refused,
     told,
+    turns_between,
 )
 from app.routing.senior_pool import SeniorPool, when_it_said
 from app.routing.switches import UnknownProviderError, at_work, switch
@@ -96,6 +99,7 @@ from app.services.coding_run_service import (
     CodingRunError,
     CodingRunResult,
     CodingRunService,
+    NoRoomError,
     can_change_files,
     doubts_about,
     is_read_only_task,
@@ -106,6 +110,7 @@ from app.services.correction import (
     failed_check_output,
     has_conflicts,
     reopen_for_correction,
+    requested_correction,
 )
 from app.services.delegated_step_service import (
     FREE_COSTS,
@@ -163,6 +168,7 @@ from app.services.security_flag import (
     require_security_review,
     without_all_clear,
 )
+from app.services.surroundings import facts_and_rest
 from app.tui import files
 from app.tui.commands import (
     COMMANDS,
@@ -276,7 +282,10 @@ _ANOTHER_AGENT_CAN_HELP = _NOT_THIS_ONE | {
 
 
 
-_PLAIN_REASONS = {"already_tried": "it could not do this step"}
+_PLAIN_REASONS = {
+    "already_tried": "it could not do this step",
+    "concurrency_limit_full": "at work in another window",
+}
 
 
 def waits_for(pool: SeniorPool, agent: str) -> str | None:
@@ -296,6 +305,7 @@ def sign_in_command(agent: str) -> str | None:
     return found.native_login_command if found is not None else None
 
 
+WAITS_FOR_ROOM = 900.0  # Seconds. An agent of another window is mostly done long before.
 _STAYS_ON_THIS_MAC = frozenset({RoutingMode.LOCAL, RoutingMode.LOCAL_ONLY})
 
 
@@ -1129,7 +1139,8 @@ class AgentOSTerminal(GuidedWork):
                     break
                 steps = [task] if task_text is not None else self.orchestrator.steps_beside(task)
                 # Without other workers, a senior reads as part of the step that needs it.
-                done = set() if senior_only else self._run_on_free_layer(steps)
+                asks = [step for step in steps if not self._lead_sees_all_of_it(step)]
+                done = set() if senior_only or not asks else self._run_on_free_layer(asks)
                 left = [step for step in steps if step.id not in done]
                 folded = [step for step in left if self._fold(step)]
                 if done:
@@ -1150,6 +1161,20 @@ class AgentOSTerminal(GuidedWork):
         self._run_real_coding_turn(
             provider, task_text=task_text, scope=scope, draft=not senior_only
         )
+
+    def _lead_sees_all_of_it(self, task: Task) -> bool:
+        """Whether the plan that follows is shown every file of this small project anyway.
+
+        Then a look around tells it nothing new, and uses up requests: one free plan has 100 a day.
+        """
+        outside = task.role_required == "research_analyst"
+        if outside or not task.name.startswith("[general_task:look]"):
+            return False
+        try:
+            facts, rest = facts_and_rest(self.project_root, wish=task.description)
+        except (OSError, ValueError):
+            return False
+        return not rest and "[only the beginning" not in facts
 
     def _can_go_on(self, task: Task, scope: list[str] | None) -> bool:
         """Whether the next step can start without another command from the person."""
@@ -1622,13 +1647,28 @@ class AgentOSTerminal(GuidedWork):
         elif is_off(self.db, named):
             raise CodingRunError("AGENT_SWITCHED_OFF", how_to_switch_on(self.db, named))
         capable = self._capable_agents(is_read_only_task(task), task)
-        plan = self.orchestrator.choose_senior(task, capable, named=named)
+        corrects = requested_correction(self.db, task) is not None
+        plan = self.orchestrator.choose_senior(
+            task, capable, named=named, made_by=self._made_by(task) if corrects else None
+        )
         if named is not None:
             return named, plan.decision_id
         if plan.selected is None:
             capable = self._capable_agents(is_read_only_task(task), task)
             raise CodingRunError("ALL_AGENTS_UNAVAILABLE", self._when_available(capable, plan))
         return plan.selected.provider_type, plan.decision_id
+
+    def _made_by(self, task: Task) -> str | None:
+        """The coding agent that finished the last turn of this step."""
+        row = (
+            self.db.query(Provider.provider_type)
+            .join(SessionRow, SessionRow.provider_id == Provider.id)
+            .join(ProviderTurn, ProviderTurn.session_id == SessionRow.id)
+            .filter(SessionRow.task_id == task.id, ProviderTurn.status == "completed")
+            .order_by(ProviderTurn.started_at.desc())
+            .first()
+        )
+        return row[0] if row is not None and row[0] in CODING_AGENTS else None
 
     def _look_at_quota(self, *, now_please: bool = False) -> None:
         """Know what is left before a step begins, and use an agent again as soon as it has quota.
@@ -1653,6 +1693,8 @@ class AgentOSTerminal(GuidedWork):
             due = last.at is None or now - last.at > ASK_AGAIN or (long and mine is None)
             if mine is not None and now - mine <= ASK_AGAIN:
                 due = False  # Also if it gave no answer: asking takes a few seconds.
+            if turns_between(self.db, agent, last.at) >= ENOUGH_TURNS:
+                due = True  # Now it shows what a turn costs.
             if until is not None and not long:
                 due = False  # It may be used again in a moment anyway.
             if not (due or now_please):
@@ -1696,6 +1738,10 @@ class AgentOSTerminal(GuidedWork):
             f"{item['provider']} ({_PLAIN_REASONS.get(item['reason'], item['reason'])})"
             for item in plan.excluded
         ]
+        elsewhere = "concurrency_limit_full"
+        busy = [item["provider"] for item in plan.excluded if item["reason"] == elsewhere]
+        times += [f"{agent} ({_PLAIN_REASONS[elsewhere]})" for agent in busy]
+        times = list(dict.fromkeys(times))
         off = [agent for agent in self._agents() if is_off(self.db, agent)]
         times += [f"{agent} (switched off by you)" for agent in off]
         here = [agent for agent in self._agents() if self._installed(agent)]
@@ -1897,6 +1943,8 @@ class AgentOSTerminal(GuidedWork):
         except CodingRunError as exc:
             if self.guided and exc.code == "CONFIRMATION_DENIED":
                 self._say("Not started, and nothing was changed. /run asks again.")
+            elif self.guided and isinstance(exc, NoRoomError):
+                self._say(f"{exc} /run begins this step as soon as there is room.")
             elif self.guided and exc.code == "SCOPE_IN_USE":
                 self._say_files_wait(exc)
             else:
@@ -1956,6 +2004,7 @@ class AgentOSTerminal(GuidedWork):
             look=self._look,
             local_only=self.active_mode in _STAYS_ON_THIS_MAC,
             in_terminal=lambda work: progress.paused(lambda: while_blocking(work)),
+            patience=WAITS_FOR_ROOM if human else 0.0,
         )
         return progress, service
 

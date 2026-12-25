@@ -13,6 +13,7 @@ from app.inference.schemas.usage import RateLimitSnapshot
 _QUIET = timedelta(seconds=5)
 NOT_THERE = "not_found"  # The provider does not know the model any more.
 NOT_THERE_SECONDS = 86_400.0
+QUICK_PAUSE = 60.0
 LONGEST_PAUSE = 3600.0  # Seconds. It may be the only free model, so it is asked again some time.
 
 
@@ -70,7 +71,10 @@ class RateLimiter:
         if limit_type == "overloaded" and model_id is not None and self.double_repeats:
             # Each try costs the person up to two minutes, and it seldom recovers in five.
             cooldown_secs *= 4 ** min(self._failed_in_a_row(provider_type, model_id), 4)
-            cooldown_secs = min(cooldown_secs, LONGEST_PAUSE)
+            # Whoever says at once that it is overloaded costs nothing to ask again. The best free
+            # writer of the day was left out for an hour, and answered all that time.
+            quick = response_code is not None and response_code >= 500 and response_code != 504
+            cooldown_secs = min(cooldown_secs, QUICK_PAUSE if quick else LONGEST_PAUSE)
         # Retries already failed, so asking again within a second would only fail again.
         cooldown_secs = max(1.0, cooldown_secs)
         until = datetime.now(UTC) + timedelta(seconds=cooldown_secs)

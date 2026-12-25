@@ -271,17 +271,17 @@ def test_a_model_whose_drafts_are_thrown_away_is_not_asked_again(production_db: 
     project = Project(name="p", root_path="/p")
     production_db.add(project)
     production_db.flush()
-    for name in ("small-1b", "large-70b"):
+    for name in ("small-8b", "large-70b"):
         InferenceModelRegistry(production_db).upsert_model(hosted(model=name))
-    allow(production_db, "groq", "small-1b", "large-70b")
+    allow(production_db, "groq", "small-8b", "large-70b")
 
     def eligible(task_type: str) -> list[str]:
         need = RoutingRequirement(task_type=task_type, max_output_tokens=256)
         plan = InferenceRouter(production_db).route(need, persist=False)
         return [item.model_id for item in plan.ranked_candidates]
 
-    # Size alone rules nobody out, and it does not protect a large model from bad results.
-    assert set(eligible("code_generation")) == {"small-1b", "large-70b"}
+    # From seven billion on, size alone rules nobody out. Nor does it protect from bad results.
+    assert set(eligible("code_generation")) == {"small-8b", "large-70b"}
     task = Task(project_id=project.id, name="t", description="d", role_required="objective")
     production_db.add(task)
     production_db.flush()
@@ -296,7 +296,7 @@ def test_a_model_whose_drafts_are_thrown_away_is_not_asked_again(production_db: 
             )
         )
     production_db.commit()
-    assert eligible("code_generation") == ["small-1b"]
+    assert eligible("code_generation") == ["small-8b"]
     assert "large-70b" in eligible("code_explanation"), "it may still be good at other work"
 
 

@@ -23,7 +23,7 @@ from app.orchestration.roles import (
     IntelligentTaskAllocator,
     TaskClassification,
 )
-from app.orchestration.subject import is_code_work, is_small
+from app.orchestration.subject import begins_from_nothing, is_code_work, is_small
 from app.routing.coding_agent_router import (
     CodingAgentRoutePlan,
     CodingAgentRouter,
@@ -108,6 +108,11 @@ def _select_workflow_id(objective: str, root: Path | None = None) -> str:
             return "small_task" if is_small(objective, root) else "general_task"
     if intent.kind is ObjectiveKind.SECURITY:
         return "security_remediation" if intent.changes_code else "security_review"
+    if intent.kind is ObjectiveKind.FEATURE and intent.changes_code:
+        # Nothing is there to map, and the plan of the general way shows the lead all there is
+        # without opening a file. It cost a senior half as much for the same new program.
+        if root is not None and begins_from_nothing(root):
+            return "general_task"
     return _WORKFLOW_BY_KIND[intent.kind]
 
 
@@ -239,6 +244,7 @@ class ChiefOrchestrator:
         *,
         named: str | None = None,
         tried: Collection[str] = (),
+        made_by: str | None = None,
     ) -> CodingAgentRoutePlan:
         """Let the senior router choose. An agent that the person named is only recorded."""
         contract = contract_of(task)
@@ -254,6 +260,7 @@ class ChiefOrchestrator:
             ),
             allowed_provider_types=allowed,
             exclude=tried,
+            made_by=made_by,
         )
 
     def note_senior_turn(self, decision_id: str | None, **facts: object) -> None:

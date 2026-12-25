@@ -1,12 +1,16 @@
 # AgentOS: current state
 
-**25 December 2026, 06:35.** This describes the working tree, which is also what is installed. The last commit on GitHub is `1a5a637`; everything since then (Phase 12, lessons, roadmap) is not committed.
+**25 December 2026, 21:30.** This describes the working tree, which is also what is installed (`ddcd4158cfb7d1e9`). The last commit on GitHub is `d434528` from this afternoon; everything after it is not committed yet.
 
-**AgentOS now takes any task that ends in files, not only code.** Posts, scripts, reports, videos, websites and notes went through it with real agents tonight. In the final round all graded results passed every hidden check. It is still not finished: the comparison with a senior alone has only four single runs, and you have not judged the texts yet.
+**AgentOS takes any task that ends in files, not only code,** and up to three seniors can work at the same moment, each in a window of its own. On 25 December three projects were built again and again, through AgentOS and with Codex alone: `docs/TREE_AGAINST_ONE_SENIOR.md`.
 
-**In short:** the tree you described is built and does this work. A senior plans and divides, up to three free models work at the same time, AgentOS measures, a second free model checks, and the senior judges the result. All details: `docs/K_TREE_REPORT.md`, design: `docs/K_TREE_DESIGN.md`.
+**In short:** the quality now reaches that of Codex alone (81 of 81 hidden checks in the last two rounds, Codex alone 80 of 81), with 27 to 36 tests in each program instead of 3. For small texts it costs about half the senior credit. **For programs a saving is not proven:** the middle values are 39% and 6% lower, but single runs cost up to 2.6 times as much as Codex alone.
 
-The newest package passes 4,287 tests (2 skipped because they ask real providers, 0 failed; run `g21a`). It is installed on your Mac since 06:30 on 25 December (`ac09cc8b`); your database was backed up and its schema is unchanged. A clean installation and an upgrade work, and its packages have no known vulnerabilities. My two internal reviewers, for security and acceptance, accept it. The way back: `~/agentos-live/backups/version-night-c897e242` and `agentos-before-g21a-20261225.db`.
+The newest package passes 4,498 tests (2 skipped, 0 failed; run `h10`, two test files corrected and run again on the same package). It is installed on your Mac since 21:30; your database was backed up and its schema is unchanged. A clean installation and an upgrade work, and its packages have no known vulnerabilities. Eight internal reviews of today's work (security and code) found faults nearly each time; all of them are repaired.
+
+**New tonight, on your rule that seniors judge and free models do the work:** Codex no longer writes corrections. It names what is wrong and what the right result is, free models write it, and Codex sees only what changed. Of tests that passed it reads only what they check, which is 29 to 43% less of a draft. **Whether that saves credit is not measured yet:** the free models had no quota left in the evening. The estimate from 25 real reviews is 9 to 42% less for a middle round, and nothing for short texts.
+
+**New today:** three agents at once; whole files as plain text instead of JSON; a test for each rule of a request, written by free models and run before a senior reads; new programs can really be installed; a step waits for room instead of giving up.
 
 **New at midday (Phase 12):** the senior costs about 15% less quota on average, every sentence of a text is compared with your facts, the project's tests run before the senior reviews, and follow-ups know your earlier wishes. Details and honest numbers: `docs/IMPROVEMENT_REPORT.md`, section 0.
 
@@ -40,7 +44,7 @@ The newest package passes 4,287 tests (2 skipped because they ask real providers
         SQLite -> project memory: Markdown files and knowledge graph, read by all
 ```
 
-One coding agent works on files at a time, because of the 8 GB of memory. Several free models work at the same time.
+Up to three coding agents work at the same time, each in a window of its own and on another account, as long as 1 GB of memory is free. The steps of one task still wait for each other, so one task has one senior at work at a time and up to three free models.
 
 | Part | What it does | Code |
 |---|---|---|
@@ -141,15 +145,15 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 1. The comparison runs with the harder cases, old against new, three each. The cases and a blind judge exist since 24 December; the runs wait for free quota.
 2. Kiro as a further senior is the best free candidate.
-3. Two seniors at the same moment. This needs a memory test on this Mac, and your OK for a higher limit.
-4. Looking at videos, slides and PDF files. Charts, pages and photos can be looked at since 25 December, once you allow a model that sees; how well it sees is not measured.
+3. Fewer questions while the tests of one task run: today one for each corrected version, up to seven. Your word is needed, because `CLAUDE.md` binds each yes to one version (F-406).
+4. Looking at videos, slides and PDF files. Charts, pages and photos can be looked at since 25 December, but the only model with that ability found 4 of 5 broken pictures and wrongly refused both good ones (F-416). Do not rely on it.
 5. Asking you when it is unclear whether free models may read a file that you name (`docs/WHO_MAY_READ_A_FILE.md`).
 
 **Not measured well enough**
 
 - The same tasks with a senior alone: only four single runs. A sales report and a code project cost 21% and 17% less of the real quota through the tree, a launch package of short texts 26% more. That is no proven average.
 - Memory use while a local model runs.
-- Projects P2, P3, P5 and P6 of the benchmark.
+- Projects P2, P3 and P6 of the benchmark. P5 was built many times on 25 December.
 
 **Known limits**
 
@@ -162,11 +166,11 @@ Single defects are in `FIXES_TO_PERFORM.md`. The 26 themes are in `PRODUCTION_GA
 
 ## 6. What is needed from you
 
-1. **A model that sees:** `agentos models allow cloudflare @cf/qwen/qwen3.8-27b`. Without it nobody looks at charts, pages and photos. Phase 5 itself is installed since 25 December.
+1. **More free models:** the question "Allow Gemini and SambaNova" is still open in your terminal. Each Gemini model has a daily limit of its own, and on 25 December one single model carried nearly all the work until its 500 requests were used up.
 2. **Kiro:** add it as a senior? Its rules on use by other programs are unclear; see the research report.
 3. **Reviews before the merge:** keep it that way? I recommend yes; your design says so too.
 4. **Antigravity and Codex:** their live safety tests (`G1-02`) are still open.
 5. **Gate 6:** your acceptance.
 6. **Private files:** may API models at senior level (such as Gemini) read files that sound private? Until you decide, only if you name the file. And should AgentOS ask once, "Your request names salaries.md. May a free model read it?" (F-353)
 
-Commit and push wait until the product is ready, as you decided. Until then everything since `1a5a637` exists only on this Mac.
+Everything since `d434528` exists only on this Mac until you approve the next commit.

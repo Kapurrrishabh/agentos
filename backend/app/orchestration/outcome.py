@@ -36,6 +36,7 @@ RULES: dict[str, tuple[str, str]] = {
     "min_characters": ("number", "at least {value} characters"),
     "max_characters": ("number", "at most {value} characters"),
     "min_items": ("number", "at least {value} list entries"),
+    "min_tests": ("number", "at least {value} tests"),
     "max_items": ("number", "at most {value} list entries"),
     "min_spoken_seconds": ("number", "at least {value} seconds when spoken"),
     "max_spoken_seconds": ("number", "at most {value} seconds when spoken"),
@@ -684,6 +685,7 @@ def _measure(condition: Condition, there: Path | str | None) -> Finding:
         "words": count_words,
         "characters": lambda body: len(body.strip()),
         "items": _items,
+        "tests": lambda body: len(re.findall(r"^\s*(?:async )?def test_", body, re.M)),
     }
     limit, _, unit = rule.partition("_")
     if unit == "spoken_seconds":

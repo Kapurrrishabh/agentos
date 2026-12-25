@@ -143,12 +143,17 @@ _TEXT_ONLY: dict[str, Any] = {
     "base_instructions": (
         "You are an experienced lead: editor, analyst and reviewer in one. Everything you need "
         "stands in the message. You cannot open files or run commands here, and need not. Answer "
-        "in text only, in exactly the form that is asked for."
+        "in text only, in exactly the form that is asked for. If the message asks for edits, you "
+        "do change the files: whatever you dictate is written into them word for word."
     ),
     "config": {
         **_LEAN,
         "web_search": "disabled",
         "include_apply_patch_tool": False,
+        # They tell of a folder that is read-only. Asked for edits, it answered "I cannot apply
+        # edits here", in four of six turns, and had to be asked a second time.
+        "include_permissions_instructions": False,
+        "include_environment_context": False,
         "features": {
             **_NOT_NEEDED,
             "code_mode_host": False,

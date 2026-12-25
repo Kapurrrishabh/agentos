@@ -23,6 +23,7 @@ from app.inference.queue import InferenceQueue
 from app.inference.rate_limiter import NOT_THERE, NOT_THERE_SECONDS, RateLimiter
 from app.inference.registry import InferenceModelRegistry
 from app.inference.router import InferenceRouter, RoutePlan
+from app.inference.schemas.capability import CostClassification
 from app.inference.schemas.model import ModelProfileInfo, WorkerStatus
 from app.inference.schemas.request import ChatMessage, InferenceRequest, RoutingRequirement
 from app.inference.schemas.response import InferenceErrorInfo, InferenceResponse
@@ -80,6 +81,25 @@ def is_retryable(info: InferenceErrorInfo) -> bool:
 
 # A limit of the day is not over in half a minute.
 _FOR_TODAY = re.compile(r"\bdaily\b|\bper[ _-]?day\b|PerDay", re.I)
+# Cloudflare counts one allocation for all models of an account.
+_FOR_ALL_MODELS = re.compile(r"daily free allocation", re.I)
+MOST_REFUSALS = 8  # Requests in all, also those that were refused at once.
+
+
+# Tokens of one answer where a free plan has no tight limit per minute. All others are held to what
+# Groq allows, and a page with its script, or ten tests, was cut off there again and again. A senior
+# wrote them then.
+ROOMY = {"gemini": 12_000}
+
+
+def _room_for(requirement: RoutingRequirement, model: ModelProfileInfo | None) -> int:
+    wanted = requirement.max_output_tokens
+    if model is None:
+        return wanted
+    if requirement.whole_files and model.provider_type in ROOMY:
+        if model.cost_classification == CostClassification.FREE_TIER_VERIFIED:
+            wanted = max(wanted, ROOMY[model.provider_type])
+    return min(wanted, model.max_output or wanted)
 
 
 class NoEligibleModelError(RuntimeError):
@@ -210,6 +230,7 @@ class InferenceWorkerPool:
         """Route, dispatch under concurrency guards, track usage, and fall back safely on error."""
         tried: set[tuple[str, str]] = set(exclude or ())
         last_error: InferenceError | None = None
+        busy_error: InferenceError | None = None
         last_plan: RoutePlan | None = None
         known_models = models or self.registry.list_models()
         # Budget the real request. A caller's estimate may raise this number, never lower it.
@@ -242,7 +263,11 @@ class InferenceWorkerPool:
                 update={"required_capabilities": list(dict.fromkeys(needed))}
             )
 
-        for attempt_idx in range(max_fallbacks):
+        # Who refuses at once, because of a limit or of the memory, has cost nothing. It counted as
+        # one of three tries, and a part was given up while a free account had not been asked.
+        asked, attempt_idx = 0, -1
+        while asked < max_fallbacks and attempt_idx + 1 < MOST_REFUSALS:
+            attempt_idx += 1
             # An account that is busy already comes last, not first again.
             busy = {
                 (model.provider_type, model.model_id)
@@ -257,6 +282,8 @@ class InferenceWorkerPool:
                 break
 
             candidate = plan.selected
+            if (candidate.provider_type, candidate.model_id) in tried:
+                break  # Nobody else is left.
             tried.add((candidate.provider_type, candidate.model_id))
             if is_off(self.db, candidate.provider_type):
                 continue  # Switched off since the models were listed.
@@ -294,11 +321,7 @@ class InferenceWorkerPool:
                 model_id=candidate.model_id,
                 messages=messages,
                 task_id=requirement.task_id,
-                max_output_tokens=min(
-                    requirement.max_output_tokens,
-                    (candidate_model.max_output if candidate_model else None)
-                    or requirement.max_output_tokens,
-                ),
+                max_output_tokens=_room_for(requirement, candidate_model),
                 think_little=requirement.think_little,
                 timeout_seconds=requirement.timeout_seconds,
                 response_format=response_format if schema_supported else None,  # type: ignore[arg-type]
@@ -323,6 +346,13 @@ class InferenceWorkerPool:
                 )
                 return response, plan
             except InferenceError as exc:
+                refused = exc.info.rate_limited or exc.info.code == "insufficient_memory"
+                asked += not refused
+                # Whoever has to wait is told so. "Too little memory" hid that another account
+                # would have been free again within the minute.
+                waits = exc.info.rate_limited and _FOR_TODAY.search(exc.info.message) is None
+                if waits:
+                    busy_error = exc
                 last_error = exc
                 self.note_outcome(plan.decision_id, status="failed", error=exc.info.code)
                 if exc.info.code == "insufficient_memory":
@@ -338,15 +368,24 @@ class InferenceWorkerPool:
                     # A limit of the day belongs to one model. As a "429" it would count as a sign
                     # that the whole account has to rest.
                     today = _FOR_TODAY.search(exc.info.message) is not None
-                    self.rate_limiter.record_rate_limit(
-                        provider_type=candidate.provider_type,
-                        model_id=candidate.model_id,
-                        limit_type="today" if today else "429",
-                        response_code=exc.info.status_code,
-                        retry_after_seconds=exc.info.retry_after_seconds
-                        or (3600.0 if today else None),
-                        snapshot=exc.info.rate_limit,
-                    )
+                    same = {candidate.model_id}
+                    if today and _FOR_ALL_MODELS.search(exc.info.message):
+                        same |= {
+                            model.model_id
+                            for model in known_models
+                            if model.provider_type == candidate.provider_type
+                        }
+                        tried.update((candidate.provider_type, name) for name in same)
+                    for name in sorted(same):
+                        self.rate_limiter.record_rate_limit(
+                            provider_type=candidate.provider_type,
+                            model_id=name,
+                            limit_type="today" if today else "429",
+                            response_code=exc.info.status_code,
+                            retry_after_seconds=exc.info.retry_after_seconds
+                            or (3600.0 if today else None),
+                            snapshot=exc.info.rate_limit,
+                        )
                 elif is_overloaded(exc.info) and candidate.provider_type != "ollama":
                     # Otherwise every step would wait for it again.
                     self.rate_limiter.record_rate_limit(
@@ -396,7 +435,7 @@ class InferenceWorkerPool:
                 continue
 
         if last_error is not None:
-            raise last_error
+            raise busy_error or last_error
         raise NoEligibleModelError(
             last_plan.reason if last_plan else "No eligible inference model found",
             route_plan=last_plan,

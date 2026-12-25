@@ -528,7 +528,10 @@ def test_what_was_not_compared_is_said_also_if_a_program_has_looked(
     entries = quality_of(production_db, change)
     left = {e.file for e in entries if e.dimension == "correctness" and e.result == "open"}
     assert left == {"a.md", "prices.csv"}
-    assert in_short(entries)[0] == "Facts: 1 confirmed, 2 open"
+    said = in_short(entries)
+    assert said[0] == "Facts: 2 open", "a test says nothing about the facts"
+    assert "It works: 1 confirmed" in said
+    assert not any("whether it works" in line for line in said)
 
 
 def test_rounds_do_not_overwrite_each_other(production_db: Session, tmp_path: Path) -> None:
@@ -597,7 +600,7 @@ def test_checks_get_their_dimension(production_db: Session, tmp_path: Path) -> N
         "a.md: is there": ("completeness", "ok"),
         "a.md: at most 100 words": ("instructions", "ok"),
         "a.md: contains 'Free: yes'": ("instructions", "not ok"),
-        "pytest -q": ("correctness", "ok"),
+        "pytest -q": ("usability", "ok"),
         "python3 make.py": ("usability", "open"),
         "what is in it": ("correctness", "open"),
     }, "a word limit and the tests of the project say nothing about what a text claims"

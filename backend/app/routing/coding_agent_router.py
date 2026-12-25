@@ -8,12 +8,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.core.roles import WORKS_BY_PATCH
 from app.database.models import Provider, ProviderTurn, RoutingDecision, Task, TaskStatus
 from app.database.models import Session as SessionRow
 from app.inference.free_models import is_api_senior
 from app.models.provider import CapabilityState
 from app.orchestration.contract import contract_of
+from app.routing.quota import turns_a_day
 from app.routing.senior_pool import SeniorPool
 
 _NOT_AT_WORK = tuple(
@@ -55,6 +57,8 @@ class CodingAgentCandidate(BaseModel):
     reason: str
     wrote_what_is_reviewed: bool = False
     recent_turns: int = 0
+    # How many turns like the last ones its quota is good for, for each day until its renewal.
+    turns_a_day: float | None = None
     # Little of its quota is left, so it is kept for when nobody else can do it.
     runs_low: bool = False
     # It can change files, but this step only reads.
@@ -69,6 +73,16 @@ class CodingAgentRoutePlan(BaseModel):
     excluded: list[dict[str, str]] = Field(default_factory=list)
     reason: str = ""
     decision_id: str | None = None
+
+
+def _sessions_at_once(provider: Provider) -> int:
+    """A coding agent can have a session in each window. How many work at once is limited for all
+    of them together. With one session for each account, the cheap agent was busy with three
+    short texts, and the large program went to a stand-in.
+    """
+    if is_api_senior(provider.provider_type):
+        return provider.concurrency_limit
+    return max(provider.concurrency_limit, get_settings().coding_agents)
 
 
 class CodingAgentRouter:
@@ -104,12 +118,15 @@ class CodingAgentRouter:
         require_authenticated: bool = True,
         persist: bool = True,
         exclude: Collection[str] = (),
+        made_by: str | None = None,
     ) -> CodingAgentRoutePlan:
         """Rule out who cannot do ``task`` now, rank the others, and write the choice down.
 
-        Order: not the author of what is reviewed; for steps that only read, one that cannot change
-        files, so that the quota of those that can is kept for changes; then the fewest turns in
-        the last day, so that no single quota is used up first; then the score.
+        Order: for a correction, whoever made it (``made_by``): anybody else reads everything
+        again first; not the author of what is reviewed; for steps that only read, one that cannot
+        change files, so that the quota of those that can is kept for changes; then the one whose
+        quota is good for the most turns a day, or while that is not known, the fewest turns in
+        the last day; then the score.
         """
         req = requirement or CodingTaskRequirement()
         preferred_order = list(req.preferred_provider_types)
@@ -242,7 +259,7 @@ class CodingAgentRouter:
                 )
                 .count()
             )
-            slots = max(0, provider.concurrency_limit - active)
+            slots = max(0, _sessions_at_once(provider) - active)
             if slots <= 0:
                 excluded.append(
                     {"provider": provider.provider_type, "reason": "concurrency_limit_full"}
@@ -304,6 +321,7 @@ class CodingAgentRouter:
                     reason=", ".join(reasons),
                     wrote_what_is_reviewed=provider.provider_type in authors,
                     recent_turns=self.pool.recent_turns(provider.provider_type),
+                    turns_a_day=turns_a_day(self.db, provider.provider_type),
                     runs_low=self.pool.runs_low(provider.provider_type),
                     needed_for_changes=not req.requires_file_write
                     and matrix_dict.get("file_write") != CapabilityState.BLOCKED_BY_POLICY.value,
@@ -312,12 +330,19 @@ class CodingAgentRouter:
 
         # An API model at senior level steps in when the coding agents cannot, or when the only
         # one left would review its own change.
+        # Turns differ a lot in what they cost. As long as that is not known of each one, their
+        # number has to do.
+        agents = [c for c in ranked if not is_api_senior(c.provider_type)]
+        known = all(c.turns_a_day is not None for c in agents)
         ranked.sort(
             key=lambda c: (
+                made_by is not None and c.provider_type != made_by,
                 c.wrote_what_is_reviewed,
                 is_api_senior(c.provider_type),
                 c.runs_low,
                 c.needed_for_changes,
+                -(c.turns_a_day or 0.0) if known else 0.0,
+                0 if known else c.active_sessions,
                 c.recent_turns,
                 -c.score,
                 c.provider_type,

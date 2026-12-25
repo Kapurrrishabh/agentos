@@ -305,8 +305,8 @@ def _folder(root: Path, **files: str) -> Path:
         ("What makes a good hook?", "general_question", "code_question"),
         ("Review my script.md", "general_review", "general_review"),
         ("Fix the crash in calc.py", "bug_investigation_repair", "bug_investigation_repair"),
-        ("Build a command-line expense tracker", "feature_development", "feature_development"),
-        ("Write a post command for the CLI", "feature_development", "feature_development"),
+        ("Build a command-line expense tracker", "general_task", "feature_development"),
+        ("Write a post command for the CLI", "general_task", "feature_development"),
         ("Refactor the storage", "large_refactoring", "large_refactoring"),
         ("Update the README", "small_task", "documentation_generation"),
         ("Make a one-page website for the Lakeside Repair Cafe", "general_task", None),
@@ -321,10 +321,10 @@ def _folder(root: Path, **files: str) -> Path:
         ("Create an Excel of monthly expenses", "general_task", "general_task"),
         (
             "Create a list command that prints all notes",
-            "feature_development",
+            "general_task",
             "feature_development",
         ),
-        ("Add a report page to the app", "feature_development", "feature_development"),
+        ("Add a report page to the app", "general_task", "feature_development"),
         ("Make a website for my bakery", "general_task", "feature_development"),
         ("Compare SQLite and Postgres for our database", None, "architecture_research_design"),
     ],
@@ -1382,6 +1382,7 @@ def test_the_script_itself_is_shown_before_it_runs(tmp_path: Path) -> None:
     assert script_of(["python3", "-cprint(1)", "make.py"]) is None
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_deletion_that_does_not_fit_is_asked_for_again(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -1838,6 +1839,7 @@ def test_large_data_is_seen_although_git_leaves_it_out(tmp_path: Path) -> None:
     assert "big.csv" not in about_files(root), "people also ignore what is private"
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_lead_writes_a_file_anew_without_repeating_it(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -1852,6 +1854,14 @@ def test_a_lead_writes_a_file_anew_without_repeating_it(
 
 
 # -- a reading agent leads ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def dictates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The senior writes its corrections itself, as it still does if no free model can."""
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "seniors_only_review", False)
 
 
 class ReadingLead:
@@ -1894,6 +1904,7 @@ def lead_with(
     return " ".join(term.buffer.getvalue().split())
 
 
+@pytest.mark.usefixtures("dictates")
 def test_an_agent_that_only_reads_can_lead_a_change(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -1916,6 +1927,7 @@ def test_an_agent_that_only_reads_can_lead_a_change(
     assert "I made it warmer." in out and "EDITS" not in out and "old_text" not in out
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_lead_that_names_a_problem_has_to_solve_it(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -1968,6 +1980,7 @@ def test_a_lead_that_stops_in_the_middle_has_reviewed_nothing(
     assert production_db.query(IntegrationProposal).count() == 0
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_lead_learns_what_its_own_version_did(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -2099,6 +2112,7 @@ def test_what_a_link_leads_to_is_not_sent_for_a_repair(
 LONG = "It is free and works offline. You keep every cent in view with four short commands."
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_limit_that_the_lead_breaks_goes_back_to_the_lead(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,
@@ -2125,6 +2139,7 @@ def test_a_limit_that_the_lead_breaks_goes_back_to_the_lead(
     assert change.verification_json["all_passed"] is True
 
 
+@pytest.mark.usefixtures("dictates")
 @pytest.mark.parametrize("path", ["brand.md", "../outside.md", ".git/config"])
 def test_a_reading_lead_cannot_leave_the_files_of_its_step(
     path: str, texts: Path, writers: Writers, production_db: Session, keychain: dict,
@@ -2563,7 +2578,7 @@ def test_names_inside_names_and_folders_are_told_apart() -> None:
         ("Write about.md and post.md about our shop", "general_task"),  # One is there already.
         ("Write one.md (900 words) and two.md (900 words)", "general_task"),
         ("Shorten all posts", "general_task"),
-        ("Write make.py and README.md for it", "feature_development"),
+        ("Write make.py and README.md for it", "general_task"),
     ],
 )
 def test_only_short_new_listed_texts_need_no_plan(

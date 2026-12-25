@@ -11,9 +11,10 @@ import ast
 import difflib
 import json
 import os
+import re
 import tempfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -43,7 +44,9 @@ PATCH_EXAMPLE: dict[str, object] = {
 PATCH_TASK = (
     "\nMake the change yourself, as a patch: complete code, no description of it. Copy old_text "
     "exactly from the file. An empty old_text creates a new file. To add to a file, such as more "
-    "tests, use add_to_end. You cannot run anything, so do not say that you did."
+    "tests, use add_to_end. You cannot run anything, so do not say that you did. Before you "
+    "answer, go through all of what the person asked for, rule by rule: your files have to do each "
+    "rule that is about them exactly as it is written."
 )
 
 # The same for anything that is no program.
@@ -51,8 +54,30 @@ MAKE_TASK = (
     "\nWrite the result itself, complete and ready to use, as a patch: not a description of it and "
     "no comments about it. An empty old_text creates a new file. To change a file that exists, "
     "copy old_text exactly from it. Use only facts from the request and the files. What you do "
-    "not know, leave out."
+    "not know, leave out. A text for people says what is special here, such as why something was "
+    "made, if the facts tell it, and has no stock phrases like 'we are excited' or 'best of all'. "
+    "It ends with a question only if one is asked for, and then with a real one that the reader "
+    "would like to answer. If there is no room for all facts, first comes what the readers need to "
+    "take part or to use it: when, where, the price, how to get there, who may come, and what "
+    "happens if something changes, such as rain. Who made it comes after that."
 )
+
+
+def about_files(names: list[str]) -> str:
+    """What two kinds of files need that nobody asks for. A rule for posts spoiled both of them."""
+    kinds = {PurePosixPath(name).name.lower() for name in names}
+    said = ""
+    if any(name.startswith("readme.") for name in kinds):
+        said += (
+            "\nThe README is a guide: it explains how to install and start the program, and each "
+            "command, option and rule that the request names. It has no question for the reader."
+        )
+    if "pyproject.toml" in kinds:
+        said += (
+            '\npyproject.toml has a name, a version such as "0.1.0" and a build system, so that '
+            "`pip install .` works, and that also brings along files that are no code."
+        )
+    return said
 
 
 _TEXT = {"type": "string"}
@@ -117,7 +142,7 @@ def read_patch(reply: object) -> PatchProposal | None:
         return None
 
 
-def _syntax_problem(path: str, text: str) -> str | None:
+def syntax_problem(path: str, text: str) -> str | None:
     try:
         if path.endswith(".py"):
             ast.parse(text)
@@ -127,8 +152,44 @@ def _syntax_problem(path: str, text: str) -> str | None:
             tomllib.loads(text)
     except SyntaxError as exc:
         return f"line {exc.lineno}: {exc.msg}"
+    except MemoryError:  # That is what Python says about thousands of levels in each other.
+        return "it is nested too deeply"
     except (ValueError, RecursionError) as exc:
         return str(exc)[:200]
+    return None
+
+
+def _defined_twice(path: str, before: str, after: str) -> str | None:
+    """A function or class that this change leaves in a Python file a second time.
+
+    A senior replaced the beginning of a file with all of its new text, and the old one stayed
+    below. It counted, eighteen tests failed, and two more sessions were paid for.
+    """
+    if not path.endswith(".py"):
+        return None
+
+    def places(text: str) -> dict[str, list[int]]:
+        found: dict[str, list[int]] = {}
+        for node in ast.parse(text).body:
+            # With a decorator it can be meant, as for the forms of an overloaded function.
+            if (
+                isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                and not node.decorator_list
+                and node.name != "_"
+            ):
+                found.setdefault(node.name, []).append(node.lineno)
+        return found
+
+    try:
+        known = places(before)
+    except (SyntaxError, ValueError, RecursionError):
+        known = {}
+    for name, lines in places(after).items():
+        if len(lines) > max(1, len(known.get(name, []))):
+            return (
+                f"{name} twice, in lines {lines[0]} and {lines[-1]}, and the later one counts. "
+                "Take the old text out as well. To write the file anew, give its whole text once."
+            )
     return None
 
 
@@ -244,12 +305,14 @@ def new_contents(
         result[name] = (before, after)
     changed = {name: pair for name, pair in result.items() if pair[0] != pair[1]}
     if not changed:
-        raise PatchError("The patch changes nothing.")
+        raise PatchError(NOTHING_NEW)
     for name, (before, after) in changed.items():
         if any(name.startswith(f"{other}/") for other in changed):
             raise PatchError(f"{name} cannot be a file and a folder.")
-        if (problem := _syntax_problem(name, after)) is not None:
+        if (problem := syntax_problem(name, after)) is not None:
             raise PatchError(f"{name} would be broken, {problem}")
+        if (twice := _defined_twice(name, before or "", after)) is not None:
+            raise PatchError(f"{name} would define {twice}")
         # The senior has to see every line, so nothing may be in it that would be hidden from it.
         known = set((before or "").splitlines())
         added = "\n".join(line for line in after.splitlines() if line not in known)
@@ -296,6 +359,120 @@ def with_exact_text(reply: object, shown: dict[str, str]) -> object:
         for edit in reply["edits"]
     ]
     return {**reply, "edits": edits}
+
+
+# The same model that wrote a program right in a plain block made slips in every second one that it
+# had to pack into JSON, where each line end and each quote is written in another way.
+FILES_CONTRACT = (
+    "The whole text of each of your files, and nothing else. For each one a line `FILE: path`, "
+    "then the text in one code block, then a line `END FILE`. Write it exactly as it stands in the "
+    "file: no JSON, nothing escaped, nothing left out or shortened."
+)
+NOTHING_NEW = "The patch changes nothing."
+MAX_WHOLE_REPAIR = 9_000  # Characters. A longer file is repaired with edits.
+_FILE_LINE = re.compile(r"^[#* \t]*FILE:[ \t]*[`*]*([^\s`*]+)[`*]*[ \t]*$", re.I | re.M)
+_END_LINE = re.compile(r"^[#*` \t]*END[ _]FILE[`* \t]*$", re.M)
+_FENCE = re.compile(r"[ \t]*(`{3,})([^`]*)")
+
+
+def _there(root: Path, path: str) -> str:
+    """The file as it is, so that a whole new text can take its place. Nothing outside of root."""
+    target = root / path
+    try:
+        inside = target.resolve().is_relative_to(root.resolve()) and not target.is_symlink()
+        return target.read_text(encoding="utf-8") if inside and target.is_file() else ""
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+
+
+def whole_files(text: str, only: list[str], *, cut: bool = False) -> list[tuple[str, str]]:
+    """The files of an answer that came to their end, also if the answer itself was ``cut`` off."""
+    found, at = [], 0
+    while head := _FILE_LINE.search(text, at):
+        end = _END_LINE.search(text, head.end())
+        if end is None:
+            break
+        at = end.end()
+        between = [item[1] for item in _FILE_LINE.finditer(text, head.end(), end.start())]
+        if any(name in only and name != head[1] for name in between):
+            # One end for several files. The first one would have swallowed the others.
+            found += _named(text[head.start() : end.start()])
+            continue
+        # Between the two, a line "File: x" or a block belongs to the file.
+        lines = text[head.end() : end.start()].strip("\n").split("\n")
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+        while lines and not lines[-1].strip():
+            lines = lines[:-1]
+        if len(lines) > 1 and _FENCE.fullmatch(lines[0].rstrip()):
+            last = _FENCE.fullmatch(lines[-1].rstrip())
+            lines = lines[1:-1] if last is not None else lines[1:]
+        found.append((head[1], "\n".join(lines)))
+    # The end was forgotten once, mostly after the last file. If the answer was cut off, nobody can
+    # tell that from a guide that stops in the middle of an example.
+    return found + (_named(text[at:]) if found and not cut else [])
+
+
+def _named(text: str) -> list[tuple[str, str]]:
+    """Files without an end of their own. A guide with blocks inside is not told apart then."""
+    blocks = _blocks(text)
+    guides = any(
+        name is not None and PurePosixPath(name).suffix.lower() in {".md", ".rst"}
+        for name, _said in blocks
+    )
+    if guides and any(name is None for name, _said in blocks):
+        return []  # What came after its first inner block would be lost.
+    return [(name, said) for name, said in blocks if name is not None]
+
+
+def files_reply(text: str, root: Path, only: list[str]) -> dict[str, object] | None:
+    """An answer of whole files as a patch, or ``None`` if it has another form, such as JSON."""
+    named = whole_files(text, only) or _named(text)
+    blocks = [] if named or len(only) != 1 else _blocks(text)
+    if blocks and all(name is None for name, _said in blocks):
+        longest = max((said for _path, said in blocks), key=len)
+        guide = only[0].endswith(".md") and len(blocks) > 1
+        named = [] if guide or _is_json(longest) else [(only[0], longest)]
+    if not named:
+        return None
+    return {"summary": "", "edits": [as_edit(root, path, said) for path, said in named]}
+
+
+def as_edit(root: Path, path: str, said: str) -> dict[str, object]:
+    return {"path": path, "old_text": _there(root, path), "new_text": f"{said}\n"}
+
+
+def _blocks(text: str) -> list[tuple[str | None, str]]:
+    """Code blocks with the file that is named above them. Without its end, none of them counts."""
+    blocks: list[tuple[str | None, str]] = []
+    name: str | None = None
+    fence, inner, body = "", 0, []
+    for line in text.split("\n"):
+        mark = _FENCE.fullmatch(line.rstrip())
+        if not fence:
+            if mark is not None:
+                fence = mark[1]
+            elif found := _FILE_LINE.fullmatch(line):
+                name = found[1]
+            continue
+        if mark is not None and len(mark[1]) >= len(fence):
+            if mark[2].strip():
+                inner += 1  # "```bash" in a README that itself stands in three backticks.
+            elif inner:
+                inner -= 1
+            else:
+                blocks.append((name, "\n".join(body)))
+                name, fence, body = None, "", []
+                continue
+        body.append(line)
+    return [] if fence else blocks
+
+
+def _is_json(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except ValueError:
+        return False
 
 
 def own_part(reply: object, only: list[str]) -> object:

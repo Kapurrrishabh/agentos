@@ -36,6 +36,7 @@ from app.tests.test_k_tree import (  # noqa: F401
     MAKE,
     ReadingLead,
     Writers,
+    dictates,
     edits,
     lead_with,
     part,
@@ -328,10 +329,11 @@ def test_tests_of_a_missing_part_are_not_run(
         agents, "copilot", [plan(*parts), {"say": "Done.", "write": {"src/calc.py": FIXED}}]
     )
     term = Terminal(production_db, repo)
-    asked = with_a_person(term, monkeypatch, [True])
+    asked = with_a_person(term, monkeypatch, [True, True])
     build(term)
     assert "Still missing" in read_log(log, "prompt")[1]
-    assert len(asked) == 1, "only after the senior has added it"
+    # On the version of the senior, then as the check of the change itself.
+    assert len(asked) == 2, "only after the senior has added it"
 
 
 @pytest.mark.skipif(not has_sandbox(), reason="needs the sandbox of macOS")
@@ -731,6 +733,7 @@ def test_a_correction_says_what_still_has_to_be_there(
 # -- a last look that costs nothing ----------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("dictates")
 def test_a_free_model_looks_once_more_after_the_lead(
     texts: Path, writers: Writers, production_db: Session, keychain: dict,
     monkeypatch: pytest.MonkeyPatch,

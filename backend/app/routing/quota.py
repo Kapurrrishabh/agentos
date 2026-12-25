@@ -10,13 +10,15 @@ from __future__ import annotations
 import json
 import math
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, or_
 from sqlalchemy.orm import Session
 
-from app.database.models import Provider, ProviderUsage
+from app.database.models import Provider, ProviderTurn, ProviderUsage
+from app.database.models import Session as SessionRow
 
 ASKED = "asked the agent"
 REFUSED = "it refused a task"
@@ -26,6 +28,12 @@ ENOUGH = 0.02
 LOW = 0.15  # Another agent goes first while there is one.
 ASK_AGAIN = timedelta(minutes=30)
 FORGOTTEN = timedelta(hours=24)  # Then an old answer says nothing about today.
+LEARNS_FROM = timedelta(days=14)
+ENOUGH_TURNS = 3  # Fewer say more about one task than about an agent.
+# Measured on 25 December 2026, on the plans of the owner: three turns took 12%, and eight took 1%.
+# Only until an agent has shown here what it takes. The first tasks went to the dear one else.
+STARTS_WITH = {"codex": 0.00125, "antigravity": 0.04}
+LEAST_COST = 0.0005  # Quotas are told in whole percent, so a cheap turn can look like nothing.
 
 
 class Quota(BaseModel):
@@ -190,6 +198,65 @@ def says_the_same_as_before_it_refused(db: Session, agent: str, quota: Quota) ->
     # "In five hours", whenever one asks, is no new period either.
     then, now = past.renewed - past.at, quota.renewed - datetime.now(UTC)
     return abs(then - now) < timedelta(minutes=10)
+
+
+def turns_between(
+    db: Session, agent: str, after: datetime | None, until: datetime | None = None
+) -> int:
+    if after is None:
+        return 0
+    return (
+        db.query(ProviderTurn.id)
+        .join(SessionRow, ProviderTurn.session_id == SessionRow.id)
+        .join(Provider, SessionRow.provider_id == Provider.id)
+        .filter(
+            Provider.provider_type == agent,
+            ProviderTurn.started_at > after,
+            ProviderTurn.started_at <= (until or datetime.now(UTC)),
+        )
+        .count()
+    )
+
+
+def cost_of_a_turn(db: Session, agent: str) -> float | None:
+    """The part of its quota that one turn uses up. ``None`` if nobody has ever measured it.
+
+    Two agents with the same number of turns are not worn out alike: one lost 12% of its quota
+    with three turns, and the other one 1% with eight.
+    """
+    rows = (
+        db.query(ProviderUsage)
+        .join(Provider, Provider.id == ProviderUsage.provider_id)
+        .filter(
+            Provider.provider_type == agent,
+            ProviderUsage.usage_source == ASKED,
+            ProviderUsage.quota_status == "KNOWN",
+            ProviderUsage.observed_at > datetime.now(UTC) - LEARNS_FROM,
+        )
+        .order_by(ProviderUsage.observed_at, ProviderUsage.id)
+    )
+    told_before = [quota for row in rows if (quota := _read(row)).share is not None and quota.at]
+    lost, turns = 0.0, 0
+    for before, after in pairwise(told_before):
+        drop = (before.share or 0.0) - (after.share or 0.0)
+        if drop < -0.005:
+            continue  # It was renewed in between, or it is another account.
+        if (count := turns_between(db, agent, before.at, after.at)) == 0:
+            continue  # The person used it directly. That says nothing about a turn here.
+        turns += count
+        lost += max(0.0, drop)
+    if turns < ENOUGH_TURNS:
+        return STARTS_WITH.get(agent)
+    return max(lost / turns, LEAST_COST)
+
+
+def turns_a_day(db: Session, agent: str) -> float | None:
+    """How many turns a day are left until the quota is renewed. ``None`` if nobody knows."""
+    quota, cost = quota_of(db, agent), cost_of_a_turn(db, agent)
+    if quota.state != "known" or quota.share is None or cost is None:
+        return None
+    left = quota.renewed - datetime.now(UTC) if quota.renewed is not None else timedelta(days=7)
+    return quota.share / cost / max(left / timedelta(days=1), 0.25)
 
 
 def _utc(value: datetime) -> datetime:

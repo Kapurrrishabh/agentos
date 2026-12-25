@@ -161,13 +161,21 @@ The phases, your gates and what already exists: `docs/ROADMAP_2_0.md`. Each phas
 - [x] M0.1 Compare the roadmap with the code, so that nothing is built twice
 - [x] M0.2 Baseline: `docs/BASELINE_ACCEPTANCE_REPORT.md`, with the reason for the 39% more for code
 - [x] M0.2b Installed on 24 December, 18:51, with your yes
-- [ ] M0.3 Commit and push when the product is ready (your decision of 24 December). Until then everything since `1a5a637` exists only on this Mac
+- [x] M0.3 Commit and push on your word of 25 December: `d434528`
+- [ ] M0.4 Commit what came after it (needs a new yes)
+- [x] M4.5 Three coding agents at once, each in a window of its own. Installed 25 December, 20:20
+- [x] M4.6 A small, a medium and a large project against Codex alone, repaired and repeated until green: `docs/TREE_AGAINST_ONE_SENIOR.md`
+- [ ] M4.7 The same three projects several times on one version, for a reliable number for the credit
+- [x] M4.8 A short handover instead of the whole draft (owner's idea of 25 December): program code in full, of tests that passed only what each one checks, word for word. 29 to 43% less of a draft to read. Not measured in real runs yet
+- [x] M4.9 The senior points out what is wrong, and free models repair it (owner's rule of 25 December). Built and reviewed twice. Not measured in real runs yet
+- [ ] M4.10 The same for Antigravity and Copilot, which still correct files themselves when they lead
+- [ ] M4.11 Three projects with the new flow, several times, with enough free supply. It stays only if it is cheaper and not worse
 - [x] M2.1 Lessons from corrections, with your rules: `docs/AGENTOS_LEARNING_MEMORY.md`
 - [x] M1.1 A record for each check: claim, source, place, result, who checked, stated or inferred. Installed 24 December, 22:29
 - [x] M1.2 Ten harder cases, with a blind judge that was proven on 79 known solutions: contradictions, missing facts, wrong dates, changed numbers, conflicting instructions
 - [x] M1.3 Dates, times, prices and other values compared across the files of a result. Names and swapped values are not, and that is said
 - [ ] M1.4 Three runs of each benchmark task against the baseline: waits for free quotas (25 December)
-- [ ] M1.5 Your picks in `docs/BLIND_COMPARISON.md`
+- [x] M1.5 Blind check of `docs/BLIND_COMPARISON.md`, by three judges instead of you: 9 of 9 for the senior alone
 - [x] M4.1 A step waits if what it needs has failed, and one owner for each file, also with several windows (F-320, F-321). Installed 24 December, 20:40
 - [x] M4.2 As many free workers side by side as the accounts can take now, at most three, and the work is spread over the accounts. Installed 24 December, 23:02
 - [x] M4.3 No plan for a single text (E-16): −56% senior quota on small texts. Installed 24 December, 22:29

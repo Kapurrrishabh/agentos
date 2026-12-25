@@ -14,7 +14,7 @@
 3. **Fail closed across every trust boundary.** Permissions (`READ_ONLY`, `PLAN`, `ASK`, `AUTO_EDIT`), file ownership, MCP caller auth, safe-file read/write policies, verification commands, and SSRF checks deny by default unless explicitly authorized.
 4. **One authoritative helper per cross-cutting policy.** Replace duplicated inline checks with shared primitives (`AppPaths`, `session_scope()`, `SafeFilePolicy`, `SecretRedactor`, `SubprocessEnvSanitizer`, `SystemResourceProbe`).
 5. **CLI orchestrates backend services directly.** `AgentOSTerminal` and `agentos` commands call Python services in-process; the MCP stdio server exists solely for external clients (e.g., Antigravity) with mandatory caller authentication and project scoping.
-6. **Free-first, 8 GB-aware resource discipline.** Default concurrency stays `1` senior coding agent + `1` local inference worker + bounded lightweight tools. `FREE_ONLY` policy resides in dedicated config state (never derived from mutable `audit_logs`).
+6. **Free-first, 8 GB-aware resource discipline.** Up to `3` senior coding agents, each in a window of its own and each on another account (the owner raised it from `1` on 2026-12-25; short memory still allows only one), + `1` local inference worker + bounded lightweight tools. `FREE_ONLY` policy resides in dedicated config state (never derived from mutable `audit_logs`).
 
 ---
 
@@ -91,7 +91,7 @@
 | **Trust Boundary 6 — Folders of the person** (owner's yes, 2026-12-24) | Files outside of projects are only moved or renamed, by a person at a terminal, after a yes for exactly the list that was shown, in every mode. Nothing is replaced or deleted, and each run can be undone. No agent, model or MCP tool has a way in. | `services/file_moves.py`, `tui/files.py` |
 | **Credential Boundary** | Secrets exist only in macOS Keychain (retrieved in-memory for the single owning adapter call). ACP subprocesses receive only their own provider's allowlisted env vars. Secrets never enter SQLite, logs, Markdown memory, prompts, diffs, or Git commits. | `CredentialManager` + `SubprocessEnvSanitizer` + `SecretRedactor` + `SafeFilePolicy` (`B-04`, `B-10`, `B-17`). |
 | **Transaction Boundary** | Each discrete state transition or task step opens a short-lived `session_scope()`. Memory outbox rows commit in the *same* SQLite transaction as their domain update; LadybugDB/Markdown projections run asynchronously outside the transaction with idempotent replay. | `session_scope()` + `MemoryCoordinator` (`C-02`, `C-07`, `C-13`, `C-14`). |
-| **Concurrency Boundary (8 GB Default)** | Default caps: `max_coding_agents=1`, `max_local_inference_workers=1`, `max_loaded_ollama_models=1`, `max_lightweight_tools=2`. Leases are lock-guarded single-use tokens; `InferenceWorkerPool` releases semaphores during retry backoff. | `AdaptiveResourceManager` + `SystemResourceProbe` + `InferenceWorkerPool` (`C-03`, `C-16`, `A-08`, `A-16`). |
+| **Concurrency Boundary (8 GB Default)** | Default caps: `max_coding_agents=3` (`AGENTOS_CODING_AGENTS`; a further agent needs 1,024 MB free; one session for each account), `max_local_inference_workers=1`, `max_loaded_ollama_models=1`, `max_lightweight_tools=2`. Leases are lock-guarded single-use tokens; `InferenceWorkerPool` releases semaphores during retry backoff. | `AdaptiveResourceManager` + `SystemResourceProbe` + `InferenceWorkerPool` (`C-03`, `C-16`, `A-08`, `A-16`). |
 
 ---
 

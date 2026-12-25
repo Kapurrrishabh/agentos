@@ -1,6 +1,28 @@
 # Project State
 
-# Current state (AgentOS - Coder, 2026-12-25, 06:35)
+# Current state (AgentOS - Coder, 2026-12-25, 21:30)
+
+- **Installed:** `ddcd4158cfb7d1e9` (25 December, 21:30), run `h10`: 4,498 passed, 2 skipped, 0 failed (two test cases expected the old way; corrected, and both files run again on the same package); clean install, upgrade, ruff, pip check and pip-audit fine; schema `f3c8a1d5b926`. Way back: `~/agentos-live/backups/agentos-before-h10-20261225.db`, `app-before-h10-20261225`.
+- **New in it:** seniors only review (`_have_it_done`, `services/senior_notes.py`, `services/handover.py`), on the owner's rule of 25 December, 20:06. Switch: `AGENTOS_SENIORS_ONLY_REVIEW=0`. Built by several agents side by side, two looks by security (accepted) and by code review; the last findings of both are worked in with tests, without a third look.
+- **Not measured:** the saving. One real run without enough free supply was dearer (E-31). Estimate: `~/agentos-live/bench/review_cost.py`.
+- **Branch, HEAD:** `main`, `d434528`, pushed. Everything after it is uncommitted; `docs/benchmark/` belongs to another session.
+- **Next exact task:** as soon as the free models have quota (Gemini Flash-Lite works again little by little; Cloudflare about 05:30), (1) `~/agentos-live/bench/note_repair.py <backend>`: do free models repair five known faults from a note? (2) the three projects three times each with the new way and with `AGENTOS_SENIORS_ONLY_REVIEW=0`, then decide (M4.11).
+
+---
+
+## Current state (AgentOS - Coder, 2026-12-25, 20:20)
+
+- **Installed:** `4f5b891ebdb4285b` (25 December, 20:20), run `h8`: 4,385 passed, 2 skipped, 0 failed; clean install, upgrade, ruff, pip check and pip-audit fine; schema `f3c8a1d5b926`. Way back: `~/agentos-live/backups/` (`agentos-before-h7-20261225.db`, `app-before-h7-20261225`).
+- **Branch, HEAD:** `main`, `d434528`, pushed. Everything after it is uncommitted; `docs/benchmark/` belongs to another session.
+- **Owner's request of 25 December, 14:29:** commit and push (done), blind check (done: 9 of 9 for the senior alone; after a fix 3 of 3 for the tree, one text), three projects against a senior alone (25 rounds, `docs/TREE_AGAINST_ONE_SENIOR.md`), three agents at once (done).
+- **Verdict:** quality green in rounds t22 and t23. Senior credit: saved on small texts, not proven for programs.
+- **Internal reviews (never Codex):** three agents at once (F1 to F5); security, two looks; correctness, four looks. All findings worked in, F-387 to F-441.
+- **Open:** F-406 (one yes for all versions of a step: owner), F-416 (pictures), F-379 (who may read a named file), F-438 not checked live (Gemini's day was used up at 18:12), the Codex Reviewer's acceptance of Gate 6 and 7.
+- **Next exact task:** when Gemini Flash-Lite is back (about 13:30 on 26 December), one round of all three projects on the installed version: `~/agentos-live/bench/round.sh`, then `regrade.py`.
+
+---
+
+## Current state (AgentOS - Coder, 2026-12-25, 06:35)
 
 - **Installed:** `ac09cc8b05010118` (25 December, 06:30), run `g21a`: 4,287 passed, 2 skipped, 0 failed; clean install, upgrade, ruff, pip check and pip-audit fine; database intact (46 tasks), schema `f3c8a1d5b926`. Way back: `~/agentos-live/backups/version-night-c897e242`, `agentos-before-g21a-20261225.db`.
 - **New in it:** a length belongs to the text that it is about, and what is not measured stands on the screen (F-384). Two versions were refused by the acceptance reviewer. For the third they asked for no further look, only for my own comparison with their requests: 49 of 52 as they wanted, two more named as not measured, one difference from a made-up answer in their script. One real run is right (`y1-len1`).

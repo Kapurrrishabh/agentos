@@ -108,7 +108,9 @@ AgentOS
 | Planning and code review | | Does it |
 | Anything about security | May read ahead for a senior, for example in a security review | Decides and changes everything |
 
-**Steps that only read run side by side** when they do not wait for each other. On an 8 GB Mac that means hosted models: AgentOS runs one coding agent and one local model at a time.
+**Steps that only read run side by side** when they do not wait for each other. On an 8 GB Mac that means hosted models: AgentOS runs one local model at a time.
+
+**Up to three agents at the same time.** Open AgentOS in up to three terminal windows and give each one a task, best in different projects. One account can work in several windows; AgentOS takes the one whose quota lasts longest. A second or third agent begins only with 1 GB of memory free (256 MB more for each one that started a moment ago). If there is less, the step waits up to 15 minutes and then begins by itself; Ctrl+C ends the wait. The steps of one task still wait for each other. To go back to one agent: start AgentOS with `AGENTOS_CODING_AGENTS=1`.
 
 **Workers can look things up.** They may search and read files of your project and use its knowledge graph, up to three look-ups per answer. They cannot change files, run commands or choose web addresses. Files that Git ignores and files that usually hold secrets stay closed to them, and keys in other files are removed. AgentOS cannot recognise every secret, so keep passwords out of files that Git tracks.
 
@@ -127,6 +129,10 @@ AgentOS
 **API models can be seniors too.** Mark a strong model of a free plan with `agentos models allow gemini --senior`. It then takes over plans, reviews and code changes when your coding agents cannot work, under the same rules and with your approval before a merge. Only if none of all these is left does a step wait. See [Providers](PROVIDER_SETUP.md#api-models-at-senior-level).
 
 **A step waits if what it needs has failed.** It does not start on files that are not there. `/status` names the step that failed, why, and what waits for it. `/resume <task>` tries the failed step again and frees the others. `/replan` plans the whole request another way, and the new plan knows what went wrong.
+
+**Seniors judge, free models write.** When Codex reviews a draft, it does not write corrections any more. It says where something is wrong, why, and what the right result is. Exact words of up to 200 characters are put in by AgentOS, everything else goes to a free model, file by file. Then the tests run, and Codex sees only the lines that changed. It writes a file itself only if no free model can: all of them are used up, two tries failed, or the matter is private or about access. The old way, with Codex dictating its corrections: start AgentOS with `AGENTOS_SENIORS_ONLY_REVIEW=0`. Antigravity and Copilot still correct files themselves.
+
+**New programs get a test for each rule.** If you ask for a new Python program with tests, AgentOS numbers the rules of your request, and free models write a test for each one, with an extra one for what is easily overlooked (exactly at a limit, the same request ten times at once, a day that does not exist). The tests run in the sandbox after your yes, and failures go back to a free model first. You are asked once for each version, so there can be several questions for one task.
 
 **One file belongs to one step.** If you work in two windows, only one of them can get a file. The other one is told which step has it, since when, and how to go on. If a window crashed, its files are free again as soon as somebody needs them, unless there is unsaved work in its copy.
 

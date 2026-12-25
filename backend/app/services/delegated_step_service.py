@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import traceback
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,7 +41,13 @@ from app.database.models import (
     TaskStatus,
     Workspace,
 )
-from app.delegation.patch import MAKE_TASK, PATCH_ANSWER_TOKENS, PATCH_TASK, read_patch
+from app.delegation.patch import (
+    MAKE_TASK,
+    PATCH_ANSWER_TOKENS,
+    PATCH_TASK,
+    about_files,
+    read_patch,
+)
 from app.delegation.quality import (
     DRAFT_CRITERION,
     TEXT_CRITERION,
@@ -146,14 +153,38 @@ class DelegatedStepResult(BaseModel):
 
 # How long the parts wait that found every free model at its limit for this minute.
 NEXT_MINUTE = 45.0
+SOON = timedelta(minutes=3)
 
 
 _PLAIN_QUESTIONS = ("[code_question:", "[general_question:")
 
 
+_ALL_DAY = re.compile(r"\bdaily\b|\bper[ _-]?day\b|PerDay|\bRPD\b", re.I)
+_UNTIL = re.compile(r"cooldown_until:([\dT:.+-]+)")
+
+
 def _is_busy(problem: str) -> bool:
+    """Whether a free model is soon there again. Nobody waits minutes for a limit of the day."""
     signs = ("rate_limited", "429", "503", "cooldown_until", ":timeout]")
-    return any(sign in problem for sign in signs)
+    if not any(sign in problem for sign in signs) or _ALL_DAY.search(problem):
+        return False
+    ends = []
+    for text in _UNTIL.findall(problem):
+        with suppress(ValueError):
+            ends.append(datetime.fromisoformat(text))
+    return not ends or min(ends) - datetime.now(UTC) < SOON
+
+
+def free_again_in(problem: str) -> float | None:
+    """Seconds until a free model is there again. ``None`` if that takes too long to wait for it."""
+    if not _is_busy(problem):
+        return None
+    left = []
+    for text in _UNTIL.findall(problem):
+        with suppress(ValueError):
+            left.append((datetime.fromisoformat(text) - datetime.now(UTC)).total_seconds())
+    # Most limits are for a minute, and not every provider says when it ends.
+    return max(0.0, min(left, default=60.0)) + 2.0
 
 
 def suits_free_layer(task: Task) -> bool:
@@ -496,7 +527,7 @@ class DelegatedStepService:
                 for item in (f"What was said about the change:\n{said}", self.hints(task, files))
                 if item
             ),
-            task_type=contract.task_type,
+            task_type="code_generation" if scripts else contract.task_type,
             complexity=contract.complexity,
             relevant_files=files,
             is_draft=True,
@@ -664,10 +695,11 @@ class DelegatedStepService:
 
     def _parts_of(self, task: Task) -> list[Part]:
         """What the lead divided, or the one result that a small task has."""
-        if parts := planned_parts(self.db, task):
-            return parts
+        # First the tree: it has what AgentOS added to the plan, such as a test for each rule.
         tree = tree_of(self.db, task) if task.role_required == "maker" else None
-        return tree.parts if tree is not None else []
+        if tree is not None and tree.parts:
+            return tree.parts
+        return planned_parts(self.db, task)
 
     def _nothing_there(self, project: Project, task: Task) -> DelegatedStepResult:
         """An empty folder is a fact. No model has to be asked about it."""
@@ -938,7 +970,7 @@ class DelegatedStepService:
                 context += f"\n\n{STILL_HOLDS}:\n{before}"
         if hints := self.hints(task, part.files, part.job):
             context += f"\n\n{hints}"
-        code = any(is_code(name) for name in part.files)
+        code = any(is_code(name) or name.endswith(".toml") for name in part.files)
         runs, python = self.how_it_runs(project, tree, part.files) if code else ("", None)
         others = f"Others write the rest at the same time. All parts:\n{everyone}"
         limits = "\n".join(f"- {with_target(item)}" for item in conditions)
@@ -951,9 +983,14 @@ class DelegatedStepService:
                 + (f"\nThis is measured afterwards:\n{limits}" if limits else "")
                 + (f"\n{checks}" if tests and checks else "")
                 + runs
+                + about_files(part.files)
                 + (PATCH_TASK if code or tree is None else MAKE_TASK)
             ),
-            task_type="test_generation" if tests else contract.task_type,
+            task_type="test_generation"
+            if tests
+            else "code_generation"
+            if code
+            else contract.task_type,
             complexity=contract.complexity,
             relevant_files=files,
             conditions=conditions,
@@ -964,6 +1001,9 @@ class DelegatedStepService:
             is_draft=True,
             is_patch=True,
             only_files=part.files,
+            # There is nothing to copy from, so each file comes as a whole.
+            as_files=project is not None
+            and not any((Path(project.root_path) / name).exists() for name in part.files),
             max_quality_retries=2,
             max_input_tokens=min(budget, contract.context_budget_tokens),
             max_output_tokens=PATCH_ANSWER_TOKENS,

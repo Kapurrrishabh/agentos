@@ -99,6 +99,27 @@ class Refused:
     kind: str  # As the browser calls it: "Script", "Image", "Fetch" and so on.
 
 
+PHONE = 375  # Pixels.
+# A list gets a long entry, as a person would give it one. An empty one hides that it is too wide.
+_ON_A_PHONE = """(() => {
+  if (!document.querySelector('meta[name="viewport" i]') || !document.body) return [0, ''];
+  for (const box of document.querySelectorAll('select')) {
+    if ([...box.options].some((one) => one.value.trim())) continue;
+    const one = document.createElement('option');
+    one.textContent = 'A name that is quite long for the small screen of a phone, as people do';
+    box.append(one);
+  }
+  // Not innerWidth: a phone zooms out for a page that is too wide, and then it "fits".
+  const wide = document.documentElement.scrollWidth;
+  if (wide <= 376) return [wide, ''];
+  const out = [...document.body.querySelectorAll('*'), document.body].filter(
+    (one) => one.getBoundingClientRect().right > 376);
+  const last = out.find((one) => !out.some((other) => other !== one && one.contains(other)));
+  const name = last || document.body;
+  return [wide, name.tagName.toLowerCase() + (name.id ? '#' + name.id : '')];
+})()"""
+
+
 @dataclass
 class Seen:
     title: str = ""
@@ -111,6 +132,9 @@ class Seen:
     whole: bool = True  # Whether it was done in time.
     blank: bool = False  # Nothing to read, and nothing that could be seen or used.
     hidden: str = ""  # What stands there only after a click, or never.
+    # On a phone, if the page says that it is made for one: how wide it gets, and what sticks out.
+    wide: int = 0
+    sticks_out: str = ""
 
 
 # The address, what it is for ("Document"), and the site that asks for it, if another one answers.
@@ -507,3 +531,9 @@ class _Visit:
         text, hidden = ask(_WORDS)
         self.seen.title, self.seen.text, self.seen.hidden = str(title), str(text), str(hidden)
         self.seen.blank = not self.seen.text.strip() and not things
+        # Last of all, because it changes the page.
+        talk.ask("Emulation.setDeviceMetricsOverride", page, width=PHONE, height=800,
+                 deviceScaleFactor=1, mobile=True)  # fmt: skip
+        with suppress(PageViewError):  # What was read before is worth more than this.
+            wide, who = ask(_ON_A_PHONE)
+            self.seen.wide, self.seen.sticks_out = int(wide), str(who)[:60]

@@ -74,3 +74,8 @@ What was asked: texts about Spendlog, a small expense tracker for the terminal, 
 > \[Speaker turns back to camera.\] Keep expense tracking in the terminal with Spendlog.
 
 The solution is in the last line of `docs/agent-coordination/stages/stage-5/gate-7-rounds.md`. Please choose first.
+
+---
+
+**Result, 25 December 2026.** Three judges who did not know the origin chose 1 A, 2 B, 3 A, all nine votes. That is the text of the
+senior alone in each pair; the tree had written 1 B, 2 A and 3 B. Later checks: `TREE_AGAINST_ONE_SENIOR.md`.

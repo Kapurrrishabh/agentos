@@ -252,6 +252,7 @@ def test_no_answer_about_a_process_is_no_proof_that_it_is_gone(
     from app.core.liveness import is_owner_alive
 
     parent = process_token(os.getppid())
+    assert process_token(), "known before nobody answers any more"
 
     def hangs(*_args: object, **_more: object) -> None:
         raise subprocess.TimeoutExpired("ps", 5)

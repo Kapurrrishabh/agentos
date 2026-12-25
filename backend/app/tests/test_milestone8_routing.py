@@ -66,8 +66,8 @@ def test_coding_agent_router_excludes_inference_and_respects_concurrency(tmp_pat
     db.add(task)
     db.commit()
 
-    # Occupy codex slot
-    db.add(
+    # Codex has a session in each of the three windows that may work at once.
+    db.add_all(
         SessionRow(
             agent_id=agent.id,
             provider_id=p_codex.id,
@@ -75,6 +75,7 @@ def test_coding_agent_router_excludes_inference_and_respects_concurrency(tmp_pat
             task_id=task.id,
             status="running",
         )
+        for _ in range(3)
     )
     db.commit()
 

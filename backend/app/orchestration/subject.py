@@ -133,8 +133,31 @@ def _files(text: str) -> list[str]:
     return _FILE.findall(re.sub(r"https?://\S+", " ", text))
 
 
+_PAGES = frozenset({".html", ".htm", ".css"})
+_OF_PAGES = re.compile(r"\b(?:web ?)?(?:sites?|pages?)\b|\b(?:html|css)\b", re.I)
+
+
+def _is_a_page_beside_texts(objective: str) -> bool:
+    """ "index.html, post.md and helpers.csv" is an announcement, and no program with a page.
+
+    It was planned like a software feature, with tests and a security review of three texts.
+    """
+    if security_signals(objective):
+        return False  # "Where our members sign in" is no announcement.
+    names = _files(objective)
+    kinds = {PurePosixPath(name).suffix.lower() for name in names}
+    words = _OF_PAGES.sub(" ", _FILE.sub(" ", objective))
+    return (
+        bool(kinds & _PAGES)
+        and bool(kinds & _NOT_CODE)
+        and not (kinds & CODE_SUFFIXES) - _PAGES
+        and _CODE.search(words) is None
+    )
+
+
 def is_code_work(objective: str, root: str | Path | None) -> bool:
-    if _SITE.search(objective) and root is not None and not mostly_code(Path(root)):
+    page = _SITE.search(objective) or _is_a_page_beside_texts(objective)
+    if page and root is not None and not mostly_code(Path(root)):
         return False
     if mentions_code(objective):
         return True
@@ -147,15 +170,32 @@ def is_code_work(objective: str, root: str | Path | None) -> bool:
     return root is not None and mostly_code(Path(root))
 
 
-def mostly_code(root: Path) -> bool:
+def _suffixes(root: Path) -> list[str] | None:
+    """The endings of all files of a project, or ``None`` if Git cannot tell."""
     try:
         listed = run_git(
             root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False
-        ).stdout.split("\0")
+        )
     except OSError:
-        return False
-    kinds = Counter(PurePosixPath(name).suffix.lower() in CODE_SUFFIXES for name in listed if name)
+        return None
+    if listed.returncode != 0:
+        return None
+    return [PurePosixPath(name).suffix.lower() for name in listed.stdout.split("\0") if name]
+
+
+def mostly_code(root: Path) -> bool:
+    kinds = Counter(suffix in CODE_SUFFIXES for suffix in _suffixes(root) or [])
     return kinds[True] > 0 and kinds[True] * 3 >= kinds[False]
+
+
+# Settings and notes. A page or a language that is not known here is work that exists.
+_NO_PROGRAM = _NOT_CODE | {"", ".json", ".toml", ".yaml", ".yml", ".cfg", ".ini", ".lock"}
+
+
+def begins_from_nothing(root: Path) -> bool:
+    """Whether there is no program yet that a new feature would have to fit into."""
+    suffixes = _suffixes(root)
+    return suffixes is not None and set(suffixes) <= _NO_PROGRAM
 
 
 def is_small(objective: str, root: Path | None = None) -> bool:

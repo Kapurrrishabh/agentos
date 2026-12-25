@@ -33,6 +33,50 @@ _PARAMETER_SIZE_RE = re.compile(r"^\s*([\d.]+)\s*([KMBT])\s*$", re.I)
 _PARAMETER_UNITS = {"K": 1e-6, "M": 1e-3, "B": 1.0, "T": 1e3}
 
 
+# The same program from the same description, on 25 December 2026: the core of a booking service,
+# with 33 hidden checks. The size of a model says little across generations: 27 billion parameters
+# got 32 of 33 at each of three tries, and 120 billion wrote what did not start. This is only where
+# a model begins. What it does in the person's own projects soon counts for more.
+_MEASURED = (
+    (re.compile(r"qwen3\.8-27b", re.I), 92.0),
+    (re.compile(r"gemini-3\.8-flash", re.I), 90.0),
+    (re.compile(r"gemini-3\.5-flash-lite", re.I), 86.0),
+    (re.compile(r"gpt-oss-120b", re.I), 62.0),
+    (re.compile(r"gpt-oss-20b", re.I), 50.0),
+)
+
+
+# Below that, what it writes costs more than it saves. The tests of the weakest demanded what no
+# rule says. The core of a server by the next one forgot the page and used a library that was not
+# there, and a senior wrote most of it again. Waiting a minute for a better one is cheaper.
+WRITES_CODE = {"code_generation": 65.0, "test_generation": 55.0}
+
+
+LEAST_BILLIONS_FOR_CODE = 7.0  # Below that, nobody has to measure whether it can write programs.
+
+
+def _measured(model_id: str) -> float | None:
+    return next((score for name, score in _MEASURED if name.search(model_id)), None)
+
+
+def _is_tiny(model: ModelProfileInfo) -> bool:
+    size = parameter_billions(model)
+    return size is not None and size < LEAST_BILLIONS_FOR_CODE
+
+
+def _too_weak_for(task_type: str | None, model: ModelProfileInfo, others: bool = True) -> bool:
+    """``others``: larger free models are set up. They may be busy, and waiting is better then.
+
+    Whoever has only a tiny model keeps what it writes. A senior reads it anyway.
+    """
+    least = WRITES_CODE.get(task_type or "")
+    if least is None:
+        return False
+    if (known := _measured(model.model_id)) is not None:
+        return known < least
+    return others and _is_tiny(model)
+
+
 def parameter_billions(model: ModelProfileInfo) -> float | None:
     """Parse ``parameter_size`` such as ``999.89M`` or ``8.0B`` into billions."""
     match = _PARAMETER_SIZE_RE.match(model.parameter_size or "")
@@ -197,8 +241,10 @@ class InferenceRouter:
         """
         if model.quality_score is not None:
             return max(0.0, min(100.0, model.quality_score))
-        billions = parameter_billions(model)
-        if billions is None:
+        billions, known = parameter_billions(model), _measured(model.model_id)
+        if known is not None:
+            prior = known
+        elif billions is None:
             # Hosted catalogs hold far larger models than an 8 GB Mac can run.
             prior = 70.0 if model.execution_location == "hosted" else 40.0
         else:
@@ -262,6 +308,11 @@ class InferenceRouter:
 
         eligible: list[ModelProfileInfo] = []
         excluded: list[dict[str, str]] = []
+        # Only for whole files. A question is better answered by a tiny model than by nobody.
+        larger = requirement.whole_files and any(
+            item.cost_classification == CostClassification.FREE_TIER_VERIFIED and not _is_tiny(item)
+            for item in candidates
+        )
 
         for model in candidates:
             pair = (model.provider_type, model.model_id)
@@ -377,6 +428,22 @@ class InferenceRouter:
                         "provider": model.provider_type,
                         "model": model.model_id,
                         "reason": "privacy_local_only",
+                    }
+                )
+                continue
+
+            # Whoever wants only models on this Mac takes what there is.
+            local_only = requirement.privacy == PrivacyPolicy.LOCAL_ONLY or mode in {
+                RoutingMode.LOCAL,
+                RoutingMode.LOCAL_ONLY,
+            }
+            weak = not local_only and _too_weak_for(requirement.task_type, model, larger)
+            if weak and mode != RoutingMode.MANUAL:
+                excluded.append(
+                    {
+                        "provider": model.provider_type,
+                        "model": model.model_id,
+                        "reason": f"too_weak_for:{requirement.task_type}",
                     }
                 )
                 continue

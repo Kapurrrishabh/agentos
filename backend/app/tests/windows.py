@@ -17,7 +17,15 @@ import io, os, sys
 from pathlib import Path
 from rich.console import Console
 from app.database.session import create_agentos_engine, create_session_factory
+from app.core.resources import AdaptiveResourceManager
+from app.services import coding_run_service
 from app.tui import shell
+# A full Mac is another test. Here it made three of them fail whenever something else was running.
+AdaptiveResourceManager.free_memory_mb = lambda self: 8000.0
+if os.environ.get("PATIENT"):
+    coding_run_service.LOOKS_FOR_ROOM = 0.2
+    shell.WAITS_FOR_ROOM = 20.0
+    shell.TerminalPromptDriver.is_interactive = lambda self: True
 shell.TerminalPromptDriver.confirm_ask = lambda self, q, *a, **k: True
 db = create_session_factory(create_agentos_engine(cli_database=sys.argv[1]))()
 buffer = io.StringIO()

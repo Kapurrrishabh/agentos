@@ -663,7 +663,7 @@ def test_a_cancelled_run_gives_the_place_for_an_agent_back(
 
     manager = AdaptiveResourceManager(memory_probe=lambda: (time.sleep(0.2), 8192.0)[1])
     service = SimpleNamespace(
-        db=production_db, resources=manager, _refuse_second_agent=lambda: None
+        db=production_db, resources=manager, patience=0.0, _refuse_one_too_many=lambda *_: None
     )
 
     async def cancel_while_admitting() -> None:

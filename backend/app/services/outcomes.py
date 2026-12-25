@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -18,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -149,6 +151,7 @@ class Tried:
     texts: dict[str, str] = field(default_factory=dict)
     program: Program | None = None  # The one that has to be repaired.
     checks: bool = False  # These were the checks of the project, not a program of the plan.
+    passed: bool = False  # Tests ran to their end and passed. No word about lint or a plan.
 
 
 def try_programs(
@@ -243,11 +246,225 @@ def _asks_for_nothing_there(said: str, working_dir: Path, since: str) -> bool | 
     listed = run_git(working_dir, "ls-files", "--cached", "--others", "-z", check=False).stdout
     paths = [PurePosixPath(item) for item in listed.split("\0") if item]
     if any(name == path.stem or name in path.parts for path in paths):
-        return False
+        # A package that this change has put into src/, where its own tests do not look. That is a
+        # fault of the change, and was taken for one of the closed copy.
+        return any(path.parts[0] == "src" for path in _new_in_src(working_dir, since, name))
     if run_git(working_dir, "grep", "-qwF", "-e", name, since, "--", check=False).returncode == 0:
         return False
     return any(re.search(rf"\b{re.escape(name)}\b", text) for text in texts)
+
+
+def _new_in_src(working_dir: Path, since: str, name: str) -> list[PurePosixPath]:
+    """The files of the package ``name`` in src/, if it was not there at the commit ``since``."""
+    changed = [PurePosixPath(item) for item in changed_since_commit(working_dir, since)]
+    inside = [path for path in changed if len(path.parts) > 1 and path.parts[0] == "src"]
+    mine = [path for path in inside if PurePosixPath(path.parts[1]).stem == name]
+    before = run_git(working_dir, "ls-tree", "-r", "--name-only", since, "src", check=False).stdout
+    there = {PurePosixPath(item).parts[1] for item in before.splitlines() if item.count("/")}
+    return [] if any(path.parts[1] in there for path in mine) else mine
+
+
+# All that Python's packaging takes (PEP 440), such as "1.0.0-beta.1" and "1.0+local".
+_VERSION = re.compile(
+    r"v?(?:\d+!)?\d+(?:\.\d+)*(?:[-_.]?(?:alpha|beta|preview|pre|rc|a|b|c)[-_.]?\d*)?"
+    r"(?:-\d+|[-_.]?(?:post|rev|r)[-_.]?\d*)?(?:[-_.]?dev[-_.]?\d*)?"
+    r"(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+    re.I,
+)
+_BUILDS = {"setuptools": "setuptools.build_meta", "hatchling": "hatchling.build"}
+
+
+def can_be_installed(working_dir: Path, since: str) -> tuple[str, str] | None:
+    """A new ``pyproject.toml`` as it is, and so that the program can be installed with it.
+
+    Five of eleven programs passed all tests and could not be installed, because nobody had given
+    them a version. The words "what you do not know, leave out" were meant for posts. Others were
+    installed without their web page.
+    """
+    name = "pyproject.toml"
+    if run_git(working_dir, "cat-file", "-e", f"{since}:{name}", check=False).returncode == 0:
+        return None  # It was there before. What stands in it is the person's own.
+    if (path := plain_file(working_dir, name)) is None:
+        return None
+    try:
+        text = after = path.read_text(encoding="utf-8")
+        said = tomllib.loads(text)
+        project, build = said.get("project"), said.get("build-system") or {}
+        if not isinstance(project, dict) or not isinstance(project.get("name"), str):
+            return None
+        version, backend = project.get("version"), build.get("build-backend")
+        if version is None and "version" not in (project.get("dynamic") or []):
+            after = re.sub(r"(?m)^(name\s*=.*)$", r'\1\nversion = "0.1.0"', after, count=1)
+        elif isinstance(version, str) and _VERSION.fullmatch(version) is None:
+            old = rf"(?m)^version\s*=\s*([\"']){re.escape(version)}\1"
+            after = re.sub(old, 'version = "0.1.0"', after, count=1)
+        # Without the table, pip takes setuptools.
+        needs = [str(need) for need in build.get("requires") or ["setuptools"]]
+        tool = next((t for t in _BUILDS if any(need.startswith(t) for need in needs)), "")
+        if build and tool and backend != _BUILDS[tool] and not build.get("backend-path"):
+            right = f'build-backend = "{_BUILDS[tool]}"'
+            after = re.sub(r"(?m)^build-backend\s*=.*$", right, after, count=1)
+            if backend is None:
+                after = after.replace("[build-system]", f"[build-system]\n{right}", 1)
+        more = _files_beside_the_code(working_dir, since)
+        known = (said.get("tool") or {}).get("setuptools") or {}
+        if tool == "setuptools" and more and "package-data" not in known:
+            table = "".join(f"{package} = {json.dumps(kinds)}\n" for package, kinds in more.items())
+            after = f"{after.rstrip()}\n\n[tool.setuptools.package-data]\n{table}"
+        tomllib.loads(after)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        return None  # Not that simple. The checks and the senior say what is wrong.
+    return None if after == text else (text, after)
+
+
+def _files_beside_the_code(working_dir: Path, since: str) -> dict[str, list[str]]:
+    """Pages, styles and data inside of a new package in src/, as patterns below that package."""
+    found: dict[str, set[str]] = {}
+    for item in changed_since_commit(working_dir, since):
+        top, *rest = PurePosixPath(item).parts
+        if top == "src" and len(rest) > 1 and re.fullmatch(r"\w+", rest[0]):
+            if PurePosixPath(item).suffix not in {".py", ".pyc", ""}:
+                found.setdefault(rest[0], set()).add("/".join([*rest[1:-1], "*"]))
+    return {package: sorted(kinds) for package, kinds in sorted(found.items())}
+
+
+_LOOKS_ELSEWHERE = re.compile(r"\bpythonpath\b|\bsys\.path\b", re.I)
+_PYTEST_TABLE = re.compile(r"^\[tool\.pytest\.ini_options\][ \t]*(?:#.*)?$", re.M)
+
+
+def lets_tests_find_src(working_dir: Path, since: str) -> tuple[str, str] | None:
+    """``pyproject.toml`` as it is, and so that pytest looks for a new package in src/.
+
+    Four of four new projects forgot it. Every test failed then, and a senior was paid for a line
+    that is always the same. ``None`` if there is nothing to do, or if it is not that simple.
+    """
+    changed = changed_since_commit(working_dir, since)
+    tests = [n for n in changed if n.endswith(".py") and "test" in PurePosixPath(n).name.lower()]
+    texts = {n: (working_dir / n).read_text(encoding="utf-8", errors="replace") for n in tests}
+    code = [PurePosixPath(name).parts for name in changed if name.endswith(".py")]
+    packages = {PurePosixPath(p[1]).stem for p in code if len(p) > 1 and p[0] == "src"}
+    new = [name for name in packages if _new_in_src(working_dir, since, name)]
+    used = [
+        name
+        for name in new
+        if any(re.search(rf"^\s*(?:from|import)\s+{re.escape(name)}\b", text, re.M)
+               for text in texts.values())
+    ]  # fmt: skip
+    if not used:
+        return None
+    settings = ["pytest.ini", "tox.ini", "setup.cfg", "conftest.py", "tests/conftest.py"]
+    for name in [*settings, "pyproject.toml"]:
+        path = plain_file(working_dir, name)
+        if path is None:
+            continue
+        if _LOOKS_ELSEWHERE.search(path.read_text(encoding="utf-8", errors="replace")):
+            return None
+        if name in {"pytest.ini", "tox.ini"}:
+            return None  # Then pytest does not read pyproject.toml.
+    path = plain_file(working_dir, "pyproject.toml")
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    line = 'pythonpath = ["src"]'
+    if table := _PYTEST_TABLE.search(text):
+        after = f"{text[: table.end()]}\n{line}{text[table.end() :]}"
+    else:
+        after = f"{text.rstrip()}\n\n[tool.pytest.ini_options]\n{line}\n"
+    try:
+        found = tomllib.loads(after)
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    at: Any = found
+    for key in ("tool", "pytest", "ini_options"):  # The heading can stand in a text of the file.
+        at = at.get(key) if isinstance(at, dict) else None
+    if not isinstance(at, dict) or at.get("pythonpath") != ["src"]:
+        return None
+    return text, after
+
+
+_HEAD = re.compile(r"^_{3,} (?:ERROR (?:collecting|at \w+ of) )?(.+?) _{3,}$", re.M)
+_WHERE = re.compile(r"^(\S+?\.\w+):(\d+):", re.M)
+MAX_FAILURES = 7_000
+MAX_ONE_FAILURE = 900
+
+
+def failures_in_short(output: str) -> str:
+    """Every failed test of pytest with the line that failed and what was found instead.
+
+    The end of the output showed the last of six failures. Whoever repaired it saw one at a time,
+    and said that this was not enough to find the cause. Other tools: the end, as before.
+    """
+    heads = list(_HEAD.finditer(output))
+    if not heads:
+        return output[-MAX_SAID:]
+    ends = [*(head.start() for head in heads[1:]), len(output)]
+    told = []
+    for head, end in zip(heads, ends, strict=True):
+        body = re.split(r"^=+ .* =+$", output[head.end() : end], maxsplit=1, flags=re.M)[0]
+        lines = body.splitlines()
+        kept = [line.rstrip() for line in lines if line.startswith((">", "E "))]
+        if (caught := body.partition("Captured stderr")[2]).strip():
+            # Often the only traceback, if the test has started a program.
+            kept += ["It said:", *caught.strip().splitlines()[1:][-4:]]
+        places = [f"{name}:{number}" for name, number in _WHERE.findall(body)]
+        where = " > ".join(dict.fromkeys(places[-3:]))
+        text = "\n".join([f"{head[1]} ({where})" if where else head[1], *kept])
+        told.append(text if len(text) <= MAX_ONE_FAILURE else f"{text[:MAX_ONE_FAILURE]} ...")
+    last = output.rstrip().splitlines()[-1]
+    room, shown = MAX_FAILURES, []
+    for text in told:
+        if len(text) > room:
+            break
+        shown.append(text)
+        room -= len(text)
+    more = f"\n\nand {len(told) - len(shown)} more" if len(shown) < len(told) else ""
+    return "\n\n".join(shown) + f"{more}\n\n{last}"
+
+
 _TESTS = ("unit_tests", "integration_tests")
+
+
+def checks_for(
+    runner: VerificationRunner, root: Path, working_dir: Path, since: str
+) -> list[VerificationCommand]:
+    """The checks of the project, or for a new one the tests that came with the change.
+
+    Only for the closed copy. What a proposal is checked with, the person sets up. Without this, no
+    test ran in an empty folder, although a dozen of them had just been written.
+    """
+    if found := runner.discover_commands(root):
+        return [item for item in found if item.working_dir is None]
+    tests = tests_in(working_dir, since)
+    if not tests or (python := python_with_pytest(root)) is None:
+        return []
+    # Only its own. An old test that fails for another reason says nothing about this change.
+    names = [f"./{name}" if name.startswith("-") else name for name in sorted(tests)]
+    argv = [str(python), "-m", "pytest", "-q", *names]
+    return [VerificationCommand(check_type="unit_tests", argv=argv)]
+
+
+def tests_in(working_dir: Path, since: str) -> list[str]:
+    changed = changed_since_commit(working_dir, since)
+    return [name for name in changed if re.fullmatch(r"test_.*\.py", PurePosixPath(name).name)]
+
+
+def python_with_pytest(root: Path) -> Path | None:
+    """The Python of the project, else the one of this Mac, if it can run the tests."""
+    for program in (str(root / ".venv/bin/python"), str(root / "venv/bin/python"), "python3"):
+        python = python_of(program)
+        if python is None:
+            continue
+        # Looked up on the disk. A Python that a project brought along is not started for that.
+        # A virtual environment does not see what the Python behind it has.
+        home = python.parent.parent
+        homes = {home} if (home / "pyvenv.cfg").exists() else {home, python.resolve().parent.parent}
+        if any(any(place.glob("lib/python3*/site-packages/pytest")) for place in homes):
+            return python
+    return None
 
 
 def try_checks(
@@ -268,7 +485,7 @@ def try_checks(
     """
     root = Path(project.root_path)
     # From the project, not from the copy: a change must not choose what checks it.
-    specs = [item for item in runner.discover_commands(root) if item.working_dir is None]
+    specs = checks_for(runner, root, working_dir, since)
     # One question before the review is enough. Tests find most, and all checks follow after it.
     specs = sorted(specs, key=lambda item: item.check_type not in _TESTS)[:1]
     if not specs or not has_sandbox() or working_dir.resolve() == root.resolve():
@@ -317,10 +534,12 @@ def try_checks(
         shown = visible(" ".join(argv))
         if check.get("status") == "PASSED":
             tried.facts.append(f"{shown}: passed")
+            tried.passed = tried.passed or "pytest" in shown
             continue
-        said = str(check.get("said") or "").strip()[-MAX_SAID:]
+        said = failures_in_short(str(check.get("said") or "").strip())
         its_own = _asks_for_nothing_there(said, working_dir, since)
         closed = its_own is False or (its_own is None and _NOT_THE_CHANGE.search(said))
+        tried.passed = False
         if closed or check.get("exit_code") is None:
             # Said, so that nobody takes the silence for a pass, and with the reason.
             tried.facts.append(

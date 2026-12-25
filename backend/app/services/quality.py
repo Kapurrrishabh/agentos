@@ -429,8 +429,8 @@ def _from_check(check: dict[str, Any]) -> Entry:
         entry.dimension = _BY_RULE.get(rule or "", "instructions")
         entry.file = said.partition(": ")[0]
         entry.why = str(check.get("found") or "")[:MAX_TEXT]
-    elif kind in _TESTS:
-        entry.dimension = "correctness"
+    # A test that passed says that it works. "The facts: 1 confirmed" was said about it, and beside
+    # it "nobody has checked whether it works".
     if result == "open":
         entry.why = str(check.get("reason_code") or "it did not run")
     return entry
@@ -465,8 +465,10 @@ def quality_of(db: Session, change: IntegrationProposal) -> list[Entry]:
                   why="there was no room to keep them")  # fmt: skip
         )
     tested = any(
-        item.by == "program" and item.result == "ok" and item.dimension == "correctness"
-        for item in entries
+        isinstance(check, dict)
+        and check.get("check_type") in _TESTS
+        and check.get("status") == "PASSED"
+        for check in facts.get("checks") or []
     )
     # Without a readable commit nobody knows what is gone, so everything is listed.
     names = [name for name in names if not now or name in now or name in results]

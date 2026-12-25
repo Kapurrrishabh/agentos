@@ -292,7 +292,9 @@ class FakeGroq:
                 reply = {"answer": answer, "criteria": [], "confidence": 0.9}
                 if "quotes" in example:
                     reply["quotes"] = real_quotes(packet)
-                if "edits" in example and self.edits:
+                # New files are asked for as whole texts. An answer in JSON is understood as well.
+                whole = "form" in packet.get("output_contract", {})
+                if ("edits" in example or whole) and self.edits:
                     reply = {"summary": "The change.", "edits": self.edits}
                 content = json.dumps(reply)
             message = Fake(content=content, tool_calls=None)

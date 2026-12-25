@@ -14,6 +14,11 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.config import get_settings
+
+# What a coding agent and its programs take beside another one. Codex was measured at 200 MB.
+NEXT_AGENT_NEEDS_MB = 256
+
 
 class ExecutionCategory(StrEnum):
     LOCAL_OLLAMA = "local_ollama"
@@ -29,7 +34,9 @@ class ResourceLimits(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_coding_agents: int = Field(default=1, ge=1, le=8)
+    max_coding_agents: int = Field(
+        default_factory=lambda: get_settings().coding_agents, ge=1, le=8
+    )
     max_local_ollama_workers: int = Field(default=1, ge=1, le=4)
     max_loaded_ollama_models: int = Field(default=1, ge=1, le=4)
     # Three free workers for each senior, as the owner asked. They run elsewhere, not on this Mac.
@@ -207,6 +214,32 @@ class AdaptiveResourceManager:
         }:
             return 1
         return base
+
+    def no_room_beside(
+        self, at_work: int, *, free_mb: float | None = None, just_begun: int = 0
+    ) -> str | None:
+        """Why no coding agent can begin while ``at_work`` others run in other windows.
+
+        What those need is in use already, so only the next one has to fit, and those that have
+        ``just_begun`` and do not show in ``free_mb`` yet.
+        """
+        most = self.limits.max_coding_agents
+        if at_work >= most:
+            many = "agents are" if at_work > 1 else "agent is"
+            return (
+                f"{at_work} coding {many} already running, and AgentOS runs at most {most} "
+                "at a time on this Mac."
+            )
+        needed = self.limits.pressure_memory_mb + NEXT_AGENT_NEEDS_MB * (1 + just_begun)
+        if at_work and free_mb is not None and free_mb < needed:
+            return (
+                "Another coding agent is already running, and there is not enough memory for "
+                f"one more ({free_mb:.0f} MB free, {needed} MB needed)."
+            )
+        return None
+
+    def free_memory_mb(self) -> float | None:
+        return self._memory_probe()
 
     def snapshot(self) -> ResourceSnapshot:
         free_mb = self._memory_probe()
